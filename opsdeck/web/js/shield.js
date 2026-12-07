@@ -63,6 +63,22 @@ const SIGNALS = {
   connections: "open connections",
 };
 const LEVEL_MARK = { alert: "▲", watch: "△", info: "·" };
+// the measure a signal is about, which is what to look into; "" = every request
+const SIGNAL_MEASURE = {
+  client_errors: "client_error",
+  server_errors: "server_error",
+  blocked: "blocked",
+  traffic: "",
+};
+const BEHIND_LABEL = {
+  client_error: "4xx",
+  server_error: "5xx",
+  blocked: "blocked",
+  "": "all requests",
+};
+const DEPLOYED = new Set(["cloud_run", "app_engine"]); // the platforms whose deploys can be read
+const NEAR_MS = 30 * 60_000; // a deploy this long before something started is the first suspect
+const CHANGES_NEAR = 3;
 const TAGS = {
   secrets: "Asked for files that hold secrets: .env, .git, keys, backups",
   wordpress: "Asked for WordPress paths",
@@ -84,7 +100,9 @@ let lastRefresh = 0;
 let standing = [];
 let addressPanel = null;
 // per source id: {overview, problem, loading, changes, changesProblem,
-// changesAll, refused, refusedProblem, refusedLoading, open: Set of surface keys}
+// changesAll, refused, refusedProblem, refusedLoading, open: Set of surface keys,
+// behind: Map of surface key -> {measure, loading, problem, report},
+// deploys: Map of surface key -> {window, items, problem}}
 const projects = new Map();
 
 const notifier = createNotifier({
@@ -304,6 +322,7 @@ const REACH = {
 // the load balancer only covers a service that takes requests through it alone.
 // The words are plain text: whoever puts them in the page escapes them.
 function doorFace(door) {
+  if (door.surface.role === "database") return databaseFace(door);
   const detail = door.detail || "the platform";
   const front = door.gateway === "sign_in" ? door.gateway_detail || "a sign-in page" : "";
   if (door.access === "sign_in") {
@@ -359,6 +378,59 @@ function doorFace(door) {
   return { icon: globeIcon, word: "open", title: "Open to anyone", text, exposed: true };
 }
 
+// A database's door is the networks that may connect; a user and a password
+// are asked of everyone, so only an address open to the whole internet is
+// worth the warning color.
+function databaseFace(door) {
+  const said = door.detail ? ` ${door.detail[0].toUpperCase()}${door.detail.slice(1)}.` : "";
+  const user = " Every connection still needs a database user.";
+  if (door.reach === "internal") {
+    return {
+      icon: gateIcon,
+      word: "private network",
+      title: "Private network only",
+      text: `No address on the internet reaches it.${said}${user}`,
+    };
+  }
+  if (door.reach === "gateway") {
+    return {
+      icon: keyIcon,
+      word: "connectors only",
+      title: "Only through the platform's connectors",
+      text: `No network may connect to it directly.${said}${user}`,
+    };
+  }
+  if (door.reach === "listed") {
+    const listed = /^(\d+) /.exec(door.detail)?.[1];
+    return {
+      icon: gateIcon,
+      word: listed ? `${listed} network${listed === "1" ? "" : "s"}` : "listed networks",
+      title: "Open to the listed networks",
+      text: `It has a public address, and only the networks on its list may connect.${said}${user}`,
+    };
+  }
+  if (door.reach === "anywhere") {
+    return {
+      icon: globeIcon,
+      word: "open to the internet",
+      title: "Open to any address",
+      text: `Any address on the internet may try to connect: only its users and passwords stand in the way.${said}`,
+      exposed: true,
+      watch: true,
+    };
+  }
+  return null;
+}
+
+// The settings that weaken a door, as a count on the row.
+function cautionChip(door) {
+  if (!door?.cautions?.length) return "";
+  return (
+    `<span class="sh-scope" data-hint="Worth a look" data-hint-sub="${escapeHtml(door.cautions.join(" "))}">` +
+    `${door.cautions.length} to review</span>`
+  );
+}
+
 function doorChip(state, surface) {
   const door = doorOf(state, surface);
   if (!door) return "";
@@ -369,21 +441,22 @@ function doorChip(state, surface) {
       `data-hint-sub="${escapeHtml(door.detail)}">?</span>`
     );
   }
-  const reach = REACH[door.reach] ? ` ${REACH[door.reach]}` : "";
+  const reach = surface.role === "service" && REACH[door.reach] ? ` ${REACH[door.reach]}` : "";
   return (
-    `<span class="sh-door${face.exposed ? " is-exposed" : ""}" data-hint="${face.title}" ` +
-    `data-hint-sub="${escapeHtml(face.text + reach)}">${face.icon(12)}${face.word}</span>`
+    `<span class="sh-door${face.exposed ? " is-exposed" : ""}${face.watch ? " is-watch" : ""}" data-hint="${face.title}" ` +
+    `data-hint-sub="${escapeHtml(face.text + reach)}">${face.icon(12)}${escapeHtml(face.word)}</span>` +
+    cautionChip(door)
   );
 }
 
 // The opened row says it in full.
 function doorHtml(state, surface) {
-  if (surface.role !== "service") return "";
+  if (surface.role !== "service" && surface.role !== "database") return "";
   const door = doorOf(state, surface);
   let body;
   if (door) {
     const face = doorFace(door);
-    const reach = REACH[door.reach] || "";
+    const reach = (surface.role === "service" && REACH[door.reach]) || "";
     body = face
       ? `<p class="sh-door-line${face.exposed ? " is-exposed" : ""}">${face.icon(14)}<b>${face.title}</b></p>` +
         `<p class="sh-note">${escapeHtml(face.text)} ${reach}</p>`
@@ -393,7 +466,140 @@ function doorHtml(state, surface) {
   } else {
     return "";
   }
-  return `<div class="sh-door-card"><h4>Who gets in</h4>${body}</div>`;
+  const ways = waysHtml(state, surface);
+  const cautions = (door?.cautions || [])
+    .map((caution) => `<li>${escapeHtml(caution)}</li>`)
+    .join("");
+  return (
+    `<div class="sh-door-card"><h4>Who gets in</h4>${body}` +
+    `${ways ? `<h5>Through the load balancer</h5>${ways}` : ""}` +
+    `${cautions ? `<h5>Worth a look</h5><ul class="sh-cautions">${cautions}</ul>` : ""}</div>`
+  );
+}
+
+// ----- the ways in through the gateways (state.routes) ---------------------------------
+
+const sameScope = (route, surface) => (route.scope || "") === (surface.scope || "");
+
+// Whether the routes of the surface's place were read: only then does "no
+// route" mean there is none.
+const routesRead = (state, surface) =>
+  Boolean(state.routes) && !((surface.scope || "") in (state.routesUnread || {}));
+
+// The routes a surface takes part in: to a service, through a gateway or
+// judged by a protection policy.
+function routesFor(state, surface) {
+  const routes = state.routes || [];
+  if (surface.role === "service") {
+    const key = surfaceKey(surface);
+    return routes.filter((route) => route.service && surfaceKey(route.service) === key);
+  }
+  if (surface.role === "gateway") {
+    return routes.filter((route) => route.gateway === surface.name && sameScope(route, surface));
+  }
+  if (surface.role === "protection") {
+    return routes.filter((route) => route.policy === surface.name && sameScope(route, surface));
+  }
+  return [];
+}
+
+// Whether a protection policy stands on a way to the service: what there is
+// to go around. Without the routes, a policy anywhere in the project counts.
+function behindPolicy(state, surface) {
+  if (!routesRead(state, surface)) return hasProtection(state.overview);
+  return routesFor(state, surface).some((route) => route.policy);
+}
+
+// A name on a route: a button to its row when the project shows one.
+function routeName(state, role, platform, name, scope) {
+  const surface = { role, platform, name, scope: scope || "" };
+  const key = surfaceKey(surface);
+  const shown = state.overview.surfaces.some((traffic) => surfaceKey(traffic.surface) === key);
+  return shown
+    ? `<button type="button" class="sh-jump" data-act="jump" data-key="${escapeHtml(key)}">${escapeHtml(name)}</button>`
+    : `<span class="sh-way-name">${escapeHtml(name)}</span>`;
+}
+
+// One route as a line, leaving out the part the reader is already on.
+function wayHtml(state, route, from) {
+  const hosts = route.hosts.length
+    ? `${escapeHtml(route.hosts[0])}${route.hosts.length > 1 ? ` <span class="sh-dim" data-hint="${escapeHtml(route.hosts.slice(1).join(", "))}">+${route.hosts.length - 1}</span>` : ""}`
+    : '<span class="sh-dim">any other host</span>';
+  const parts = [];
+  if (from !== "gateway") {
+    parts.push(
+      `through ${routeName(state, "gateway", "load_balancer", route.gateway, route.scope)}`
+    );
+  }
+  if (from !== "service") {
+    parts.push(
+      route.service
+        ? `to ${routeName(state, "service", route.service.platform, route.service.name, route.service.scope)}`
+        : `to <span class="sh-way-name">${escapeHtml(route.name)}</span>`
+    );
+  }
+  if (from !== "protection") {
+    parts.push(
+      route.policy
+        ? `judged by ${routeName(state, "protection", "cloud_armor", route.policy, route.scope)}`
+        : '<span class="sh-way-bare">no protection policy</span>'
+    );
+  }
+  parts.push(route.sign_in ? `sign-in at ${escapeHtml(route.sign_in)}` : "no sign-in");
+  return (
+    `<li class="sh-way"><span class="sh-way-host">${hosts}</span>` +
+    `<span class="sh-way-chain">${parts.join(" · ")}</span></li>`
+  );
+}
+
+function waysHtml(state, surface) {
+  const routes = routesFor(state, surface);
+  return routes.length
+    ? `<ul class="sh-ways">${routes.map((route) => wayHtml(state, route, surface.role)).join("")}</ul>`
+    : "";
+}
+
+// The opened row of a gateway or a policy: where it leads, what it covers.
+function routesHtml(state, surface) {
+  if (surface.role !== "gateway" && surface.role !== "protection") return "";
+  if (!state.routes) return "";
+  const title = surface.role === "gateway" ? "Where it leads" : "What it covers";
+  let body = waysHtml(state, surface);
+  if (!body) {
+    const why = state.routesUnread?.[surface.scope || ""];
+    if (why) {
+      body = `<p class="sh-note">Could not read the load balancers: ${messageHtml(why)}</p>`;
+    } else if (surface.role === "gateway") {
+      body =
+        '<p class="sh-note">No backend of a load balancer by this name was found: the platform runs this one ' +
+        "itself (a domain mapped straight to a service, for instance), so no policy or sign-in can be put on it.</p>";
+    } else {
+      body =
+        '<p class="sh-note">No way in through a load balancer is judged by it now. The requests it reports ' +
+        "came by a route that was changed since, or it is attached somewhere this reading does not follow.</p>";
+    }
+  }
+  return `<div class="sh-door-card"><h4>${title}</h4>${body}</div>`;
+}
+
+// What the routes add to a row's line: how much a policy covers, and the
+// ways in that no policy judges.
+function routeChip(state, surface) {
+  if (!routesRead(state, surface)) return "";
+  const routes = routesFor(state, surface);
+  if (surface.role === "protection") {
+    return `<span class="sh-scope">${routes.length ? `${routes.length} way${routes.length === 1 ? "" : "s"} in` : "covers nothing now"}</span>`;
+  }
+  const bare = routes.filter((route) => !route.policy);
+  if (!bare.length) return "";
+  const names = bare.map((route) => route.name).join(", ");
+  const all = bare.length === routes.length;
+  return (
+    `<span class="sh-direct${hasProtection(state.overview) ? " is-watch" : ""}" ` +
+    `data-hint="${all ? "No protection policy on the way in" : `${bare.length} of its ${routes.length} ways in have no protection policy`}" ` +
+    `data-hint-sub="Requests through ${escapeHtml(names)} are judged by no Cloud Armor policy.">` +
+    `${all ? "no policy" : `${bare.length} without policy`}</span>`
+  );
 }
 
 // What reached a surface by its own address, past the gateways (state.direct).
@@ -412,7 +618,7 @@ function directChip(state, surface) {
   const direct = directOf(state, surface);
   if (!direct?.outside) return "";
   const door = doorOf(state, surface);
-  const watch = direct.answered > 0 && !guarded(door) && hasProtection(state.overview);
+  const watch = direct.answered > 0 && !guarded(door) && behindPolicy(state, surface);
   let answered = `${count(direct.answered)} of them were answered.`;
   if (!direct.answered) {
     answered = "All of them were refused: the service turns strangers away by itself.";
@@ -429,7 +635,7 @@ function directChip(state, surface) {
 }
 
 // What the answers at a service's own address mean, given its door.
-function directVerdict(state, direct, door) {
+function directVerdict(state, surface, direct, door) {
   if (!direct.outside) return "Only the platform's own callers used it.";
   if (!direct.answered) {
     return `All ${count(direct.outside)} from outside were refused: the service turns strangers away by itself.`;
@@ -448,7 +654,7 @@ function directVerdict(state, direct, door) {
     return `${lead}, though today it takes requests only through the load balancer, which asks for a sign-in: they came from inside the project or before that was set.`;
   }
   const close =
-    hasProtection(state.overview) && !fenced(door)
+    behindPolicy(state, surface) && !fenced(door)
       ? " Letting the service take requests only from the load balancer closes this way in."
       : "";
   if (door?.access === "open" && door.gateway === "sign_in") {
@@ -480,7 +686,7 @@ function rowHtml(traffic, index, state, signals) {
     `<span class="sh-name"><span class="sh-surface" data-tip="${escapeHtml(surface.name)}">${escapeHtml(surface.name)}</span>` +
     `<span class="sh-platform"><span class="sh-where">${escapeHtml(platformLabel(surface.platform))}` +
     `${surface.scope ? ` <span class="sh-scope" data-hint="It lives in another project" data-hint-sub="This project's metrics scope also reports ${escapeHtml(surface.scope)}.">${escapeHtml(surface.scope)}</span>` : ""}</span>` +
-    `${surface.role === "service" ? doorChip(state, surface) : ""}${directChip(state, surface)}</span></span>` +
+    `${surface.role === "service" || surface.role === "database" ? doorChip(state, surface) : ""}${routeChip(state, surface)}${directChip(state, surface)}</span></span>` +
     spark +
     `<span class="sh-stats">${statsHtml(traffic)}</span>` +
     flagHtml(traffic, signals) +
@@ -555,7 +761,7 @@ function directHtml(state, surface) {
   const callers = direct.callers
     .map(([name, times]) => `${escapeHtml(name)} ×${count(times)}${atLeast}`)
     .join(" · ");
-  const verdict = directVerdict(state, direct, doorOf(state, surface));
+  const verdict = directVerdict(state, surface, direct, doorOf(state, surface));
   const top = direct.senders[0]?.count || 1;
   const senders = direct.senders
     .map((sender) => {
@@ -593,6 +799,306 @@ function directHtml(state, surface) {
   );
 }
 
+// ----- what is behind a measure: what to read next when one stands out ---------------
+
+function sourceOf(state) {
+  return sources.find((source) => source.id === state.overview.source_id);
+}
+
+const bucketTime = (overview, index) =>
+  new Date(new Date(overview.start).getTime() + index * overview.bucket_seconds * 1000);
+
+// "since 19:03, still going" or "19:03–19:40"; "" when the backend could not tell
+function sinceText(signal, overview) {
+  if (signal.since === null || signal.since === undefined) return "";
+  const from = bucketTime(overview, signal.since);
+  if (signal.ongoing) {
+    return signal.since === 0 ? "all through the window" : `since ${stamp(from)}, still going`;
+  }
+  const to = bucketTime(overview, signal.until + 1);
+  const ended = sameDay(from, to) ? clock(to) : stamp(to);
+  return signal.since === 0 ? `until ${ended}` : `${stamp(from)}–${ended}`;
+}
+
+const signalsOf = (state, surface) =>
+  state.overview.signals.filter((signal) => surfaceKey(signal.surface) === surfaceKey(surface));
+const signalFor = (state, surface, measure) =>
+  signalsOf(state, surface).find((signal) => SIGNAL_MEASURE[signal.kind] === measure);
+const behindCount = (traffic, measure) =>
+  measure ? traffic.totals[measure] || 0 : traffic.requests;
+const plural = (number, one, many) => `${count(number)} ${number === 1 ? one : many}`;
+const followButton = (address) =>
+  `<button type="button" class="sh-ip sh-follow" data-act="follow" data-address="${escapeHtml(address)}" ` +
+  `data-hint="Follow this address" data-hint-sub="Every request it sent to your projects.">${escapeHtml(address)}</button>`;
+
+// The measure to read first when a row is opened: the one its most urgent
+// signal is about. undefined = nothing stands out, so nothing is read unasked.
+function flaggedMeasure(state, surface) {
+  if (surface.role === "database" || surface.scope) return undefined;
+  const signal = signalsOf(state, surface).find((item) => item.kind in SIGNAL_MEASURE);
+  return signal ? SIGNAL_MEASURE[signal.kind] : undefined;
+}
+
+// The one sentence a defender needs first: who is behind it, and so what to do.
+function behindVerdict(report) {
+  const found = report.breakdown;
+  const measure = report.measure || "";
+  if (!found.total) {
+    return (
+      "<b>The logs hold none of them.</b> The numbers above come from metrics: request logging " +
+      "may be off, sampled or excluded for this surface."
+    );
+  }
+  const them = found.capped ? `the newest ${count(found.total)}` : "them";
+  const share = (part) => (part >= found.total ? "All" : percent(part, found.total));
+  const top = found.asked[0];
+  let where = "";
+  if (found.distinct_asked === 1) where = ", all to one path";
+  else if (top.count >= found.total * 0.8) where = ", mostly to one path";
+  const senders = plural(found.distinct_senders, "address", "addresses");
+  if (found.pattern === "callers") {
+    const names = found.callers.map(([name]) => escapeHtml(name)).join(", ");
+    const calls =
+      `${share(found.total - found.outside)} of ${them} are calls from ` +
+      '<span class="sh-said" data-hint="Told by the user agent" data-hint-sub="A stranger could send the same one. ' +
+      `A service that only lets identities in rules that out.">${names}</span>${where}.`;
+    if (measure === "server_error") {
+      return (
+        `<b>A job of your own is failing: this is not an attack.</b> ${calls} The platform calls again ` +
+        "when a call fails, so they keep coming until the job works or its retries run out. " +
+        "Next: the service's logs for that path."
+      );
+    }
+    if (measure === "client_error") {
+      return (
+        `<b>A job of your own is being refused: this is not an attack.</b> ${calls} ` +
+        "Next: check where the job points and the identity it calls with."
+      );
+    }
+    if (measure === "blocked") {
+      return `<b>The policy is blocking the project's own machinery.</b> ${calls} Next: the rule that matched them.`;
+    }
+    return `<b>Mostly the project's own machinery.</b> ${calls} A job runs more often, or keeps being retried.`;
+  }
+  if (found.pattern === "one_sender") {
+    const sender = found.senders[0];
+    const why = {
+      server_error:
+        " Either it found a request that breaks the service, or it is the only client of something that broke.",
+      client_error: " A scanner, or a client stuck asking again.",
+      blocked: " The policy is turning it away.",
+    };
+    return (
+      `<b>One address is behind it.</b> ${followButton(sender.ip)} sent ${share(sender.count).toLowerCase()} of ${them}${where}.` +
+      `${why[measure] || ""} Follow it to see everything it did and what was answered.`
+    );
+  }
+  if (found.pattern === "scan") {
+    const tags = found.tags.map(([tag]) => escapeHtml(tag)).join(", ");
+    return (
+      `<b>A scan.</b> Many of ${them} ask for what scanners look for (${tags}), from ${senders}. ` +
+      "What matters is whether anything was answered: follow the top addresses to see."
+    );
+  }
+  if (measure === "server_error") {
+    return (
+      `<b>It fails for everyone: an outage, not an attack.</b> ${senders} and none stands out${where}. ` +
+      "Next: what changed just before it started, then the service's logs."
+    );
+  }
+  if (measure === "client_error") {
+    return (
+      `<b>No single sender is behind it.</b> ${senders} and none stands out${where}. The top path says more: ` +
+      "a sign-in under guessing, a link that broke, or a client asking for something that is gone."
+    );
+  }
+  if (measure === "blocked") {
+    return (
+      `<b>Many senders, all turned away.</b> ${senders} and none stands out${where}: a campaign, ` +
+      "or a rule that catches real visitors. The top paths tell which."
+    );
+  }
+  return (
+    `<b>More of everything, from many senders.</b> ${senders} and none stands out${where}: a campaign, ` +
+    "a crawl or real demand. The top paths tell which."
+  );
+}
+
+function askedHtml(found, measure) {
+  const top = found.asked[0]?.count || 1;
+  const rows = found.asked
+    .map(
+      (asked) =>
+        '<li class="sh-off">' +
+        `<span class="sh-off-count">${count(asked.count)}</span>` +
+        `<span class="sh-bar${measure ? ` sh-${measure}` : ""}"><i style="width:${((asked.count / top) * 100).toFixed(1)}%"></i></span>` +
+        '<span class="sh-off-body">' +
+        `<span class="sh-off-head"><span class="sh-path" data-tip="${escapeHtml(asked.path)}"><span class="sh-method">${escapeHtml(asked.method)}</span> ${escapeHtml(asked.path)}</span>${tagChips(asked.tags)}</span>` +
+        `<span class="sh-off-sub">${pairs(asked.statuses.slice(0, 4))} · ${plural(asked.ips, "address", "addresses")}</span>` +
+        "</span></li>"
+    )
+    .join("");
+  const more = found.distinct_asked - found.asked.length;
+  return (
+    `<div><h5>What was asked for <span>${plural(found.distinct_asked, "path", "paths")}</span></h5>` +
+    `<ul class="sh-off-list">${rows}</ul>` +
+    `${more > 0 ? `<p class="sh-dim sh-more-note">and ${count(more)} more</p>` : ""}</div>`
+  );
+}
+
+function sendersHtml(found, source) {
+  const atLeast = found.capped ? "+" : "";
+  const callers = found.callers
+    .map(([name, times]) => `${escapeHtml(name)} ×${count(times)}${atLeast}`)
+    .join(" · ");
+  const more = found.distinct_senders - found.senders.length;
+  const outside = found.outside
+    ? `${plural(found.distinct_senders, "address", "addresses")} from outside`
+    : "nobody from outside";
+  return (
+    `<div><h5>Who sent them <span>${outside}</span></h5>` +
+    `${callers ? `<p class="sh-callers"><span class="sh-dim">Platform callers, by what they say they are:</span> ${callers}</p>` : ""}` +
+    `${found.senders.length ? `<ul class="sh-off-list">${offendersHtml({ offenders: found.senders }, source)}</ul>` : ""}` +
+    `${more > 0 ? `<p class="sh-dim sh-more-note">and ${count(more)} more</p>` : ""}</div>`
+  );
+}
+
+function deployLine(deploy, started, overview) {
+  const at = new Date(deploy.at);
+  const before = started ? started.getTime() - at.getTime() : null;
+  const near = before !== null && before <= NEAR_MS && before > -overview.bucket_seconds * 1000;
+  const minutes = Math.round((before || 0) / 60_000);
+  let what = `Deployed ${escapeHtml(deploy.revision || "a new revision")}`;
+  if (deploy.kind === "traffic") {
+    const shares = deploy.traffic
+      .map((share) => `${share.percent} % to ${escapeHtml(share.target || "the latest")}`)
+      .join(", ");
+    what = `Traffic moved${shares ? `: ${shares}` : ""}`;
+  } else if (!deploy.live) {
+    what += ' <span class="sh-dim">(no traffic yet)</span>';
+  }
+  return (
+    `<li class="sh-change${near ? " is-near" : ""}"><span class="sh-level">◆</span><time>${escapeHtml(stamp(at))}</time>` +
+    `<span class="sh-change-what">${what}${deploy.failed ? ' <em class="sh-failed">failed</em>' : ""}` +
+    `${near ? ` <b class="sh-near">${minutes > 0 ? `${minutes} min before it started` : "as it started"}</b>` : ""}` +
+    `${deploy.actor ? `<span class="sh-change-on">by ${escapeHtml(deploy.actor)}</span>` : ""}</span></li>`
+  );
+}
+
+// What changed in the window: the surface's deploys and the project's changes
+// to access and defenses, the first suspects when something starts at once.
+function changedHtml(state, traffic, signal, measure) {
+  const { surface } = traffic;
+  const { overview } = state;
+  const started = signal?.since ? bucketTime(overview, signal.since) : null;
+  const lines = [];
+  const none = [];
+  let pending = "";
+  if (DEPLOYED.has(surface.platform)) {
+    const deploys = state.deploys?.get(surfaceKey(surface));
+    if (deploys?.items) {
+      if (deploys.items.length) {
+        lines.push(...deploys.items.map((deploy) => deployLine(deploy, started, overview)));
+      } else {
+        none.push(`no deploy of ${escapeHtml(surface.name)}`);
+      }
+    } else if (deploys?.problem) {
+      pending = `<p class="sh-note">Its deploys could not be read: ${escapeHtml(deploys.problem)}</p>`;
+    } else {
+      pending = '<p class="sh-note sh-pending">looking for deploys…</p>';
+    }
+  }
+  const since = new Date(overview.start);
+  const changes = foldChanges(
+    (state.changes?.changes || []).filter((change) => new Date(change.at) >= since)
+  );
+  for (const change of changes.slice(0, CHANGES_NEAR)) {
+    lines.push(
+      `<li class="sh-change is-${change.level}"><span class="sh-level" aria-label="${change.level}">${LEVEL_MARK[change.level]}</span>` +
+        `<time>${escapeHtml(stamp(new Date(change.at)))}</time>` +
+        `<span class="sh-change-what">${escapeHtml(change.summary)}${change.times > 1 ? ` <b>×${change.times}</b>` : ""}` +
+        `<span class="sh-change-on">${escapeHtml(change.target)}</span></span></li>`
+    );
+  }
+  if (state.changes && !changes.length) none.push("no change to access or defenses");
+  const rest = changes.length - CHANGES_NEAR;
+  let quiet = "";
+  if (none.length && !pending) {
+    const words = none.join(", ");
+    const release =
+      !lines.length && measure === "server_error" && DEPLOYED.has(surface.platform)
+        ? " So it is not a release: look at what the service depends on and at what it is being sent."
+        : "";
+    quiet = `<p class="sh-note">${words.charAt(0).toUpperCase()}${words.slice(1)} in ${escapeHtml(currentWindow().words)}.${release}</p>`;
+  }
+  return (
+    `<div><h5>What changed <span>${escapeHtml(currentWindow().words)}</span></h5>` +
+    `${lines.length ? `<ul class="sh-change-list">${lines.join("")}</ul>` : ""}` +
+    `${rest > 0 ? `<p class="sh-dim sh-more-note">and ${count(rest)} more among the changes below</p>` : ""}` +
+    `${pending}${quiet}</div>`
+  );
+}
+
+function behindHtml(traffic, state) {
+  const { surface } = traffic;
+  if (surface.role === "database") return "";
+  if (surface.scope) {
+    return (
+      '<div class="sh-behind is-idle"><p class="sh-note">Its requests are logged in ' +
+      `${escapeHtml(surface.scope)}, which is not a log source here: add it under Logs to see what is behind them.</p></div>`
+    );
+  }
+  const entry = state.behind?.get(surfaceKey(surface));
+  const chosen = entry?.measure;
+  const choices = (
+    surface.role === "protection" ? ["blocked", ""] : ["client_error", "server_error", ""]
+  )
+    .filter((measure) => behindCount(traffic, measure) > 0 || measure === chosen)
+    .map((measure) => {
+      const signal = signalFor(state, surface, measure);
+      return (
+        `<button type="button" class="sh-pick${measure === chosen ? " is-on" : ""}" data-act="behind" data-measure="${measure}" aria-pressed="${measure === chosen}">` +
+        `${measure ? `<i class="sh-dot sh-${measure}"></i>` : ""}${escapeHtml(BEHIND_LABEL[measure])} <b>${count(behindCount(traffic, measure))}</b>` +
+        `${signal ? ` <span class="sh-level is-${signal.level}" aria-label="${signal.level}">${LEVEL_MARK[signal.level]}</span>` : ""}</button>`
+      );
+    })
+    .join("");
+  if (!choices) return "";
+  const url = /^https:\/\//.test(entry?.report?.logs_url || "") ? entry.report.logs_url : "";
+  const head =
+    '<div class="sh-behind-head"><h4>Look into</h4>' +
+    `<span class="sh-picks" role="group" aria-label="Which requests">${choices}</span>` +
+    `${url ? `<a class="sh-out" href="${escapeHtml(url)}" target="_blank" rel="noopener" data-hint="These requests in the Logs Explorer">logs ↗</a>` : ""}</div>`;
+  if (!entry) return `<div class="sh-behind is-idle">${head}</div>`;
+  const signal = signalFor(state, surface, chosen);
+  const usual = signal ? signal.usual : chosen ? traffic.usual[chosen] : null;
+  const since = signal ? sinceText(signal, state.overview) : "";
+  const when =
+    `<p class="sh-behind-when"><b>${count(behindCount(traffic, chosen))}</b> ${escapeHtml(chosen ? BEHIND_LABEL[chosen] : "requests")} in ${escapeHtml(currentWindow().words)}` +
+    `${usual === null || usual === undefined ? "" : `, usually ${usual < 1 ? "none" : count(usual)}`}` +
+    `${since ? ` · <b>${escapeHtml(since)}</b>` : ""}</p>`;
+  let body;
+  if (entry.problem) {
+    body = `<p class="sh-problem">${messageHtml(entry.problem)}</p>`;
+  } else if (!entry.report) {
+    body = '<div class="skeleton sh-skel-line"></div><div class="skeleton sh-skel-line"></div>';
+  } else {
+    const found = entry.report.breakdown;
+    const reach = found.capped
+      ? `<p class="sh-note">Only the newest ${count(found.total)} were read, back to ${escapeHtml(stamp(new Date(found.since)))}: the counts below are of those.</p>`
+      : "";
+    body =
+      `<p class="sh-behind-say">${behindVerdict(entry.report)}</p>${reach}` +
+      '<div class="sh-behind-cols">' +
+      `${found.total ? askedHtml(found, chosen) + sendersHtml(found, sourceOf(state)) : ""}` +
+      `${changedHtml(state, traffic, signal, chosen)}</div>`;
+  }
+  return (
+    `<div class="sh-behind${signal ? ` is-${signal.level}` : ""}${entry.loading ? " is-loading" : ""}">` +
+    `${head}${when}${body}</div>`
+  );
+}
+
 function detailHtml(traffic, state) {
   const { overview } = state;
   const database = traffic.surface.role === "database";
@@ -607,10 +1113,11 @@ function detailHtml(traffic, state) {
   const seasons = Math.round(overview.season_seconds / 86_400) === 7 ? "4 weeks" : "7 days";
   return (
     '<div class="sh-detail">' +
+    behindHtml(traffic, state) +
     `<div class="sh-charts">${charts}</div>` +
     `<div class="sh-detail-side">${measuresHtml(traffic)}` +
     `<p class="sh-note">Usually is the median of ${escapeHtml(window.same)} over the previous ${seasons}. ` +
-    `Each chart has its own scale.</p>${doorHtml(state, traffic.surface)}</div>` +
+    `Each chart has its own scale.</p>${doorHtml(state, traffic.surface)}${routesHtml(state, traffic.surface)}</div>` +
     directHtml(state, traffic.surface) +
     "</div>"
   );
@@ -656,6 +1163,7 @@ function layersHtml(state) {
       : '<p class="sh-gap">No protection policy reported traffic for this project: nothing here ' +
         "blocks a request before it reaches the services.</p>";
     if (role === "protection" && rows.length) body += aroundHtml(state);
+    if (role === "database" && rows.length) body += databasesHtml(state);
     return (
       `<div class="sh-layer" data-role="${role}"><h3 class="sh-layer-name">${label}` +
       `${rows.length ? `<span>${rows.length}</span>` : ""}</h3><div class="sh-rows">${body}</div></div>`
@@ -663,37 +1171,91 @@ function layersHtml(state) {
   }).join("");
 }
 
-// Under the policies: what never met them. A service that asks for an
-// identity answered callers it knows, which is not a way around a policy.
-function aroundHtml(state) {
-  if (state.directProblem) {
-    return `<p class="sh-gap">Could not read what reaches the services directly: ${messageHtml(state.directProblem)}</p>`;
+// Under the databases: the ones any address may try, and how many have a
+// setting worth a look.
+function databasesHtml(state) {
+  const doors = (state.doors || []).filter((door) => door.surface.role === "database");
+  const lines = [];
+  const open = doors.filter((door) => door.reach === "anywhere");
+  if (open.length) {
+    const names = open
+      .map((door) =>
+        routeName(state, "database", door.surface.platform, door.surface.name, door.surface.scope)
+      )
+      .join(", ");
+    lines.push(
+      `<p class="sh-gap is-watch"><b>${open.length} database${open.length === 1 ? " is" : "s are"} open to any address ` +
+        `on the internet</b>: ${names}. Only users and passwords stand in the way.</p>`
+    );
   }
-  if (!state.direct) return "";
+  const review = doors.filter((door) => door.cautions.length);
+  if (review.length) {
+    lines.push(
+      `<p class="sh-gap">${review.length} of ${doors.length} database${doors.length === 1 ? "" : "s"} ` +
+        `${review.length === 1 ? "has" : "have"} settings worth a look; open a row to see them.</p>`
+    );
+  }
+  return lines.join("");
+}
+
+// Under the policies: the ways in that none of them judges, and what never
+// met them. Going around a policy takes a service that has one on its way in
+// and answers strangers at its own address; one that asks for an identity
+// answered callers it knows, which is not a way around.
+function aroundHtml(state) {
+  const lines = [];
+  const bare = (state.routes || []).filter((route) => !route.policy);
+  if (bare.length) {
+    const names = bare.map((route) =>
+      route.service
+        ? routeName(
+            state,
+            "service",
+            route.service.platform,
+            route.service.name,
+            route.service.scope
+          )
+        : routeName(state, "gateway", "load_balancer", route.gateway, route.scope)
+    );
+    lines.push(
+      `<p class="sh-gap is-watch"><b>${bare.length} way${bare.length === 1 ? "" : "s"} in through the load balancers ` +
+        `${bare.length === 1 ? "has" : "have"} no protection policy</b>: ${[...new Set(names)].join(", ")}.</p>`
+    );
+  }
+  if (state.directProblem) {
+    lines.push(
+      `<p class="sh-gap">Could not read what reaches the services directly: ${messageHtml(state.directProblem)}</p>`
+    );
+  }
+  if (!state.direct) return lines.join("");
   const jump = (service) =>
     `<button type="button" class="sh-jump" data-act="jump" data-key="${escapeHtml(surfaceKey(service.surface))}">${escapeHtml(service.surface.name)}</button>`;
   const answering = state.direct.services.filter((service) => service.answered > 0);
-  const open = answering.filter((service) => !guarded(doorOf(state, service.surface)));
+  const known = answering.filter((service) => guarded(doorOf(state, service.surface)));
+  const around = answering.filter(
+    (service) => !guarded(doorOf(state, service.surface)) && behindPolicy(state, service.surface)
+  );
   const window = escapeHtml(currentWindow().words);
-  if (open.length) {
-    const answered = open.reduce((sum, service) => sum + service.answered, 0);
-    return (
+  if (around.length) {
+    const answered = around.reduce((sum, service) => sum + service.answered, 0);
+    lines.push(
       `<p class="sh-gap is-watch"><b>${count(answered)} requests went around the protection</b> in ${window}: ` +
-      `sent to the own address of ${open.map(jump).join(", ")}, they were answered without meeting a load balancer.</p>`
+        `sent to the own address of ${around.map(jump).join(", ")}, they were answered without meeting a load balancer.</p>`
     );
+    return lines.join("");
   }
   const parts = [];
   if (!state.direct.capped) {
     // only a whole reading can say "nothing", and only of the services whose logs it read
-    const services = state.overview.surfaces.map((traffic) => traffic.surface);
-    const mine = services.some((surface) => surface.role === "service" && surface.scope)
-      ? "the own address of a service of this project"
-      : "a service's own address";
+    const elsewhere = state.overview.surfaces.some(
+      (traffic) => traffic.surface.role === "service" && traffic.surface.scope
+    );
     parts.push(
-      answering.length
-        ? `Nothing unidentified went around these policies in ${window}: ${answering.map(jump).join(", ")} ` +
-            `answered at ${answering.length === 1 ? "its" : "their"} own address, but only after asking who was calling.`
-        : `Nothing went around these policies in ${window}: no request from outside was answered at ${mine}.`
+      known.length
+        ? `Nothing unidentified went around these policies in ${window}: ${known.map(jump).join(", ")} ` +
+            `answered at ${known.length === 1 ? "its" : "their"} own address, but only after asking who was calling.`
+        : `Nothing went around these policies in ${window}: no request from outside was answered at the own ` +
+            `address of a service they cover${elsewhere ? " in this project" : ""}.`
     );
   }
   // a door left open is a way around whether or not somebody used it
@@ -701,7 +1263,12 @@ function aroundHtml(state) {
     .map((traffic) => ({ surface: traffic.surface }))
     .filter(({ surface }) => {
       const door = doorOf(state, surface);
-      return surface.role === "service" && door?.access === "open" && door.reach === "anywhere";
+      return (
+        surface.role === "service" &&
+        door?.access === "open" &&
+        door.reach === "anywhere" &&
+        behindPolicy(state, surface)
+      );
     });
   if (exposed.length) {
     const one = exposed.length === 1;
@@ -710,7 +1277,8 @@ function aroundHtml(state) {
         `${one ? "it answers at its" : "they answer at their"} own address, where the platform asks nobody who is calling.`
     );
   }
-  return parts.length ? `<p class="sh-gap">${parts.join(" ")}</p>` : "";
+  if (parts.length) lines.push(`<p class="sh-gap">${parts.join(" ")}</p>`);
+  return lines.join("");
 }
 
 const weight = (traffic) =>
@@ -974,7 +1542,7 @@ function renderSignals() {
           `<span class="sh-level" aria-label="${signal.level}">${LEVEL_MARK[signal.level]}</span>` +
           `<span class="sh-signal-times">${escapeHtml(times(signal.observed, signal.usual))}</span>` +
           `<span class="sh-signal-what">${escapeHtml(signalText(signal))}` +
-          `<span class="sh-signal-peak">highest lately ${count(signal.peak)}</span></span>` +
+          `<span class="sh-signal-peak">${escapeHtml(sinceText(signal, project(source.id).overview) || `highest lately ${count(signal.peak)}`)}</span></span>` +
           `<span class="sh-signal-where">${escapeHtml(source.name)} › ${escapeHtml(surfaceWords(signal.surface))}</span>` +
           "</button></li>"
       )
@@ -1065,6 +1633,89 @@ async function loadOverview(source, round) {
   renderProject(source);
   renderHead();
   renderSignals();
+  if (round === rounds && !state.problem) refreshBehind(source);
+}
+
+// What one surface was asked for and by whom, for the measure picked. A
+// reading already on screen stays there while the next one is on its way.
+async function loadBehind(source, traffic, measure) {
+  const state = project(source.id);
+  const key = surfaceKey(traffic.surface);
+  const asked = windowKey;
+  state.behind ??= new Map();
+  const before = state.behind.get(key);
+  const entry = {
+    measure,
+    loading: true,
+    problem: "",
+    report: before?.measure === measure ? before.report : null,
+  };
+  state.behind.set(key, entry);
+  renderProject(source);
+  loadDeploys(source, traffic);
+  try {
+    const report = await api.shieldBehind(source.id, traffic.surface, measure, asked);
+    if (state.behind.get(key) !== entry || asked !== windowKey) return;
+    entry.report = report;
+  } catch (error) {
+    if (state.behind.get(key) !== entry) return;
+    entry.report = null;
+    entry.problem = error.message;
+  }
+  entry.loading = false;
+  renderProject(source);
+}
+
+// The deploys of one service over the window, read once per window: the
+// logs view's own reading, asked for what the shield calls the same thing.
+async function loadDeploys(source, traffic) {
+  const { surface } = traffic;
+  if (!DEPLOYED.has(surface.platform)) return;
+  const state = project(source.id);
+  const key = surfaceKey(surface);
+  state.deploys ??= new Map();
+  const asked = windowKey;
+  const kept = state.deploys.get(key);
+  if (kept?.window === asked && Date.now() - kept.at < STALE_MS) return;
+  const entry = {
+    window: asked,
+    at: Date.now(),
+    items: kept?.window === asked ? kept.items : null,
+  };
+  state.deploys.set(key, entry);
+  try {
+    entry.items = await api.deploys({
+      source_id: source.id,
+      targets: [{ platform: surface.platform, name: surface.name }],
+      start: state.overview.start,
+      end: new Date().toISOString(),
+    });
+  } catch (error) {
+    entry.items = null;
+    entry.problem = error.message;
+  }
+  if (state.deploys.get(key) === entry) renderProject(source);
+}
+
+// After a refresh: the open rows that are being looked into are read again,
+// and an open row that began to stand out is looked into unasked.
+function refreshBehind(source) {
+  const state = project(source.id);
+  for (const traffic of state.overview.surfaces) {
+    const key = surfaceKey(traffic.surface);
+    if (!state.open.has(key)) continue;
+    const measure = state.behind?.get(key)?.measure ?? flaggedMeasure(state, traffic.surface);
+    if (measure !== undefined) loadBehind(source, traffic, measure);
+  }
+}
+
+// Opening a row that stands out reads what is behind it right away.
+function lookIntoOpened(source, key) {
+  const state = project(source.id);
+  const traffic = state.overview?.surfaces.find((item) => surfaceKey(item.surface) === key);
+  if (!traffic || state.behind?.has(key)) return;
+  const measure = flaggedMeasure(state, traffic.surface);
+  if (measure !== undefined) loadBehind(source, traffic, measure);
 }
 
 async function loadChanges(source, round) {
@@ -1105,9 +1756,11 @@ async function loadDoors(source, round) {
   const state = project(source.id);
   const asked = windowKey;
   try {
-    const doors = await api.shieldDoors(source.id, asked);
+    const entrances = await api.shieldDoors(source.id, asked);
     if (round !== rounds || asked !== windowKey) return;
-    state.doors = doors;
+    state.doors = entrances.doors;
+    state.routes = entrances.routes;
+    state.routesUnread = entrances.unread;
     state.doorsProblem = "";
   } catch (error) {
     if (round !== rounds) return;
@@ -1245,6 +1898,7 @@ function focusSurface(sourceId, key) {
   store(FOLDED_KEY, folded);
   project(sourceId).open.add(key);
   renderProject(source);
+  lookIntoOpened(source, key);
   const row = document.querySelector(
     `.sh-project[data-source="${CSS.escape(sourceId)}"] .sh-row[data-key="${CSS.escape(key)}"]`
   );
@@ -1263,6 +1917,7 @@ function toggleRow(row) {
   if (state.open.has(key)) state.open.delete(key);
   else state.open.add(key);
   renderProject(source);
+  if (state.open.has(key)) lookIntoOpened(source, key);
   document
     .querySelector(
       `.sh-project[data-source="${CSS.escape(source.id)}"] .sh-row[data-key="${CSS.escape(key)}"] .sh-row-main`
@@ -1302,6 +1957,18 @@ function onProjectsClick(event) {
     addressPanel.open(event.target.closest("[data-address]").dataset.address);
     return;
   }
+  if (act === "behind") {
+    const row = event.target.closest(".sh-row");
+    const traffic = project(source.id).overview.surfaces[Number(row.dataset.surface)];
+    const { measure } = event.target.closest("[data-measure]").dataset;
+    loadBehind(source, traffic, measure);
+    document // the project was drawn again: the button clicked is gone
+      .querySelector(
+        `.sh-project[data-source="${CSS.escape(source.id)}"] .sh-row[data-key="${CSS.escape(row.dataset.key)}"] [data-measure="${measure}"]`
+      )
+      ?.focus({ preventScroll: true });
+    return;
+  }
   const main = event.target.closest(".sh-row-main");
   if (main) toggleRow(main.closest(".sh-row"));
 }
@@ -1318,6 +1985,8 @@ function chooseWindow(key) {
     state.direct = null;
     state.refused = null;
     state.refusedProblem = "";
+    // the measures picked stay picked; their readings are of the other window
+    for (const entry of state.behind?.values() || []) entry.report = null;
     if (again) loadRefused(source);
   }
   poller?.ran();

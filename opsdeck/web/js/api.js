@@ -62,6 +62,17 @@ export const api = {
   shieldRefused: (id, window) => request(`/api/shield/sources/${id}/refused?window=${window}`),
   shieldDoors: (id, window) => request(`/api/shield/sources/${id}/doors?window=${window}`),
   shieldDirect: (id, window) => request(`/api/shield/sources/${id}/direct?window=${window}`),
+  shieldBehind: (id, surface, measure, window) =>
+    request(
+      `/api/shield/sources/${id}/behind?${new URLSearchParams({
+        role: surface.role,
+        platform: surface.platform,
+        name: surface.name,
+        scope: surface.scope || "",
+        measure,
+        window,
+      })}`
+    ),
   shieldAddress: (address, window) =>
     request(`/api/shield/addresses/${encodeURIComponent(address)}?window=${window}`),
 
