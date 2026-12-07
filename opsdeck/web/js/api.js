@@ -55,6 +55,16 @@ export const api = {
   queryLogs: (data) => request("/api/logs/query", json("POST", data)),
   deploys: (data) => request("/api/deploys", json("POST", data)),
 
+  // window: "1h", "6h", "24h" or "7d"
+  shieldStanding: () => request("/api/shield/standing"),
+  shieldOverview: (id, window) => request(`/api/shield/sources/${id}?window=${window}`),
+  shieldChanges: (id) => request(`/api/shield/sources/${id}/changes`),
+  shieldRefused: (id, window) => request(`/api/shield/sources/${id}/refused?window=${window}`),
+  shieldDoors: (id, window) => request(`/api/shield/sources/${id}/doors?window=${window}`),
+  shieldDirect: (id, window) => request(`/api/shield/sources/${id}/direct?window=${window}`),
+  shieldAddress: (address, window) =>
+    request(`/api/shield/addresses/${encodeURIComponent(address)}?window=${window}`),
+
   listGithubFeeds: () => request("/api/github/feeds"),
   createGithubFeed: (data) => request("/api/github/feeds", json("POST", data)),
   updateGithubFeed: (id, data) => request(`/api/github/feeds/${id}`, json("PUT", data)),

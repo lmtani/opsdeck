@@ -6,6 +6,7 @@ import { initGithub, setGithubAvailability } from "./github.js";
 import { initLinks } from "./links.js";
 import { initLogs } from "./logs.js";
 import { initShare } from "./share.js";
+import { initShield } from "./shield.js";
 import { initTheme } from "./theme.js";
 import { LOCALE, setupConfirmModal, setupModalDismissal, toast } from "./ui.js";
 import { initUpdate } from "./update.js";
@@ -133,7 +134,7 @@ async function start() {
 
   await initTheme();
   try {
-    await Promise.all([initLinks(), initLogs(), initGithub()]);
+    await Promise.all([initLinks(), initLogs(), initGithub(), initShield()]);
   } catch (error) {
     toast(`Could not load data: ${error.message}`, "error");
   }

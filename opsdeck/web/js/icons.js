@@ -17,3 +17,23 @@ export const bellIcon = (size = 13) =>
     size,
     '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>'
   );
+
+// How a service lets requests in (the Shield's doors).
+export const globeIcon = (size = 13) =>
+  svg(
+    size,
+    '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/>' +
+      '<path d="M12 3c2.6 2.5 4 5.6 4 9s-1.4 6.5-4 9c-2.6-2.5-4-5.6-4-9s1.4-6.5 4-9Z"/>'
+  );
+
+export const keyIcon = (size = 13) =>
+  svg(
+    size,
+    '<circle cx="8" cy="15.5" r="4.5"/><path d="m11.3 12.2 8.7-8.7"/><path d="m16 7.5 3 3"/>'
+  );
+
+export const personIcon = (size = 13) =>
+  svg(size, '<circle cx="12" cy="8" r="4"/><path d="M4.5 21a7.5 7.5 0 0 1 15 0"/>');
+
+export const gateIcon = (size = 13) =>
+  svg(size, '<path d="M3 12h11"/><path d="m10.5 8 4 4-4 4"/><path d="M19.5 4v16"/>');
