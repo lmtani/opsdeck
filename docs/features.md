@@ -55,9 +55,51 @@ When a filter's entries come from Cloud Run services or jobs or App Engine servi
 
 The deploys come from the project's Admin Activity audit log, which is always on and readable with the same `roles/logging.viewer`: no other permission or setup. They are one more read per query, made after the entries show; if it fails, the legend says so and the logs stay as they are.
 
+## Shield
+
+One block per log source: the tab watches the same Google Cloud projects the Logs tab reads, with nothing to configure. It finds what each project uses on its own, from the metrics Google Cloud writes anyway: Cloud Armor policies, load balancers, Cloud Run services, App Engine services and Cloud SQL instances. A project lists them outside-in, in the order a request crosses them, and one with services but no protection policy says so. A project that hosts a Cloud Monitoring metrics scope also reports what the other projects of that scope use: those rows name their project next to the platform, unless that project is a log source of its own, in which case they are shown in its block only.
+
+Each row draws the chosen window (1 h, 6 h, 24 h or 7 d) as stacked bars: answered requests, 4xx, 5xx and requests blocked by a policy; a database shows its open connections, with a dot where connections failed. Opening a row shows larger charts, one of them with the refused requests only, and each number against what is usual.
+
+**Usual** is the median of the same hours on the previous 7 days (the previous 4 weeks for the 7 d window), so a quiet night is compared with other nights. A number is flagged when it is at least 3 times the usual and 1.5 times the highest of those earlier days, above a small floor; 10 times and 3 times make it an alert. The flagged surfaces of every project are listed at the top, the most urgent first, and the tab shows how many stand out in the last hour. A surface with less than three days of history is marked *new* and never flagged.
+
+### Changes to access and defenses
+
+The last 7 days of each project's audit log, reduced to what matters here: roles granted and revoked (a grant to everyone is an alert, an owner, editor or admin role a warning), access policies that open a resource to everyone, service account keys, Cloud Armor rules, firewall rules, and Cloud SQL users and settings. Repeats on the same day are folded into one line with a count.
+
+### Who is refused
+
+On demand, the newest 1,000 requests answered 4xx or 5xx in the window, summed up by address and by path: how many, with which statuses, from which country and network when a load balancer logged it, and whether the paths are the ones scanners try (secret files, WordPress, admin panels, path traversal, injection). A request logged by both a load balancer and the service behind it counts once. Each address links to its requests in the Logs Explorer, and refused Cloud SQL logins are listed by user and host. Query strings are never read.
+
+### Who gets in
+
+Each service says how it lets requests in, read from its configuration (the Cloud Run and App Engine Admin APIs) and from the load balancers in front of it (the Compute Engine API), next to its platform: **open** (nobody is asked who they are before the application runs: `allUsers` may invoke the Cloud Run service or its invoker check is off, and App Engine has no check of its own), **identity** (only callers IAM allows get an answer, anyone else is refused before the application runs), **sign-in** (people sign in at Identity-Aware Proxy first), and **balancer only** or **internal only** for an open service that takes requests only through a load balancer or from inside the project.
+
+Identity-Aware Proxy is often switched on at the load balancer rather than on the service: on the backend service that leads to it. The tab follows each backend to the App Engine or Cloud Run service it serves, and counts that sign-in only when every backend on the way asks for it. A service that takes requests through the load balancer alone is then **sign-in** like the others. One that also answers at its own address (ingress "all") reads **sign-in at balancer**: the sign-in covers the domain behind the load balancer, while a request sent to the service's `*.appspot.com` or `*.run.app` address skips it and only the application stands in the way. Setting the ingress to "internal and Cloud Load Balancing" closes that.
+
+The mark is brighter for a service with a way in that asks nothing: open to anyone from anywhere, or signed in at the balancer only. A `?` means the door could not be read, and its tooltip says why (usually a missing role or a disabled API). Opening the row spells it out under "Who gets in". Doors are read again every 10 minutes.
+
+### Around the protection
+
+A Cloud Run service and an App Engine app answer at an address of their own (`*.run.app`, `*.appspot.com`) besides any domain behind a load balancer, and a request sent there never meets the load balancer or its Cloud Armor policy. With every refresh the tab reads those requests from the request logs and tells two groups apart: the platform's own callers (Cloud Scheduler, Cloud Tasks, Pub/Sub, uptime checks and App Engine cron and task queues, the first four recognized by a user agent anyone can send, so they are listed "by what they say they are") and everyone else. Each group is read up to its newest 1,000 requests, so a scheduler that fires every minute does not push strangers out of the reading.
+
+A service that got requests from outside this way shows a "N direct" mark. What it means depends on the service's door. A service that asks for an identity or sits behind a sign-in answered callers it knows (or sent a stranger to the sign-in page), so its mark stays calm: that is your own applications and colleagues calling it. A service that asks nobody anything gets the mark in the warning color when the project has a protection policy and some of those requests were answered: they are the ones that went around it. When the door could not be read, the request logs alone do not say whether an answered request carried credentials, so the senders and their user agents are what tells a colleague's tool from a stranger. Opening the row lists who sent them, how they were answered and which platform callers use the address; each address can be followed. Under the project's policies a line says how many requests went around them and to which services, or that nothing did, and names the services that can be reached around them whether or not anybody tried: the ones that answer at their own address without the platform asking who is calling. The address panel warns when the address it follows also arrived this way, since a deny rule in a policy does not stop those requests.
+
+### Following an address
+
+Click an address in "Who is refused", or "⌖ Follow an address" at the top of the tab, to see every request that IP address sent to all your projects over the window on screen, the answered ones included: the refused lists only show what was turned away, and what matters in an attack is what got through. The panel opens with the verdict: whether a path scanners ask for was served (a 2xx; those paths come first under Answered, and some apps answer 200 to any path, so check what came back), how many requests were answered, or that nothing was. Each project the address reached then shows a timeline of how its requests ended, the surfaces it reached, the user agents it used and the paths it was answered and refused on. A reading stops at the newest 1,000 log entries per project; when it does, the panel says how far back it went and hatches the part of the timeline that was not read.
+
+For a project whose requests were judged by a Cloud Armor policy, the panel writes the `gcloud` command that adds a deny rule for the address to that policy, with a button to copy it. OpsDeck never runs it, and the rule's priority is left as the word `PRIORITY`: only you know which numbers are free and which rules must keep running first.
+
+### Shield notifications
+
+The bell announces a new alert of the last hour on the desktop, also while the tab is in the background. An alert is announced once; if it goes away and comes back, it is announced again.
+
+OpsDeck only checks while it is open in a browser, so this is not a pager: keep alerting policies in Cloud Monitoring for the hours nobody is looking.
+
 ## Background updates
 
-Feed badges, notifications, the auto refresh of the open feed (**◷ auto**) and the count of watched filters run in the background. A thin line under the feed list, the filter list and the open feed fills up until the next update; hover it to see when that is, and click it to choose how often (every 1 to 15 min; the open feed every 30 s to 5 min).
+Feed badges, notifications, the auto refresh of the open feed (**◷ auto**) and the count of watched filters run in the background. The Shield tab's check of the last hour runs the same way (every 2 to 15 min). A thin line under the feed list, the filter list, the open feed and the Shield title fills up until the next update; hover it to see when that is, and click it to choose how often (every 1 to 15 min; the open feed every 30 s to 5 min).
 
 The **● live** switch at the top of the feed list pauses all of it: the lines turn dashed, and feeds and filters only update when you open them or click Refresh. These choices are saved with the theme.
 
