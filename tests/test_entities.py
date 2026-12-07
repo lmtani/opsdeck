@@ -237,3 +237,5 @@ def test_settings_defaults_are_offered_choices_and_others_are_rejected():
         assert getattr(defaults, name) in choices
     with pytest.raises(ValidationError):
         AppSettings(feed_refresh_every=10)
+    with pytest.raises(ValidationError):
+        AppSettings(shield_every=30)  # a handful of metric reads per project: never that often

@@ -14,10 +14,11 @@ from opsdeck.application.links import ImageService, LinkService
 from opsdeck.application.logs import LogFilterService, LogQueryService, LogSourceService, LogWatchService
 from opsdeck.application.settings import SettingsService
 from opsdeck.application.sharing import SharingService
+from opsdeck.application.shield import ShieldService
 from opsdeck.application.updates import UpdateService
 from opsdeck.domain.common import utc_now
 from opsdeck.domain.deploys import Deploy, DeployKind, DeployPlatform, DeployTarget
-from opsdeck.domain.errors import GithubError, LogProviderError
+from opsdeck.domain.errors import GithubError, LogProviderError, ShieldError
 from opsdeck.domain.github import (
     Contribution,
     ContributionKind,
@@ -32,6 +33,17 @@ from opsdeck.domain.github import (
     ThreadComment,
 )
 from opsdeck.domain.logs import LogEntry, LogSourceKind, SeverityBand, SourceCheck
+from opsdeck.domain.shield import (
+    Access,
+    ChangeKind,
+    Door,
+    Level,
+    LoggedRequest,
+    Reach,
+    SecurityChange,
+    Surface,
+    SurfaceRole,
+)
 from opsdeck.domain.updates import Release
 from opsdeck.presentation.api import Services, create_app
 from tests.fakes import (
@@ -40,6 +52,7 @@ from tests.fakes import (
     FakeImageStore,
     FakeLogProvider,
     FakeReleaseFeed,
+    FakeShieldProvider,
     InMemoryFeedRepository,
     InMemoryFilterRepository,
     InMemoryLinkRepository,
@@ -48,6 +61,7 @@ from tests.fakes import (
     make_code_comment,
     make_event,
     make_push,
+    traffic_of,
     ts,
 )
 
@@ -65,6 +79,7 @@ def world(tmp_path):
         github=FakeGithubProvider(),
         images=FakeImageStore(),
         releases=FakeReleaseFeed(),
+        shield=FakeShieldProvider(),
         now=datetime(2026, 10, 31, 12, 0, tzinfo=UTC),
     )
     services = Services(
@@ -89,6 +104,7 @@ def world(tmp_path):
         ),
         updates=UpdateService(fakes.releases, current="0.2.0"),
         deploys=DeployService({LogSourceKind.GCP: fakes.deploys}, fakes.sources),
+        shield=ShieldService({LogSourceKind.GCP: fakes.shield}, fakes.sources, clock=lambda: fakes.now),
     )
     web = tmp_path / "web"
     web.mkdir()
@@ -677,3 +693,205 @@ def test_version_with_a_release(tmp_path):
     body = client.get("/api/version").json()
     assert (body["latest"], body["newer"]) == ("0.3.0", True)
     assert body["url"].endswith("/v0.3.0")
+
+
+# ----- shield ------------------------------------------------------------------
+
+
+def test_shield_overview_draws_the_surfaces_and_flags_what_stands_out(world):
+    source = add_source(world)["id"]
+    world.shield.surfaces = [
+        traffic_of(
+            "api", ok=[100] * 72, client_error=[10] * 72, usual={"ok": [7000] * 7, "client_error": [20] * 7}
+        )
+    ]
+    body = world.client.get(f"/api/shield/sources/{source}", params={"window": "6h"}).json()
+    assert (body["window"], body["bucket_seconds"], body["season_seconds"]) == ("6h", 300, 86400)
+    assert (body["start"], body["end"]) == ("2026-10-31T05:58:00Z", "2026-10-31T11:58:00Z")  # 2 min of lag
+    surface = body["surfaces"][0]
+    assert surface["surface"] == {"role": "service", "platform": "cloud_run", "name": "api", "scope": ""}
+    assert (surface["totals"]["client_error"], surface["usual"]["client_error"]) == (720, 20)
+    assert (surface["requests"], len(surface["series"]["ok"])) == (7920, 72)
+    assert [(item["kind"], item["level"], item["observed"]) for item in body["signals"]] == [
+        ("client_errors", "alert", 720)
+    ]
+
+
+def test_shield_rejects_an_unknown_window_and_an_unknown_source(world):
+    source = add_source(world)["id"]
+    assert world.client.get(f"/api/shield/sources/{source}", params={"window": "2h"}).status_code == 422
+    assert world.client.get("/api/shield/sources/nope").status_code == 404
+    assert world.client.get("/api/shield/sources/nope/changes").status_code == 404
+    assert world.client.get("/api/shield/sources/nope/refused").status_code == 404
+
+
+def test_a_shield_backend_failure_is_a_502_and_standing_reports_it_per_source(world):
+    source = add_source(world)["id"]
+    world.shield.error = ShieldError("No permission to read the metrics of project 'p'.")
+    response = world.client.get(f"/api/shield/sources/{source}")
+    assert response.status_code == 502
+    assert "roles" not in response.json()["detail"] and "No permission" in response.json()["detail"]
+    standing = world.client.get("/api/shield/standing").json()
+    assert standing == [
+        {"source_id": source, "alerts": 0, "watches": 0, "signals": [], "problem": world.shield.error.args[0]}
+    ]
+
+
+def test_shield_standing_counts_the_last_hours_signals(world):
+    source = add_source(world)["id"]
+    world.shield.surfaces = [
+        traffic_of("api", ok=[0] * 60, server_error=[5] * 60, usual={"server_error": [3] * 7})
+    ]
+    standing = world.client.get("/api/shield/standing").json()
+    assert [(item["source_id"], item["alerts"], item["watches"]) for item in standing] == [(source, 1, 0)]
+    assert standing[0]["signals"][0]["kind"] == "server_errors"
+    assert world.shield.frames[0][1].window == "1h"
+
+
+def test_shield_changes_and_refused(world):
+    source = add_source(world)["id"]
+    world.shield.change_log = [
+        SecurityChange(
+            ts("2026-10-30T09:00:00Z"), ChangeKind.PUBLIC, Level.ALERT, "Granted x to allUsers", "svc", "a@x"
+        ),
+        SecurityChange(ts("2026-10-01T09:00:00Z"), ChangeKind.ACCESS, Level.INFO, "too old"),
+    ]
+    log = world.client.get(f"/api/shield/sources/{source}/changes").json()
+    assert (log["start"], log["end"]) == ("2026-10-24T12:00:00Z", "2026-10-31T12:00:00Z")
+    assert [(item["kind"], item["level"], item["summary"], item["actor"]) for item in log["changes"]] == [
+        ("public", "alert", "Granted x to allUsers", "a@x")
+    ]
+
+    api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    world.shield.failed = [
+        LoggedRequest(ts("2026-10-31T11:00:00Z"), api, "9.9.9.9", "GET", "/.env", 404, tags=("secrets",)),
+        LoggedRequest(ts("2026-10-31T11:01:00Z"), api, "9.9.9.9", "GET", "/x", 404),
+        LoggedRequest(ts("2026-10-31T11:02:00Z"), api, "8.8.8.8", "POST", "/x", 401),
+    ]
+    world.shield.capped = True
+    digest = world.client.get(f"/api/shield/sources/{source}/refused", params={"window": "1h"}).json()
+    assert (digest["total"], digest["capped"], digest["since"]) == (3, True, "2026-10-31T11:00:00Z")
+    assert digest["statuses"] == [[404, 2], [401, 1]] and digest["tags"] == [["secrets", 1]]
+    assert [(item["ip"], item["count"], item["tags"]) for item in digest["offenders"]] == [
+        ("9.9.9.9", 2, ["secrets"]),
+        ("8.8.8.8", 1, []),
+    ]
+    assert [(item["path"], item["count"], item["ips"]) for item in digest["targets"]] == [
+        ("/x", 2, 2),
+        ("/.env", 1, 1),
+    ]
+
+
+def test_shield_follows_an_address_across_the_sources(world):
+    source = add_source(world)["id"]
+    edge = Surface(SurfaceRole.GATEWAY, "load_balancer", "edge")
+    world.shield.sent = [
+        LoggedRequest(ts("2026-10-31T11:10:00Z"), edge, "9.9.9.9", "GET", "/", 200, policy="waf"),
+        LoggedRequest(
+            ts("2026-10-31T11:20:00Z"), edge, "9.9.9.9", "GET", "/.env", 200, tags=("secrets",), policy="waf"
+        ),
+        LoggedRequest(
+            ts("2026-10-31T11:30:00Z"), edge, "9.9.9.9", "GET", "/x", 403, blocked=True, policy="waf"
+        ),
+        LoggedRequest(ts("2026-10-31T11:40:00Z"), edge, "8.8.8.8", "GET", "/", 200),
+    ]
+    report = world.client.get("/api/shield/addresses/9.9.9.9", params={"window": "1h"}).json()
+    assert (report["address"], report["window"]) == ("9.9.9.9", "1h")
+    (found,) = report["sources"]
+    trail = found["trail"]
+    assert (found["source_id"], found["problem"], trail["total"], trail["exposed"]) == (source, "", 3, 1)
+    assert (trail["start"], trail["end"], trail["bucket_seconds"]) == (
+        "2026-10-31T11:00:00Z",
+        "2026-10-31T12:00:00Z",
+        60,
+    )
+    assert trail["outcomes"] == {"ok": 2, "client_error": 0, "server_error": 0, "blocked": 1}
+    assert len(trail["series"]["ok"]) == 60 and trail["series"]["blocked"][30] == 1
+    assert [(item["path"], item["statuses"], item["tags"]) for item in trail["answered"]] == [
+        ("/.env", [[200, 1]], ["secrets"]),
+        ("/", [[200, 1]], []),
+    ]
+    assert trail["answered"][0]["surfaces"] == [
+        {"role": "gateway", "platform": "load_balancer", "name": "edge", "scope": ""}
+    ]
+    assert trail["surfaces"] == [
+        [{"role": "gateway", "platform": "load_balancer", "name": "edge", "scope": ""}, 3]
+    ]
+    assert trail["policies"] == [{"name": "waf", "judged": 3, "denied": 1}]
+    assert found["commands"] == [{"policy": "waf", "command": "block 9.9.9.9 in waf of p"}]
+
+
+def test_shield_lists_what_reaches_the_services_directly(world):
+    source = add_source(world)["id"]
+    api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    world.shield.sent = [
+        LoggedRequest(ts("2026-10-31T11:10:00Z"), api, "9.9.9.9", "GET", "/", 200, direct=True),
+        LoggedRequest(
+            ts("2026-10-31T11:20:00Z"),
+            api,
+            "34.1.1.1",
+            "POST",
+            "/run",
+            200,
+            direct=True,
+            caller="Cloud Scheduler",
+        ),
+        LoggedRequest(ts("2026-10-31T11:30:00Z"), api, "9.9.9.9", "GET", "/", 200),
+    ]
+    digest = world.client.get(f"/api/shield/sources/{source}/direct", params={"window": "1h"}).json()
+    assert (digest["outside"], digest["capped"], digest["since"]) == (1, False, "2026-10-31T11:10:00Z")
+    assert digest["callers_capped"] is False
+    (service,) = digest["services"]
+    assert service["surface"] == {"role": "service", "platform": "cloud_run", "name": "api", "scope": ""}
+    assert (service["outside"], service["answered"]) == (1, 1)
+    assert service["callers"] == [["Cloud Scheduler", 1]]
+    assert [(item["ip"], item["count"]) for item in service["senders"]] == [("9.9.9.9", 1)]
+    assert world.client.get("/api/shield/sources/nope/direct").status_code == 404
+    trail = world.client.get("/api/shield/addresses/9.9.9.9", params={"window": "1h"}).json()
+    assert trail["sources"][0]["trail"]["direct"] == 1
+
+
+def test_shield_tells_how_each_service_lets_requests_in(world):
+    source = add_source(world)["id"]
+    api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    world.shield.surfaces = [traffic_of(ok=[5]), traffic_of("jobs", ok=[1])]
+    world.shield.door_of = {
+        "api": Door(
+            api, Access.OPEN, Reach.GATEWAY, "allUsers may invoke it", Access.SIGN_IN, "Identity-Aware Proxy"
+        )
+    }
+    assert world.client.get(f"/api/shield/sources/{source}/doors", params={"window": "1h"}).json() == [
+        {
+            "surface": {"role": "service", "platform": "cloud_run", "name": "api", "scope": ""},
+            "access": "open",
+            "reach": "gateway",
+            "detail": "allUsers may invoke it",
+            # the service asks nothing, but only the gateway reaches it, and that asks for a sign-in
+            "gateway": "sign_in",
+            "gateway_detail": "Identity-Aware Proxy",
+            "guarded": True,
+        },
+        # one the provider could not read
+        {
+            "surface": {"role": "service", "platform": "cloud_run", "name": "jobs", "scope": ""},
+            "access": None,
+            "reach": None,
+            "detail": "",
+            "gateway": None,
+            "gateway_detail": "",
+            "guarded": False,
+        },
+    ]
+    assert world.client.get("/api/shield/sources/nope/doors").status_code == 404
+
+
+def test_shield_refuses_what_is_not_an_address_and_reports_unreadable_sources(world):
+    source = add_source(world)["id"]
+    assert world.client.get("/api/shield/addresses/not-an-ip").status_code == 422
+    assert world.client.get("/api/shield/addresses/9.9.9.9", params={"window": "2h"}).status_code == 422
+    world.shield.error = ShieldError("No permission to read the logs of project 'p'.")
+    report = world.client.get("/api/shield/addresses/2001:db8::1").json()
+    assert report["address"] == "2001:db8::1"
+    assert report["sources"] == [
+        {"source_id": source, "trail": None, "commands": [], "problem": world.shield.error.args[0]}
+    ]

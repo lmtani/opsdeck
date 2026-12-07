@@ -22,10 +22,12 @@ from opsdeck.application.logs import (
 )
 from opsdeck.application.settings import SettingsService
 from opsdeck.application.sharing import ImportChoice, SharingService
+from opsdeck.application.shield import ShieldService
 from opsdeck.application.updates import UpdateService
 from opsdeck.domain.errors import ExternalServiceError, NotFoundError, ValidationError
 from opsdeck.domain.github import EventSubject, FeedSpec
 from opsdeck.domain.logs import LogQuery
+from opsdeck.domain.shield import ShieldWindow
 from opsdeck.presentation import schemas
 
 
@@ -47,12 +49,14 @@ class Services:
         backup: BackupService,
         updates: UpdateService,
         deploys: DeployService,
+        shield: ShieldService,
     ):
         self.links = links
         self.sources = sources
         self.filters = filters
         self.logs = logs
         self.deploys = deploys
+        self.shield = shield
         self.watch = watch
         self.settings = settings
         self.images = images
@@ -252,6 +256,40 @@ def create_app(services: Services, web_dir: Path, images_dir: Path) -> FastAPI:
         targets = [item.to_target() for item in body.targets]
         deploys = services.deploys.deploys(body.source_id, targets, body.start, body.end)
         return [schemas.DeployOut.model_validate(item) for item in deploys]
+
+    # ----- Shield -------------------------------------------------------
+
+    @app.get("/api/shield/standing", response_model=list[schemas.StandingOut])
+    def shield_standing():
+        """Every source's signals over the last hour, for the badge."""
+        return [schemas.StandingOut.model_validate(item) for item in services.shield.standing()]
+
+    @app.get("/api/shield/sources/{source_id}", response_model=schemas.ShieldOverviewOut)
+    def shield_overview(source_id: str, window: ShieldWindow = ShieldWindow.H6):
+        return schemas.ShieldOverviewOut.from_entity(services.shield.overview(source_id, window))
+
+    @app.get("/api/shield/sources/{source_id}/changes", response_model=schemas.ChangeLogOut)
+    def shield_changes(source_id: str):
+        return schemas.ChangeLogOut.model_validate(services.shield.changes(source_id))
+
+    @app.get("/api/shield/sources/{source_id}/refused", response_model=schemas.RefusedDigestOut)
+    def shield_refused(source_id: str, window: ShieldWindow = ShieldWindow.H6):
+        return schemas.RefusedDigestOut.model_validate(services.shield.refused(source_id, window))
+
+    @app.get("/api/shield/sources/{source_id}/doors", response_model=list[schemas.DoorOut])
+    def shield_doors(source_id: str, window: ShieldWindow = ShieldWindow.H6):
+        """How each service on the window's overview lets requests in."""
+        return [schemas.DoorOut.model_validate(item) for item in services.shield.doors(source_id, window)]
+
+    @app.get("/api/shield/sources/{source_id}/direct", response_model=schemas.DirectDigestOut)
+    def shield_direct(source_id: str, window: ShieldWindow = ShieldWindow.H6):
+        """What reached the source's services by their own address, past the gateways."""
+        return schemas.DirectDigestOut.model_validate(services.shield.direct(source_id, window))
+
+    @app.get("/api/shield/addresses/{address}", response_model=schemas.AddressReportOut)
+    def shield_address(address: str, window: ShieldWindow = ShieldWindow.H6):
+        """What one IP address did over the window in every source."""
+        return schemas.AddressReportOut.from_entity(services.shield.address(address, window))
 
     # ----- GitHub feeds -------------------------------------------------
 
