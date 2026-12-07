@@ -1,0 +1,1115 @@
+"""The shield of GCP sources without network: the Cloud Monitoring client
+over httpx.MockTransport, the provider over a fake of that client, and the
+audit-log and request-log parsers over fixtures shaped like real entries
+(trimmed, with made-up names)."""
+
+from datetime import timedelta
+
+import httpx
+import pytest
+from google.auth import exceptions as auth_exceptions
+
+from opsdeck.domain.errors import ShieldError
+from opsdeck.domain.shield import (
+    Access,
+    ChangeKind,
+    Door,
+    Level,
+    Measure,
+    Reach,
+    ShieldFrame,
+    ShieldWindow,
+    Surface,
+    SurfaceRole,
+)
+from opsdeck.infrastructure.shield.gcp.changes import changes_filter, parse_changes
+from opsdeck.infrastructure.shield.gcp.doors import (
+    ServiceAdminClient,
+    app_engine_door,
+    gateway_sign_ins,
+    group_regions,
+    read_doors,
+    run_door,
+)
+from opsdeck.infrastructure.shield.gcp.metrics import MonitoringClient, points
+from opsdeck.infrastructure.shield.gcp.platforms import PROBES
+from opsdeck.infrastructure.shield.gcp.provider import GcpShieldProvider, seasons_ttl
+from opsdeck.infrastructure.shield.gcp.refused import (
+    address_filter,
+    block_command,
+    direct_filter,
+    logins_filter,
+    parse_logins,
+    parse_requests,
+    requests_filter,
+)
+from tests.fakes import gcp_source, ts
+
+SOURCE = gcp_source("proj-x")
+END = ts("2026-10-31T12:00:00Z")
+RUN = "run.googleapis.com/request_count"
+SQL = "cloudsql.googleapis.com/database/network/connections"
+SQL_REFUSED = "cloudsql.googleapis.com/database/mysql/aborted_connects_count"
+BALANCER = "loadbalancing.googleapis.com/https/request_count"
+ARMOR = "networksecurity.googleapis.com/https/request_count"
+
+
+def series(resource=None, metric=None, values=None, period=timedelta(minutes=5), end=END):
+    """A time series as the API sends it: `values` by how many periods before `end`."""
+    pts = [
+        {
+            "interval": {"endTime": (end - ago * period).strftime("%Y-%m-%dT%H:%M:%SZ")},
+            "value": {"int64Value": str(value)},
+        }
+        for ago, value in sorted((values or {}).items())
+    ]
+    return {"resource": {"labels": resource or {}}, "metric": {"labels": metric or {}}, "points": pts}
+
+
+# ----- the Cloud Monitoring client ---------------------------------------------------
+
+
+def client(handler, load=lambda: "creds"):
+    return MonitoringClient(
+        load_credentials=load,
+        headers_for=lambda credentials: {
+            "authorization": f"Bearer {credentials}",
+            "x-goog-user-project": "quota",
+        },
+        transport=httpx.MockTransport(handler),
+    )
+
+
+def read(monitoring, peak=False):
+    return monitoring.time_series(
+        "proj-x",
+        RUN,
+        ("resource.label.service_name",),
+        END - timedelta(hours=1),
+        END,
+        timedelta(minutes=5),
+        peak,
+    )
+
+
+def test_a_read_asks_for_aligned_summed_series_with_the_quota_project():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"timeSeries": [series({"service_name": "api"}, values={0: 7})]})
+
+    assert len(read(client(handler))) == 1
+    request = seen[0]
+    assert request.url.path == "/v3/projects/proj-x/timeSeries"
+    params = request.url.params
+    assert params["filter"] == f'metric.type = "{RUN}"'
+    assert (params["interval.startTime"], params["interval.endTime"]) == (
+        "2026-10-31T11:00:00Z",
+        "2026-10-31T12:00:00Z",
+    )
+    assert (params["aggregation.alignmentPeriod"], params["aggregation.perSeriesAligner"]) == (
+        "300s",
+        "ALIGN_DELTA",
+    )
+    assert params.get_list("aggregation.groupByFields") == ["resource.label.service_name"]
+    assert (
+        request.headers["x-goog-user-project"] == "quota"
+    )  # else the shared gcloud client pays, and is spent
+    read(client(handler), peak=True)
+    assert seen[1].url.params["aggregation.perSeriesAligner"] == "ALIGN_MAX"
+
+
+def test_pages_are_followed():
+    def handler(request):
+        if request.url.params.get("pageToken") == "next":
+            return httpx.Response(200, json={"timeSeries": [series({"service_name": "b"})]})
+        return httpx.Response(
+            200, json={"timeSeries": [series({"service_name": "a"})], "nextPageToken": "next"}
+        )
+
+    assert [item["resource"]["labels"]["service_name"] for item in read(client(handler))] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "expected"),
+    [
+        (403, "Permission monitoring.timeSeries.list denied", "Grant roles/monitoring.viewer"),
+        (
+            403,
+            "Cloud Monitoring API has not been used in project 1 before or it is disabled",
+            "gcloud services enable",
+        ),
+        (404, "not found", "was not found"),
+        (429, "Quota exceeded", "try again in a minute"),
+        (401, "invalid token", "gcloud auth application-default login"),
+        (500, "backend error", "Cloud Monitoring API failed (500): backend error"),
+    ],
+)
+def test_api_failures_say_what_to_do(status, message, expected):
+    monitoring = client(lambda request: httpx.Response(status, json={"error": {"message": message}}))
+    with pytest.raises(ShieldError, match=expected.replace("(", r"\(").replace(")", r"\)")):
+        read(monitoring)
+
+
+def test_network_and_credential_problems_are_shield_errors():
+    def down(request):
+        raise httpx.ConnectError("no route")
+
+    with pytest.raises(ShieldError, match="did not answer"):
+        read(client(down))
+
+    def expired():
+        raise auth_exceptions.RefreshError("invalid_grant: reauth related error")
+
+    with pytest.raises(ShieldError, match="expired or were revoked"):
+        read(client(lambda request: httpx.Response(200, json={}), load=expired))
+
+
+def test_rejected_credentials_are_loaded_again_next_time():
+    loads = []
+
+    def load():
+        loads.append(1)
+        return "creds"
+
+    answers = iter([httpx.Response(401, json={}), httpx.Response(200, json={})])
+    monitoring = client(lambda request: next(answers), load=load)
+    with pytest.raises(ShieldError):
+        read(monitoring)
+    assert read(monitoring) == [] and len(loads) == 2
+
+
+def test_points_are_placed_by_how_many_periods_before_the_end_they_close():
+    item = series(values={0: 5, 2: 9})
+    item["points"].append(
+        {"interval": {"endTime": "2026-10-31T11:57:30Z"}, "value": {"int64Value": "1"}}
+    )  # off the grid
+    item["points"].append({"interval": {"endTime": "2026-10-31T11:50:00Z"}, "value": {"doubleValue": 1.5}})
+    item["points"].append({"interval": {"endTime": "garbage"}, "value": {"int64Value": "1"}})
+    assert points(item, END, timedelta(minutes=5)) == {0: 5.0, 2: 1.5}
+
+
+# ----- the provider ------------------------------------------------------------------
+
+
+class FakeMetrics:
+    """Answers per (metric, period): the series of the window in buckets and
+    of the earlier seasons, which the provider asks for with different periods."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls = []
+
+    def time_series(self, project, metric, group_by, start, end, period, peak=False):
+        self.calls.append((metric, period, start, end, peak))
+        return self.answers.get((metric, period), [])
+
+
+H1 = ShieldWindow.H1
+MINUTE, HOUR = timedelta(minutes=1), timedelta(hours=1)
+
+
+def provider(answers, entries=None):
+    metrics = FakeMetrics(answers)
+    asked = []
+
+    def read_entries(source, filter_, limit):
+        asked.append((filter_, limit))
+        return (entries or {}).get(_kind_of(filter_), [])
+
+    return GcpShieldProvider(metrics, read_entries), metrics, asked
+
+
+def _kind_of(filter_):
+    if "cloudaudit" in filter_:
+        return "changes"
+    return "logins" if "cloudsql_database" in filter_ else "requests"
+
+
+def run(service, code, values, period):
+    return series({"service_name": service}, {"response_code_class": code}, values, period)
+
+
+def test_traffic_puts_each_series_in_its_surfaces_measures_and_buckets():
+    answers = {
+        (RUN, MINUTE): [run("api", "2xx", {0: 30, 59: 10}, MINUTE), run("api", "4xx", {1: 4}, MINUTE)],
+        (RUN, HOUR): [
+            run("api", "2xx", {0: 999, 24: 100, 48: 120, 72: 90, 13: 5000}, HOUR),
+            run("api", "4xx", {24: 3}, HOUR),
+        ],
+    }
+    shield, metrics, _ = provider(answers)
+    (traffic,) = shield.traffic(SOURCE, ShieldFrame(H1, END))
+    assert traffic.surface == Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    ok = traffic.series[Measure.OK]
+    assert (len(ok), ok[0], ok[-1], sum(ok)) == (60, 10, 30, 40)
+    assert traffic.series[Measure.CLIENT_ERROR][-2] == 4
+    assert traffic.series[Measure.SERVER_ERROR] == (0.0,) * 60  # reported by the platform, at zero
+    # the same hour 1, 2 and 3 days ago; hours in between and the window itself are not seasons
+    assert traffic.usual[Measure.OK] == (100, 120, 90)
+    assert traffic.usual[Measure.CLIENT_ERROR] == (3, 0, 0)  # none refused that day: zero, not unknown
+    seasons = next(call for call in metrics.calls if call[0] == RUN and call[1] == HOUR)
+    assert (seasons[2], seasons[3]) == (END - timedelta(days=7, hours=1), END)
+
+
+def test_only_the_platforms_a_project_uses_are_read_and_seasons_are_kept():
+    answers = {
+        (RUN, MINUTE): [run("api", "2xx", {0: 1}, MINUTE)],
+        (RUN, HOUR): [run("api", "2xx", {24: 1}, HOUR)],
+    }
+    shield, metrics, _ = provider(answers)
+    shield.traffic(SOURCE, ShieldFrame(H1, END))
+    assert sorted(call[0] for call in metrics.calls if call[1] == HOUR) == sorted(
+        probe.metric for probe in PROBES
+    )
+    assert [call[0] for call in metrics.calls if call[1] == MINUTE] == [RUN]
+    before = len(metrics.calls)
+    shield.traffic(SOURCE, ShieldFrame(H1, END + timedelta(minutes=4)))
+    assert len(metrics.calls) == before + 1  # the window again, the seasons from memory
+    shield.traffic(SOURCE, ShieldFrame(H1, END + seasons_ttl(H1)))
+    assert len(metrics.calls) == before + 1 + len(PROBES) + 1
+
+
+def test_a_surface_seen_in_earlier_seasons_but_quiet_now_is_still_listed():
+    shield, _, _ = provider({(RUN, HOUR): [run("old", "2xx", {24: 50, 48: 60}, HOUR)]})
+    (traffic,) = shield.traffic(SOURCE, ShieldFrame(H1, END))
+    assert (traffic.surface.name, traffic.requests, traffic.usual[Measure.OK]) == ("old", 0, (50, 60))
+
+
+def test_a_database_gathers_two_metrics_and_drops_the_project_from_its_name():
+    day = timedelta(days=1)
+    frame = ShieldFrame(ShieldWindow.D1, END)
+    bucket = ShieldWindow.D1.bucket
+    db = {"database_id": "proj-x:orders"}
+    answers = {
+        (SQL, bucket): [series(db, values={0: 30, 1: 44}, period=bucket)],
+        (SQL, day): [series(db, values={1: 40, 2: 41}, period=day)],
+        (SQL_REFUSED, bucket): [series(db, values={0: 6}, period=bucket)],
+        (SQL_REFUSED, day): [series(db, values={2: 1}, period=day)],
+    }
+    shield, metrics, _ = provider(answers)
+    (traffic,) = shield.traffic(SOURCE, frame)
+    assert traffic.surface == Surface(SurfaceRole.DATABASE, "cloud_sql", "orders")
+    assert (traffic.total(Measure.CONNECTIONS), traffic.total(Measure.REFUSED)) == (44, 6)
+    assert traffic.usual == {Measure.CONNECTIONS: (40, 41), Measure.REFUSED: (0, 1)}
+    peaks = {call[0]: call[4] for call in metrics.calls}
+    assert peaks[SQL] is True and peaks[SQL_REFUSED] is False  # a level peaks, a count adds up
+
+
+def test_surfaces_come_outside_in_and_a_balancer_without_a_url_map_is_kept():
+    answers = {
+        (RUN, HOUR): [run("api", "2xx", {24: 1}, HOUR)],
+        (BALANCER, HOUR): [
+            series({"url_map_name": ""}, {"response_code_class": "200"}, {24: 1}, HOUR),
+            series({"url_map_name": "edge"}, {"response_code_class": "400"}, {24: 1}, HOUR),
+        ],
+        (ARMOR, HOUR): [series({"policy_name": "waf"}, {"blocked": "true"}, {24: 1}, HOUR)],
+        (SQL, HOUR): [series({"database_id": "proj-x:db"}, values={24: 1}, period=HOUR)],
+    }
+    shield, _, _ = provider(answers)
+    found = shield.traffic(SOURCE, ShieldFrame(H1, END))
+    assert [(item.surface.role.value, item.surface.name) for item in found] == [
+        ("protection", "waf"),
+        ("gateway", "edge"),
+        ("gateway", "unnamed"),
+        ("service", "api"),
+        ("database", "db"),
+    ]
+    assert found[0].usual[Measure.BLOCKED] == (1,) and found[1].usual[Measure.CLIENT_ERROR] == (1,)
+
+
+def test_a_surface_of_another_project_keeps_that_project_as_its_scope():
+    """A project hosting a metrics scope answers for every project it monitors."""
+
+    def run_in(project_id, service):
+        labels = {"service_name": service, "project_id": project_id}
+        return series(labels, {"response_code_class": "2xx"}, {24: 1}, HOUR)
+
+    answers = {(RUN, HOUR): [run_in("proj-x", "api"), run_in("other", "api"), run_in("other", "web")]}
+    shield, _, _ = provider(answers)
+    found = shield.traffic(SOURCE, ShieldFrame(H1, END))
+    assert [(item.surface.scope, item.surface.name) for item in found] == [
+        ("", "api"),  # the source's own
+        ("other", "api"),  # same name, another project: not merged
+        ("other", "web"),
+    ]
+    # set up by project number, the IDs in the series cannot be compared: all its own
+    by_number, _, _ = provider(answers)
+    numbered = by_number.traffic(gcp_source("123456"), ShieldFrame(H1, END))
+    assert {item.surface.scope for item in numbered} == {""}
+
+
+def test_the_longest_window_compares_with_the_weeks_before():
+    week = timedelta(days=7)
+    shield, metrics, _ = provider({(RUN, week): [run("api", "2xx", {1: 700, 2: 800, 4: 600, 5: 1}, week)]})
+    (traffic,) = shield.traffic(SOURCE, ShieldFrame(ShieldWindow.D7, END))
+    assert traffic.usual[Measure.OK] == (700, 800, 600)  # four weeks back, no further
+    assert metrics.calls[0][2] == END - timedelta(days=35)
+
+
+# ----- changes to access and defenses ----------------------------------------------------
+
+ADMIN = "admin@example.com"
+
+
+def audit(timestamp, method, resource_type, labels=None, operation=None, **payload):
+    item = {
+        "timestamp": timestamp,
+        "severity": payload.pop("severity", "NOTICE"),
+        "resource": {"type": resource_type, "labels": labels or {}},
+        "protoPayload": {"methodName": method, "authenticationInfo": {"principalEmail": ADMIN}, **payload},
+    }
+    if operation:
+        item["operation"] = operation
+    return item
+
+
+def delta(action, role, member):
+    return {"action": action, "role": role, "member": member}
+
+
+WEEK = (ts("2026-10-24T12:00:00Z"), END)
+
+
+def summaries(changes):
+    return [(change.kind, change.level, change.summary, change.target) for change in changes]
+
+
+def test_the_filter_names_the_log_rules_out_the_routine_and_asks_for_the_methods():
+    filter_ = changes_filter("proj-x", *WEEK)
+    assert 'logName="projects/proj-x/logs/cloudaudit.googleapis.com%2Factivity"' in filter_
+    assert 'timestamp>="2026-10-24T12:00:00.000000Z" AND timestamp<"2026-10-31T12:00:00.000000Z"' in filter_
+    assert 'NOT resource.type=("gce_instance" OR' in filter_
+    assert 'NOT protoPayload.methodName="iam.serviceAccounts.actAs"' in filter_
+    assert 'protoPayload.methodName:("SetIamPolicy" OR' in filter_ and '"compute.firewalls"' in filter_
+
+
+def test_a_project_policy_update_lists_its_binding_changes():
+    deltas = [
+        delta("ADD", "roles/run.invoker", "allUsers"),
+        delta("ADD", "roles/editor", "user:new@example.com"),
+        delta("ADD", "roles/logging.viewer", "serviceAccount:ci@proj-x.iam.gserviceaccount.com"),
+        delta("REMOVE", "roles/storage.admin", "user:gone@example.com"),
+    ]
+    item = audit(
+        "2026-10-30T10:00:00Z",
+        "SetIamPolicy",
+        "project",
+        {"project_id": "proj-x"},
+        serviceData={"policyDelta": {"bindingDeltas": deltas}},
+    )
+    changes = parse_changes([item], *WEEK)
+    assert summaries(changes) == [
+        (
+            ChangeKind.PUBLIC,
+            Level.ALERT,
+            "Granted roles/run.invoker to allUsers: open to everyone",
+            "project proj-x",
+        ),
+        (ChangeKind.ACCESS, Level.WATCH, "Granted roles/editor to user:new@example.com", "project proj-x"),
+        (
+            ChangeKind.ACCESS,
+            Level.INFO,
+            "Granted roles/logging.viewer to serviceAccount:ci@proj-x.iam.gserviceaccount.com",
+            "project proj-x",
+        ),
+        (
+            ChangeKind.ACCESS,
+            Level.INFO,
+            "Revoked roles/storage.admin from user:gone@example.com",
+            "project proj-x",
+        ),
+    ]
+    assert {change.actor for change in changes} == {ADMIN}
+
+
+def test_a_long_policy_update_is_cut_with_a_count():
+    deltas = [delta("ADD", "roles/viewer", f"user:u{index}@example.com") for index in range(11)]
+    item = audit(
+        "2026-10-30T10:00:00Z",
+        "SetIamPolicy",
+        "project",
+        serviceData={"policyDelta": {"bindingDeltas": deltas}},
+    )
+    changes = parse_changes([item], *WEEK)
+    assert len(changes) == 9 and changes[-1].summary == "…and 3 more binding changes"
+
+
+def test_a_policy_set_without_deltas_says_whether_it_opens_the_resource():
+    labels = {"service_name": "api", "revision_name": "api-1"}
+    open_ = audit(
+        "2026-10-30T10:00:00Z",
+        "google.cloud.run.v1.Services.SetIamPolicy",
+        "cloud_run_revision",
+        labels,
+        request={"policy": {"bindings": [{"role": "roles/run.invoker", "members": ["allUsers"]}]}},
+    )
+    closed = audit(
+        "2026-10-30T11:00:00Z",
+        "google.iam.v1.IAMPolicy.SetIamPolicy",
+        "pubsub_topic",
+        {"topic_id": "jobs"},
+        request={
+            "policy": {"bindings": [{"role": "roles/pubsub.publisher", "members": ["serviceAccount:a@b"]}]}
+        },
+    )
+    assert summaries(parse_changes([open_, closed], *WEEK)) == [
+        (ChangeKind.ACCESS, Level.INFO, "Access policy set (1 binding)", "Pub/Sub topic jobs"),
+        # a deploy may set it every time: worth a look, not an alarm
+        (
+            ChangeKind.PUBLIC,
+            Level.WATCH,
+            "Access policy set, open to everyone (roles/run.invoker)",
+            "Cloud Run service api",
+        ),
+    ]
+
+
+def test_keys_firewalls_policies_and_databases_are_named():
+    items = [
+        audit(
+            "2026-10-30T01:00:00Z",
+            "google.iam.admin.v1.CreateServiceAccountKey",
+            "service_account",
+            {"email_id": "ci@p"},
+        ),
+        audit(
+            "2026-10-30T02:00:00Z",
+            "google.iam.admin.v1.CreateServiceAccount",
+            "service_account",
+            {"email_id": "new@p"},
+        ),
+        audit(
+            "2026-10-30T03:00:00Z",
+            "v1.compute.firewalls.insert",
+            "gce_firewall_rule",
+            {"firewall_rule_id": "allow-all"},
+        ),
+        audit(
+            "2026-10-30T04:00:00Z",
+            "v1.compute.securityPolicies.removeRule",
+            "network_security_policy",
+            {"policy_name": "waf"},
+        ),
+        audit(
+            "2026-10-30T05:00:00Z",
+            "google.appengine.v1.Firewall.UpdateIngressRule",
+            "gae_app",
+            {"module_id": "default"},
+        ),
+        audit(
+            "2026-10-30T06:00:00Z",
+            "cloudsql.users.update",
+            "cloudsql_database",
+            {"database_id": "proj-x:orders"},
+        ),
+        audit(
+            "2026-10-30T07:00:00Z",
+            "cloudsql.instances.update",
+            "cloudsql_database",
+            {"database_id": "proj-x:orders"},
+            request={
+                "body": {"settings": {"ipConfiguration": {"authorizedNetworks": [{"value": "0.0.0.0/0"}]}}}
+            },
+        ),
+        audit(
+            "2026-10-30T08:00:00Z",
+            "cloudsql.instances.patch",
+            "cloudsql_database",
+            {"database_id": "proj-x:orders"},
+        ),
+        audit("2026-10-30T09:00:00Z", "something.Else", "project"),
+    ]
+    assert summaries(parse_changes(items, *WEEK)) == [
+        (ChangeKind.DATABASE, Level.WATCH, "Database settings changed", "Cloud SQL instance orders"),
+        (
+            ChangeKind.PUBLIC,
+            Level.ALERT,
+            "Database opened to every address (0.0.0.0/0)",
+            "Cloud SQL instance orders",
+        ),
+        (
+            ChangeKind.CREDENTIAL,
+            Level.WATCH,
+            "Database user changed (password or host)",
+            "Cloud SQL instance orders",
+        ),
+        (ChangeKind.DEFENSE, Level.WATCH, "App Engine firewall rule changed", "App Engine default"),
+        (ChangeKind.DEFENSE, Level.WATCH, "Protection rule removed", "Cloud Armor policy waf"),
+        (ChangeKind.DEFENSE, Level.WATCH, "Firewall rule created", "firewall rule allow-all"),
+        (ChangeKind.IDENTITY, Level.INFO, "Service account created", "service account new@p"),
+        (ChangeKind.CREDENTIAL, Level.WATCH, "Service account key created", "service account ci@p"),
+    ]
+
+
+def test_an_operation_counts_once_at_its_end_and_a_refused_exposure_is_not_an_alarm():
+    labels = {"policy_name": "waf"}
+    first = audit(
+        "2026-10-30T10:00:00Z",
+        "v1.compute.securityPolicies.patchRule",
+        "network_security_policy",
+        labels,
+        operation={"id": "op-1", "first": True},
+    )
+    last = audit(
+        "2026-10-30T10:00:09Z",
+        "v1.compute.securityPolicies.patchRule",
+        "network_security_policy",
+        labels,
+        operation={"id": "op-1", "last": True},
+    )
+    refused = audit(
+        "2026-10-30T11:00:00Z",
+        "SetIamPolicy",
+        "project",
+        {"project_id": "proj-x"},
+        severity="ERROR",
+        status={"code": 7, "message": "denied"},
+        serviceData={"policyDelta": {"bindingDeltas": [delta("ADD", "roles/viewer", "allUsers")]}},
+    )
+    too_old = audit("2026-10-01T10:00:00Z", "v1.compute.firewalls.insert", "gce_firewall_rule")
+    changes = parse_changes([refused, last, first, too_old, "garbage", {"timestamp": "nope"}], *WEEK)
+    assert [(change.summary, change.at, change.failed, change.level) for change in changes] == [
+        ("Granted roles/viewer to allUsers: open to everyone", ts("2026-10-30T11:00:00Z"), True, Level.WATCH),
+        ("Protection rule changed", ts("2026-10-30T10:00:09Z"), False, Level.INFO),
+    ]
+
+
+# ----- refused requests and logins ---------------------------------------------------------
+
+
+def test_the_request_filter_reads_every_request_log_by_status():
+    filter_ = requests_filter("proj-x", ts("2026-10-31T06:00:00Z"), END)
+    assert filter_.startswith('httpRequest.status>=400 AND (resource.type="http_load_balancer" OR logName=')
+    assert '"projects/proj-x/logs/run.googleapis.com%2Frequests"' in filter_
+    assert '"projects/proj-x/logs/appengine.googleapis.com%2Frequest_log"' in filter_
+    assert 'timestamp>="2026-10-31T06:00:00.000000Z"' in filter_
+    assert 'resource.type="cloudsql_database"' in logins_filter(ts("2026-10-31T06:00:00Z"), END)
+
+
+BALANCER_ENTRY = {
+    "timestamp": "2026-10-31T11:00:00.100Z",
+    "resource": {
+        "type": "http_load_balancer",
+        "labels": {"url_map_name": "edge", "backend_service_name": "b"},
+    },
+    "httpRequest": {
+        "requestMethod": "get",
+        "requestUrl": "https://api.example.com/.env?token=secret",
+        "status": 403,
+        "remoteIp": "9.9.9.9",
+        "userAgent": "zgrab/0.x",
+    },
+    "jsonPayload": {
+        "statusDetails": "denied_by_security_policy",
+        "enforcedSecurityPolicy": {"name": "waf", "outcome": "DENY", "priority": 1000.0},
+        # the API's JSON payloads carry numbers as floats
+        "securityPolicyRequestData": {"remoteIpInfo": {"regionCode": "NL", "asn": 64500.0}},
+    },
+}
+RUN_ENTRY = {
+    "timestamp": "2026-10-31T11:01:00Z",
+    "resource": {"type": "cloud_run_revision", "labels": {"service_name": "api", "revision_name": "api-1"}},
+    "httpRequest": {
+        "requestMethod": "POST",
+        "requestUrl": "https://api.example.com/login",
+        "status": 401,
+        "remoteIp": "8.8.8.8",
+    },
+}
+APP_ENGINE_ENTRY = {
+    "timestamp": "2026-10-31T11:02:00Z",
+    "resource": {"type": "gae_app", "labels": {"module_id": "default", "version_id": "v1"}},
+    "httpRequest": {"status": 404},
+    "protoPayload": {
+        "ip": "7.7.7.7",
+        "method": "GET",
+        "resource": "/wp-login.php?x=1",
+        "status": 404,
+        "userAgent": "Mozilla/5.0",
+        "line": [{"logMessage": "never read"}],
+    },
+}
+
+
+def test_requests_are_read_from_each_platforms_own_shape():
+    other = {
+        "timestamp": "2026-10-31T11:03:00Z",
+        "resource": {"type": "gce_instance"},
+        "httpRequest": {"status": 500},
+    }
+    edge, run_, gae = parse_requests([BALANCER_ENTRY, RUN_ENTRY, APP_ENGINE_ENTRY, other, "garbage"])
+    assert (edge.surface, edge.ip, edge.method, edge.path, edge.status) == (
+        Surface(SurfaceRole.GATEWAY, "load_balancer", "edge"),
+        "9.9.9.9",
+        "GET",
+        "/.env",
+        403,
+    )
+    assert (edge.country, edge.network, edge.blocked, edge.tags, edge.user_agent) == (
+        "NL",
+        "AS64500",
+        True,
+        ("secrets",),
+        "zgrab/0.x",
+    )
+    assert (edge.policy, run_.policy) == ("waf", "")
+    assert (run_.surface.name, run_.ip, run_.path, run_.status, run_.blocked, run_.tags) == (
+        "api",
+        "8.8.8.8",
+        "/login",
+        401,
+        False,
+        (),
+    )
+    assert (gae.surface, gae.ip, gae.method, gae.path, gae.status, gae.tags) == (
+        Surface(SurfaceRole.SERVICE, "app_engine", "default"),
+        "7.7.7.7",
+        "GET",
+        "/wp-login.php",
+        404,
+        ("wordpress", "php"),
+    )
+
+
+def test_refused_logins_are_read_from_mysql_and_postgres_lines():
+    def line(text, at="2026-10-31T11:00:00Z"):
+        labels = {"database_id": "proj-x:orders"}
+        return {
+            "timestamp": at,
+            "resource": {"type": "cloudsql_database", "labels": labels},
+            "textPayload": text,
+        }
+
+    mysql = "2026-10-31T11:00:00.1Z 66 [Note] [MY-010926] [Server] Access denied for user 'root'@'1.2.3.4'"
+    postgres = (
+        '2026-10-31 11:00:01 UTC [9]: db=app,user=app FATAL:  password authentication failed for user "app"'
+    )
+    logins = parse_logins([line(f"{mysql} (using password: YES)"), line(postgres), line("an unrelated line")])
+    assert [(login.database, login.user, login.host) for login in logins] == [
+        ("orders", "root", "1.2.3.4"),
+        ("orders", "app", ""),
+    ]
+
+
+def test_the_provider_reads_changes_and_the_refused_through_the_log_reader():
+    entries = {
+        "changes": [
+            audit(
+                "2026-10-30T03:00:00Z",
+                "v1.compute.firewalls.insert",
+                "gce_firewall_rule",
+                {"firewall_rule_id": "x"},
+            )
+        ],
+        "requests": [BALANCER_ENTRY, RUN_ENTRY],
+        "logins": [],
+    }
+    shield, _, asked = provider({}, entries)
+    assert [change.summary for change in shield.changes(SOURCE, *WEEK)] == ["Firewall rule created"]
+    sample = shield.refused(SOURCE, ts("2026-10-31T06:00:00Z"), END, limit=2)
+    assert (len(sample.requests), sample.logins, sample.capped) == (2, (), True)  # a full page: more exist
+    assert sorted(limit for _, limit in asked) == [2, 300, 500]
+
+
+# ----- one address ---------------------------------------------------------------------------
+
+
+def test_the_address_filter_reads_every_request_of_one_address():
+    filter_ = address_filter("proj-x", "9.9.9.9", ts("2026-10-31T06:00:00Z"), END)
+    assert filter_.startswith(
+        '(httpRequest.remoteIp="9.9.9.9" OR protoPayload.ip="9.9.9.9") AND (resource.type='
+    )
+    assert "status" not in filter_  # answered requests are the point
+    assert '"projects/proj-x/logs/appengine.googleapis.com%2Frequest_log"' in filter_
+    assert 'timestamp>="2026-10-31T06:00:00.000000Z"' in filter_
+
+
+def test_the_block_command_is_a_deny_rule_with_the_priority_left_to_the_user():
+    assert block_command("proj-x", "waf", "9.9.9.9", "2026-10-31") == (
+        "gcloud compute security-policies rules create PRIORITY --project=proj-x --security-policy=waf"
+        " --src-ip-ranges=9.9.9.9/32 --action=deny-403"
+        " --description='Blocked after an OpsDeck review on 2026-10-31'"
+    )
+    command = block_command("proj-x", "my policy; rm -rf ~", "2001:db8::1", "2026-10-31")
+    assert "--security-policy='my policy; rm -rf ~'" in command  # quoted: pasting it runs one command
+    assert "--src-ip-ranges=2001:db8::1/128" in command
+
+
+def test_the_provider_reads_an_address_through_the_log_reader():
+    answered = {
+        **RUN_ENTRY,
+        "httpRequest": {**RUN_ENTRY["httpRequest"], "status": 200, "remoteIp": "9.9.9.9"},
+    }
+    shield, _, asked = provider({}, {"requests": [BALANCER_ENTRY, answered]})
+    sample = shield.requests_from(SOURCE, "9.9.9.9", ts("2026-10-31T06:00:00Z"), END, limit=5)
+    assert [(item.status, item.policy) for item in sample.requests] == [(403, "waf"), (200, "")]
+    assert sample.capped is False
+    ((filter_, limit),) = asked
+    assert 'httpRequest.remoteIp="9.9.9.9"' in filter_ and limit == 5
+    assert shield.block_command(SOURCE, "9.9.9.9", "waf").startswith(
+        "gcloud compute security-policies rules create PRIORITY --project=proj-x --security-policy=waf"
+    )
+
+
+# ----- past the gateways -----------------------------------------------------------------------
+
+
+def run_entry(url, agent="", address="9.9.9.9", status=200):
+    return {
+        "timestamp": "2026-10-31T11:00:00Z",
+        "resource": {"type": "cloud_run_revision", "labels": {"service_name": "api"}},
+        "httpRequest": {
+            "requestMethod": "GET",
+            "requestUrl": url,
+            "status": status,
+            "remoteIp": address,
+            "userAgent": agent,
+        },
+    }
+
+
+def app_engine_entry(host, address="7.7.7.7", agent="Mozilla/5.0"):
+    return {
+        "timestamp": "2026-10-31T11:00:00Z",
+        "resource": {"type": "gae_app", "labels": {"module_id": "default"}},
+        "httpRequest": {"status": 200},
+        "protoPayload": {
+            "ip": address,
+            "host": host,
+            "method": "GET",
+            "resource": "/",
+            "status": 200,
+            "userAgent": agent,
+        },
+    }
+
+
+def test_the_direct_filter_asks_each_platforms_log_for_its_own_address():
+    filter_ = direct_filter("proj-x", ts("2026-10-31T06:00:00Z"), END, callers=False)
+    assert (
+        '(logName="projects/proj-x/logs/run.googleapis.com%2Frequests" AND httpRequest.requestUrl:".run.app")'
+    ) in filter_
+    assert (
+        '(logName="projects/proj-x/logs/appengine.googleapis.com%2Frequest_log"'
+        ' AND protoPayload.host:".appspot.com")'
+    ) in filter_
+    assert "http_load_balancer" not in filter_ and 'timestamp>="2026-10-31T06:00:00.000000Z"' in filter_
+    # the platform's callers are read apart, so they never crowd strangers out
+    callers = (
+        '(httpRequest.userAgent=~"^(Google-Cloud-Scheduler|Google-Cloud-Tasks|APIs-Google|'
+        'GoogleStackdriverMonitoring-UptimeChecks)" OR protoPayload.userAgent=~"^(Google-Cloud-Scheduler|'
+        'Google-Cloud-Tasks|APIs-Google|GoogleStackdriverMonitoring-UptimeChecks)"'
+        ' OR protoPayload.ip=~"^0[.]1[.]0[.]")'
+    )
+    assert f" AND NOT {callers} AND " in filter_
+    assert f" AND {callers} AND " in direct_filter("proj-x", ts("2026-10-31T06:00:00Z"), END, callers=True)
+
+
+def test_a_request_is_direct_by_the_host_it_was_sent_to():
+    own, custom, tricky, gae_own, gae_custom, edge = parse_requests(
+        [
+            run_entry("https://api-abc123-uc.a.run.app/v1/x"),
+            run_entry("https://api.example.com/v1/x"),
+            # the own address only in the query: sent to the custom domain all the same
+            run_entry("https://api.example.com/go?next=https://api-abc123-uc.a.run.app/"),
+            app_engine_entry("default-dot-proj-x.uc.r.appspot.com"),
+            app_engine_entry("www.example.com"),
+            BALANCER_ENTRY,
+        ]
+    )
+    assert [item.direct for item in (own, custom, tricky, gae_own, gae_custom, edge)] == [
+        True,
+        False,
+        False,
+        True,
+        False,
+        False,
+    ]
+
+
+def test_the_platforms_own_callers_are_named():
+    scheduler, tasks, pubsub, stranger, cron, fetch = parse_requests(
+        [
+            run_entry("https://api-abc-uc.a.run.app/run", "Google-Cloud-Scheduler", "34.1.1.1"),
+            run_entry("https://api-abc-uc.a.run.app/run", "Google-Cloud-Tasks", "35.1.1.1"),
+            run_entry("https://api-abc-uc.a.run.app/push", "APIs-Google; (+https://developers.google.com)"),
+            run_entry("https://api-abc-uc.a.run.app/", "curl/8.4.0"),
+            app_engine_entry(
+                "proj-x.appspot.com", "0.1.0.2", "AppEngine-Google; (+http://code.google.com/appengine)"
+            ),
+            # another App Engine app fetching this one says the same, from an ordinary address
+            app_engine_entry(
+                "proj-x.appspot.com", "8.8.8.8", "AppEngine-Google; (+http://code.google.com/appengine)"
+            ),
+        ]
+    )
+    assert [item.caller for item in (scheduler, tasks, pubsub, stranger, cron, fetch)] == [
+        "Cloud Scheduler",
+        "Cloud Tasks",
+        "Pub/Sub",
+        "",
+        "App Engine cron and tasks",
+        "",
+    ]
+
+
+def test_the_provider_reads_strangers_and_callers_apart_and_judges_each_entry_itself():
+    scheduler = run_entry("https://api-abc-uc.a.run.app/run", "Google-Cloud-Scheduler", "34.1.1.1")
+    asked = []
+
+    def read_entries(source, filter_, limit):
+        asked.append((filter_, limit))
+        if " AND NOT (httpRequest.userAgent" in filter_:
+            return [
+                run_entry("https://api-abc-uc.a.run.app/"),
+                # matched the filter by its query string: not sent to the own address
+                run_entry("https://api.example.com/go?next=https://api-abc-uc.a.run.app/"),
+            ]
+        return [scheduler]
+
+    shield = GcpShieldProvider(FakeMetrics({}), read_entries)
+    sample = shield.direct(SOURCE, ts("2026-10-31T06:00:00Z"), END, limit=2)
+    assert [(item.ip, item.caller) for item in sample.requests] == [("9.9.9.9", "")]
+    assert [(item.ip, item.caller) for item in sample.calls] == [("34.1.1.1", "Cloud Scheduler")]
+    assert (sample.capped, sample.calls_capped) == (True, False)  # a full page, whatever the parser kept
+    assert [limit for _, limit in asked] == [2, 2]
+
+
+# ----- how services let requests in ---------------------------------------------------------
+
+API_RUN = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+JOBS_RUN = Surface(SurfaceRole.SERVICE, "cloud_run", "jobs")
+WEB_GAE = Surface(SurfaceRole.SERVICE, "app_engine", "default")
+
+
+def run_service(name, ingress="all", region="us-east1", **notes):
+    annotations = {"run.googleapis.com/ingress": ingress}
+    annotations |= {f"run.googleapis.com/{key.replace('_', '-')}": value for key, value in notes.items()}
+    return {
+        "metadata": {
+            "name": name,
+            "annotations": annotations,
+            "labels": {"cloud.googleapis.com/location": region},
+        }
+    }
+
+
+def invokers(*members):
+    return {"bindings": [{"role": "roles/run.invoker", "members": list(members)}]} if members else {}
+
+
+def test_a_cloud_run_door_is_its_ingress_and_who_may_invoke_it():
+    everyone = run_door(API_RUN, run_service("api"), invokers("allUsers"))
+    assert everyone == Door(API_RUN, Access.OPEN, Reach.ANYWHERE, "allUsers may invoke it")
+    accounts = run_door(API_RUN, run_service("api", "internal"), invokers("allAuthenticatedUsers"))
+    assert (accounts.access, accounts.reach) == (Access.OPEN, Reach.INTERNAL)  # any Google account is anyone
+    private = run_door(
+        API_RUN,
+        run_service("api", "internal-and-cloud-load-balancing"),
+        invokers("serviceAccount:caller@proj-x.iam.gserviceaccount.com"),
+    )
+    assert private == Door(API_RUN, Access.IDENTITY, Reach.GATEWAY, "IAM")
+    assert run_door(API_RUN, run_service("api"), {}).access is Access.IDENTITY  # nobody was granted it
+    behind_iap = run_door(API_RUN, run_service("api", iap_enabled="true"), invokers("allUsers"))
+    assert (behind_iap.access, behind_iap.detail) == (Access.SIGN_IN, "Identity-Aware Proxy")
+    unchecked = run_door(API_RUN, run_service("api", "all", invoker_iam_disabled="true"), {})
+    assert (unchecked.access, unchecked.detail) == (Access.OPEN, "the invoker check is off")
+    unread = run_door(API_RUN, run_service("api"), None, "No permission")
+    assert (unread.access, unread.reach, unread.detail) == (None, Reach.ANYWHERE, "No permission")
+
+
+def test_an_app_engine_door_is_open_unless_a_sign_in_is_in_front():
+    service = {
+        "id": "default",
+        "networkSettings": {"ingressTrafficAllowed": "INGRESS_TRAFFIC_ALLOWED_INTERNAL_AND_LB"},
+    }
+    assert app_engine_door(WEB_GAE, {}, service) == Door(
+        WEB_GAE, Access.OPEN, Reach.GATEWAY, "App Engine has no check of its own"
+    )
+    behind_iap = app_engine_door(WEB_GAE, {"iap": {"enabled": True}}, {"id": "default"})
+    assert (behind_iap.access, behind_iap.reach) == (Access.SIGN_IN, Reach.ANYWHERE)
+
+
+def admin(handler):
+    return ServiceAdminClient(
+        load_credentials=lambda: "creds",
+        headers_for=lambda credentials: {"authorization": f"Bearer {credentials}"},
+        transport=httpx.MockTransport(handler),
+    )
+
+
+def test_doors_are_read_per_platform_and_only_for_the_platforms_asked():
+    asked = []
+
+    def handler(request):
+        asked.append(request.url.path)
+        path = request.url.path
+        if request.url.host == "compute.googleapis.com":
+            return httpx.Response(200, json={})  # no load balancer
+        if path == "/apis/serving.knative.dev/v1/namespaces/proj-x/services":
+            if "continue" not in request.url.params:
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [run_service("api"), run_service("other")],
+                        "metadata": {"continue": "p2"},
+                    },
+                )
+            # the same name in a second region, closed: the widest door counts
+            return httpx.Response(200, json={"items": [run_service("api", "internal", "europe-west1")]})
+        if path.endswith("/locations/us-east1/services/api:getIamPolicy"):
+            return httpx.Response(200, json=invokers("allUsers"))
+        if path.endswith("/locations/europe-west1/services/api:getIamPolicy"):
+            return httpx.Response(200, json={})
+        return httpx.Response(404, json={"error": {"message": "unexpected"}})
+
+    doors = read_doors(admin(handler), "proj-x", [API_RUN, JOBS_RUN])
+    assert doors == [
+        Door(API_RUN, Access.OPEN, Reach.ANYWHERE, "allUsers may invoke it", gateway=Access.OPEN),
+        Door(JOBS_RUN, gateway=Access.OPEN),  # not among the project's services any more
+    ]
+    assert not any("appengine" in path or "/apps/" in path for path in asked)
+    assert not any("services/other" in path for path in asked)  # nobody asked about it
+
+
+def test_a_surface_of_another_project_is_asked_about_there():
+    asked = []
+
+    def handler(request):
+        asked.append(request.url.path)
+        if request.url.path.endswith("/namespaces/other/services"):
+            return httpx.Response(200, json={"items": [run_service("api", "internal")]})
+        if request.url.path.endswith("/namespaces/proj-x/services"):
+            return httpx.Response(200, json={"items": [run_service("api")]})
+        return httpx.Response(200, json=invokers("allUsers"))
+
+    elsewhere = Surface(SurfaceRole.SERVICE, "cloud_run", "api", "other")
+    own, foreign = read_doors(admin(handler), "proj-x", [API_RUN, elsewhere])
+    assert (own.reach, foreign.reach, foreign.surface) == (Reach.ANYWHERE, Reach.INTERNAL, elsewhere)
+    assert "/v1/projects/other/locations/us-east1/services/api:getIamPolicy" in asked
+
+
+def test_a_platform_that_cannot_be_read_leaves_its_doors_unknown_and_says_why():
+    def handler(request):
+        if request.url.host == "run.googleapis.com":
+            return httpx.Response(403, json={"error": {"message": "Permission 'run.services.list' denied"}})
+        if request.url.host == "compute.googleapis.com":
+            return httpx.Response(403, json={"error": {"message": "Required 'compute.backendServices.list'"}})
+        if request.url.path == "/v1/apps/proj-x":
+            return httpx.Response(200, json={"iap": {"enabled": True}})
+        return httpx.Response(200, json={"services": [{"id": "default"}]})
+
+    run_, gae = read_doors(admin(handler), "proj-x", [API_RUN, WEB_GAE])
+    assert (run_.access, run_.reach) == (None, None) and "roles/run.viewer" in run_.detail
+    assert (gae.access, gae.reach, gae.detail) == (Access.SIGN_IN, Reach.ANYWHERE, "Identity-Aware Proxy")
+    # the load balancers could not be read either: what they ask stays unknown, with the reason
+    assert gae.gateway is None and "roles/compute.viewer" in gae.gateway_detail
+
+
+def test_a_policy_that_cannot_be_read_keeps_the_ingress_and_a_disabled_api_says_how_to_enable_it():
+    def handler(request):
+        if request.url.path.endswith(":getIamPolicy"):
+            return httpx.Response(403, json={"error": {"message": "Permission denied"}})
+        if request.url.host == "appengine.googleapis.com":
+            message = "App Engine Admin API has not been used in project 1 before or it is disabled"
+            return httpx.Response(403, json={"error": {"message": message}})
+        return httpx.Response(200, json={"items": [run_service("api", "internal")]})
+
+    run_, gae = read_doors(admin(handler), "proj-x", [API_RUN, WEB_GAE])
+    assert (run_.access, run_.reach) == (None, Reach.INTERNAL) and "roles/run.viewer" in run_.detail
+    assert gae.access is None and "gcloud services enable appengine.googleapis.com" in gae.detail
+
+
+def test_the_provider_reads_doors_only_with_an_admin_client():
+    shield, _, _ = provider({})
+    assert shield.doors(SOURCE, [API_RUN]) == [Door(API_RUN)]
+    with_admin = GcpShieldProvider(
+        FakeMetrics({}),
+        lambda *_: [],
+        admin=admin(lambda request: httpx.Response(200, json={"items": []})),
+    )
+    assert with_admin.doors(SOURCE, [API_RUN]) == [Door(API_RUN, gateway=Access.OPEN)]
+
+
+GROUPS = "https://www.googleapis.com/compute/v1/projects/proj-x/regions"
+
+
+def backend(name, *groups, iap=None):
+    record = {"name": name, "backends": [{"group": f"{GROUPS}/{group}"} for group in groups]}
+    return record if iap is None else record | {"iap": {"enabled": iap}}
+
+
+def serverless(region, name, **target):
+    # the list answers with the other host of the same API
+    link = f"https://compute.googleapis.com/compute/v1/projects/proj-x/regions/{region}/networkEndpointGroups/{name}"
+    return {"selfLink": link} | target
+
+
+def test_a_sign_in_at_the_load_balancer_counts_only_when_every_backend_on_the_way_asks_for_it():
+    backends = [
+        backend("web", "us-east1/networkEndpointGroups/web-neg", iap=True),
+        backend("api", "us-east1/networkEndpointGroups/api-neg", iap=True),
+        backend(
+            "api-internal", "us-east1/networkEndpointGroups/api-neg", iap=False
+        ),  # a way in that asks nothing
+        backend("jobs", "europe-west1/networkEndpointGroups/jobs-neg", iap=True),
+        backend("by-url", "us-east1/networkEndpointGroups/masked-neg", iap=True),
+        backend("vms", "us-east1/instanceGroups/vms"),  # not a serverless group
+    ]
+    assert group_regions(backends) == ["europe-west1", "us-east1"]
+    groups = [
+        serverless("us-east1", "web-neg", appEngine={}),  # no service named: the default one
+        serverless("us-east1", "api-neg", cloudRun={"service": "api"}),
+        serverless("europe-west1", "jobs-neg", appEngine={"service": "jobs"}),
+        serverless("us-east1", "masked-neg", cloudRun={"urlMask": "<service>.example.com"}),
+        serverless("us-east1", "unused-neg", cloudRun={"service": "lonely"}),
+    ]
+    assert gateway_sign_ins(backends, groups) == {
+        ("app_engine", "default"): True,
+        ("cloud_run", "api"): False,
+        ("app_engine", "jobs"): True,
+    }
+
+
+def test_a_door_says_what_the_load_balancer_in_front_asks_and_whether_it_can_be_gone_around():
+    asked = []
+    lb_only = "INGRESS_TRAFFIC_ALLOWED_INTERNAL_AND_LB"
+
+    def handler(request):
+        path = request.url.path
+        asked.append(path)
+        if path == "/compute/v1/projects/proj-x/aggregated/backendServices":
+            scope = {
+                "backendServices": [
+                    backend("web", "us-east1/networkEndpointGroups/web-neg", iap=True),
+                    backend("side", "us-east1/networkEndpointGroups/side-neg", iap=True),
+                ]
+            }
+            return httpx.Response(200, json={"items": {"global": scope, "regions/us-east1": {"warning": {}}}})
+        if path == "/compute/v1/projects/proj-x/regions/us-east1/networkEndpointGroups":
+            groups = [
+                serverless("us-east1", "web-neg", appEngine={"service": "default"}),
+                serverless("us-east1", "side-neg", appEngine={"service": "side"}),
+            ]
+            return httpx.Response(200, json={"items": groups})
+        if path == "/v1/apps/proj-x":
+            return httpx.Response(200, json={})  # no sign-in on the app itself
+        services = [
+            {"id": "default", "networkSettings": {"ingressTrafficAllowed": lb_only}},
+            {"id": "side", "networkSettings": {"ingressTrafficAllowed": "INGRESS_TRAFFIC_ALLOWED_ALL"}},
+            {"id": "bare"},
+        ]
+        return httpx.Response(200, json={"services": services})
+
+    side_gae = Surface(SurfaceRole.SERVICE, "app_engine", "side")
+    bare_gae = Surface(SurfaceRole.SERVICE, "app_engine", "bare")
+    behind, around, bare = read_doors(admin(handler), "proj-x", [WEB_GAE, side_gae, bare_gae])
+    # only through the load balancer, which asks for a sign-in: strangers never reach it
+    assert (behind.access, behind.reach, behind.gateway) == (Access.OPEN, Reach.GATEWAY, Access.SIGN_IN)
+    assert behind.gateway_detail == "Identity-Aware Proxy" and behind.guarded
+    # the same sign-in, but its own address answers without it
+    assert (around.reach, around.gateway, around.guarded) == (Reach.ANYWHERE, Access.SIGN_IN, False)
+    assert (bare.gateway, bare.gateway_detail, bare.guarded) == (Access.OPEN, "", False)
+    assert asked.count("/compute/v1/projects/proj-x/regions/us-east1/networkEndpointGroups") == 1
