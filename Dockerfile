@@ -23,13 +23,16 @@ WORKDIR /build
 # Dependencies get their own layer, invalidated only when the lock changes;
 # then the opsdeck package itself (code and web assets) is installed into the
 # same environment, not editable, so the runtime needs nothing but /app/.venv.
+# uv keeps the wheel it builds of a local project until pyproject.toml changes,
+# and the cache mount outlives the build: without --reinstall-package a second
+# build of changed code with the same pyproject.toml would ship the old wheel.
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project
 COPY README.md ./
 COPY opsdeck ./opsdeck
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-editable
+    uv sync --frozen --no-dev --no-editable --reinstall-package opsdeck
 
 # Empty directory for uploaded card images. Copied with the runtime user as
 # owner, so a fresh volume mounted there starts writable.
