@@ -38,6 +38,19 @@ from opsdeck.domain.logs import (
     SourceCheck,
 )
 from opsdeck.domain.settings import AppSettings, SettingsRepository
+from opsdeck.domain.shield import (
+    DirectSample,
+    Door,
+    LoggedRequest,
+    Measure,
+    RefusedSample,
+    RequestSample,
+    SecurityChange,
+    ShieldProvider,
+    Surface,
+    SurfaceRole,
+    SurfaceTraffic,
+)
 from opsdeck.domain.updates import Release, ReleaseFeed
 
 
@@ -126,6 +139,80 @@ class FakeDeployFeed(DeployFeed):
             raise self.error
         inside = [d for d in self.items if d.target in window.targets and window.start <= d.at < window.end]
         return sorted(inside, key=lambda d: d.at, reverse=True)
+
+
+def traffic_of(name="api", usual=None, role=SurfaceRole.SERVICE, platform="cloud_run", scope="", **series):
+    """A surface's traffic from keyword measures: traffic_of(ok=[5, 5],
+    client_error=[0, 40], usual={"client_error": [2, 3, 1]})."""
+    return SurfaceTraffic(
+        Surface(role, platform, name, scope),
+        {Measure(measure): tuple(float(value) for value in values) for measure, values in series.items()},
+        {
+            Measure(measure): tuple(float(value) for value in values)
+            for measure, values in (usual or {}).items()
+        },
+    )
+
+
+class FakeShieldProvider(ShieldProvider):
+    """Answers the stored surfaces, changes, refused requests and the requests
+    of an address, recording the frames and intervals it was asked for."""
+
+    def __init__(self):
+        self.surfaces: list[SurfaceTraffic] = []
+        self.change_log: list[SecurityChange] = []
+        self.failed: list[LoggedRequest] = []
+        self.sent: list[LoggedRequest] = []  # every request, for requests_from
+        self.door_of: dict[str, Door] = {}  # by service name
+        self.asked_doors: list = []
+        self.capped = False
+        self.error: Exception | None = None
+        self.frames: list = []
+        self.intervals: list = []
+
+    def traffic(self, source, frame):
+        self.frames.append((source.id, frame))
+        if self.error:
+            raise self.error
+        return list(self.surfaces)
+
+    def changes(self, source, start, end):
+        self.intervals.append(("changes", start, end))
+        if self.error:
+            raise self.error
+        return [change for change in self.change_log if start <= change.at < end]
+
+    def refused(self, source, start, end, limit):
+        self.intervals.append(("refused", start, end, limit))
+        if self.error:
+            raise self.error
+        return RefusedSample(requests=tuple(self.failed), capped=self.capped)
+
+    def requests_from(self, source, address, start, end, limit):
+        self.intervals.append(("address", source.id, address, start, end, limit))
+        if self.error:
+            raise self.error
+        return RequestSample(tuple(item for item in self.sent if item.ip == address), self.capped)
+
+    def doors(self, source, surfaces):
+        self.asked_doors.append((source.id, tuple(surfaces)))
+        if self.error:
+            raise self.error
+        return [self.door_of.get(surface.name, Door(surface)) for surface in surfaces]
+
+    def direct(self, source, start, end, limit):
+        self.intervals.append(("direct", start, end, limit))
+        if self.error:
+            raise self.error
+        found = [item for item in self.sent if item.direct]
+        return DirectSample(
+            requests=tuple(item for item in found if not item.caller),
+            capped=self.capped,
+            calls=tuple(item for item in found if item.caller),
+        )
+
+    def block_command(self, source, address, policy):
+        return f"block {address} in {policy} of {source.config['project']}"
 
 
 class FakeLogProvider(LogProvider):

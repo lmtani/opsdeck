@@ -1,0 +1,575 @@
+"""The shield's pure rules: when a measure stands out, what a request looks
+like, which layer's record of a request counts, who is being refused the
+most, what one address did and what reaches the services past the gateways.
+No I/O; every threshold is a constant below, so a signal can always be
+explained ("4xx: 1,204 against a usual 190, the week's highest 310").
+"""
+
+import re
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from statistics import median
+
+from opsdeck.domain.shield import (
+    MIN_SEASONS,
+    REQUEST_MEASURES,
+    DirectSample,
+    FailedLogin,
+    Level,
+    LoggedRequest,
+    Measure,
+    RefusedSample,
+    RequestSample,
+    ShieldWindow,
+    Signal,
+    SignalKind,
+    Surface,
+    SurfaceRole,
+    SurfaceTraffic,
+)
+
+# ----- signals -----------------------------------------------------------------
+
+# A measure stands out when it is this many times its median AND this many
+# times the highest it reached in the earlier seasons: the first asks "is it
+# a lot more than usual", the second "has it been this high lately anyway".
+WATCH = (3.0, 1.5)
+ALERT = (10.0, 3.0)
+
+# Below these, per hour of window, nothing is reported: three 404s against a
+# usual one is not news. Longer windows scale by the square root of their
+# hours, since a day's noise is not 24 times an hour's.
+FLOOR_PER_HOUR: dict[SignalKind, float] = {
+    SignalKind.CLIENT_ERRORS: 30,
+    SignalKind.SERVER_ERRORS: 15,
+    SignalKind.BLOCKED: 30,
+    SignalKind.TRAFFIC: 300,
+    SignalKind.REFUSED: 10,
+}
+CONNECTIONS_FLOOR = 20  # a level, the same for every window
+
+_MEASURE_OF: dict[SignalKind, Measure] = {
+    SignalKind.CLIENT_ERRORS: Measure.CLIENT_ERROR,
+    SignalKind.SERVER_ERRORS: Measure.SERVER_ERROR,
+    SignalKind.BLOCKED: Measure.BLOCKED,
+    SignalKind.REFUSED: Measure.REFUSED,
+    SignalKind.CONNECTIONS: Measure.CONNECTIONS,
+}
+
+
+def floor(kind: SignalKind, window: ShieldWindow) -> float:
+    if kind is SignalKind.CONNECTIONS:
+        return CONNECTIONS_FLOOR
+    hours = window.span / timedelta(hours=1)
+    return FLOOR_PER_HOUR[kind] * hours**0.5
+
+
+def _reading(traffic: SurfaceTraffic, kind: SignalKind) -> tuple[float, tuple[float, ...]] | None:
+    """What was observed and what the earlier seasons came to, for a kind the
+    surface has; TRAFFIC adds up every request measure, season by season."""
+    if kind is SignalKind.TRAFFIC:
+        measures = [measure for measure in REQUEST_MEASURES if measure in traffic.series]
+        if not measures:
+            return None
+        histories = [traffic.usual.get(measure, ()) for measure in measures]
+        seasons = min(len(history) for history in histories)
+        history = tuple(sum(history[index] for history in histories) for index in range(seasons))
+        return traffic.requests, history
+    measure = _MEASURE_OF[kind]
+    if measure not in traffic.series:
+        return None
+    return traffic.total(measure), tuple(traffic.usual.get(measure, ()))
+
+
+def _level(observed: float, usual: float, peak: float) -> Level | None:
+    for level, (over_usual, over_peak) in ((Level.ALERT, ALERT), (Level.WATCH, WATCH)):
+        if observed >= max(usual, 1.0) * over_usual and observed >= peak * over_peak:
+            return level
+    return None
+
+
+def signals(traffic: SurfaceTraffic, window: ShieldWindow) -> list[Signal]:
+    """What stands out on one surface, the most serious first. Without enough
+    earlier seasons there is nothing to compare with, so nothing is said."""
+    found = []
+    for kind in SignalKind:
+        reading = _reading(traffic, kind)
+        if reading is None:
+            continue
+        observed, history = reading
+        if len(history) < MIN_SEASONS or observed < floor(kind, window):
+            continue
+        usual, peak = median(history), max(history)
+        level = _level(observed, usual, peak)
+        if level is not None:
+            found.append(Signal(traffic.surface, kind, level, observed, usual, peak))
+    return sorted(found, key=lambda signal: -signal.level.rank)
+
+
+def by_urgency(found: Iterable[Signal]) -> list[Signal]:
+    """Alerts first, then how far above the usual."""
+    return sorted(found, key=lambda signal: (-signal.level.rank, -signal.observed / max(signal.usual, 1.0)))
+
+
+# ----- what a request looks like --------------------------------------------------
+
+# Requests nobody sends by accident. The first matching tag of each line is
+# kept; a request may carry several.
+_TAGS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "secrets",
+        re.compile(
+            r"/\.env|/\.git(/|$)|/\.aws|/\.ssh|id_rsa|\.htpasswd|wp-config|/\.DS_Store"
+            r"|/(config|credentials|secrets?|settings)\.(json|ya?ml|php|ini|bak)|\.(sql|bak|old)(\.gz)?$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "wordpress",
+        re.compile(r"/wp-(login|admin|content|includes|json)|/xmlrpc\.php|/wordpress", re.IGNORECASE),
+    ),
+    ("php", re.compile(r"\.php\d?(/|$|\?)", re.IGNORECASE)),
+    (
+        "admin",
+        re.compile(
+            r"/phpmyadmin|/pma(/|$)|/manager/html|/actuator|/solr|/jenkins|/server-status|/_ignition"
+            r"|/telescope|/adminer|/hudson|/v2/_catalog|/\.well-known/security\.txt",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "traversal",
+        re.compile(r"\.\./|\.\.%2f|%2e%2e|/etc/passwd|/proc/self|/windows/win\.ini", re.IGNORECASE),
+    ),
+    (
+        "injection",
+        re.compile(
+            r"<script|%3cscript|union[\s+%20]+select|\$\{jndi|/cgi-bin/|/bin/(ba)?sh|;\s*(wget|curl)\s"
+            r"|(\?|&)(cmd|exec)=|sleep\(\d|information_schema",
+            re.IGNORECASE,
+        ),
+    ),
+)
+MAX_PATH = 160
+
+
+def request_tags(target: str) -> tuple[str, ...]:
+    """What a request's target (path and query) gives away: the files, panels
+    and tricks scanners try. Empty for an ordinary request."""
+    return tuple(tag for tag, pattern in _TAGS if pattern.search(target or ""))
+
+
+def plain_path(target: str) -> str:
+    """The path alone: no scheme or host, no query string (which may carry
+    tokens), cut to a readable length."""
+    text = target or ""
+    if "://" in text:
+        text = "/" + text.split("://", 1)[1].partition("/")[2]
+    text = text.split("?", 1)[0].split("#", 1)[0] or "/"
+    return text if len(text) <= MAX_PATH else text[: MAX_PATH - 1] + "…"
+
+
+# ----- one record per request ----------------------------------------------------
+
+SAME_REQUEST = timedelta(seconds=5)
+
+
+def outermost(requests: Sequence[LoggedRequest]) -> list[LoggedRequest]:
+    """A request that came through a load balancer is logged twice: by the
+    balancer and by the service behind it. Keep the balancer's record (it knows
+    the country and the policy) and drop the service's copy: same address,
+    method, path and status within a few seconds. Newest first."""
+    edge: dict[tuple, list[datetime]] = {}
+    for request in requests:
+        if request.surface.role in (SurfaceRole.GATEWAY, SurfaceRole.PROTECTION):
+            edge.setdefault(_identity(request), []).append(request.at)
+    kept = []
+    for request in requests:
+        inner = request.surface.role not in (SurfaceRole.GATEWAY, SurfaceRole.PROTECTION)
+        if inner and any(abs(request.at - at) <= SAME_REQUEST for at in edge.get(_identity(request), ())):
+            continue
+        kept.append(request)
+    return sorted(kept, key=lambda request: request.at, reverse=True)
+
+
+def _identity(request: LoggedRequest) -> tuple:
+    return (request.ip, request.method, request.path, request.status)
+
+
+# ----- who is being refused --------------------------------------------------------
+
+TOP = 12
+
+
+@dataclass(frozen=True)
+class Offender:
+    """One address among the refused requests."""
+
+    ip: str
+    count: int
+    blocked: int  # how many of them a protection policy denied
+    statuses: tuple[tuple[int, int], ...]  # (status, count), the most frequent first
+    paths: tuple[tuple[str, int], ...]  # its most requested paths
+    distinct_paths: int
+    tags: tuple[str, ...]
+    country: str
+    network: str
+    user_agent: str  # the one it used most
+    first: datetime
+    last: datetime
+
+
+@dataclass(frozen=True)
+class Target:
+    """One path among the refused requests."""
+
+    path: str
+    count: int
+    ips: int  # distinct addresses asking for it
+    statuses: tuple[tuple[int, int], ...]
+    tags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class LoginTarget:
+    """Refused logins of one user from one host on one database."""
+
+    database: str
+    user: str
+    host: str
+    count: int
+    last: datetime
+
+
+@dataclass(frozen=True)
+class RefusedDigest:
+    """The refused requests and logins of an interval, summed up. `since` is
+    the oldest request read: with `capped`, older ones exist beyond it."""
+
+    start: datetime
+    end: datetime
+    total: int
+    capped: bool
+    since: datetime | None
+    statuses: tuple[tuple[int, int], ...]
+    tags: tuple[tuple[str, int], ...]
+    offenders: tuple[Offender, ...]
+    targets: tuple[Target, ...]
+    logins: tuple[LoginTarget, ...]
+    login_total: int
+
+
+def _ranked(counter: Counter) -> tuple[tuple, ...]:
+    """(value, count) pairs, the most frequent first, ties in a stable order."""
+    return tuple(sorted(counter.items(), key=lambda pair: (-pair[1], str(pair[0]))))
+
+
+def _tags_of(requests: Iterable[LoggedRequest]) -> tuple[str, ...]:
+    seen = Counter(tag for request in requests for tag in request.tags)
+    return tuple(tag for tag, _ in _ranked(seen))
+
+
+def _offender(ip: str, requests: list[LoggedRequest]) -> Offender:
+    paths = Counter(request.path for request in requests)
+    agents = Counter(request.user_agent for request in requests if request.user_agent)
+    return Offender(
+        ip=ip,
+        count=len(requests),
+        blocked=sum(1 for request in requests if request.blocked),
+        statuses=_ranked(Counter(request.status for request in requests)),
+        paths=_ranked(paths)[:3],
+        distinct_paths=len(paths),
+        tags=_tags_of(requests),
+        country=next((request.country for request in requests if request.country), ""),
+        network=next((request.network for request in requests if request.network), ""),
+        user_agent=_ranked(agents)[0][0] if agents else "",
+        first=min(request.at for request in requests),
+        last=max(request.at for request in requests),
+    )
+
+
+def _target(path: str, requests: list[LoggedRequest]) -> Target:
+    return Target(
+        path=path,
+        count=len(requests),
+        ips=len({request.ip for request in requests}),
+        statuses=_ranked(Counter(request.status for request in requests)),
+        tags=_tags_of(requests),
+    )
+
+
+def _logins(logins: Sequence[FailedLogin]) -> tuple[LoginTarget, ...]:
+    groups: dict[tuple[str, str, str], list[FailedLogin]] = {}
+    for login in logins:
+        groups.setdefault((login.database, login.user, login.host), []).append(login)
+    found = [
+        LoginTarget(database, user, host, len(items), max(item.at for item in items))
+        for (database, user, host), items in groups.items()
+    ]
+    return tuple(sorted(found, key=lambda item: (-item.count, item.database, item.user, item.host))[:TOP])
+
+
+def digest(sample: RefusedSample, start: datetime, end: datetime) -> RefusedDigest:
+    """Who was refused and what they asked for, each request counted once."""
+    requests = outermost(sample.requests)
+    by_ip: dict[str, list[LoggedRequest]] = {}
+    by_path: dict[str, list[LoggedRequest]] = {}
+    for request in requests:
+        by_ip.setdefault(request.ip or "unknown", []).append(request)
+        by_path.setdefault(request.path, []).append(request)
+    offenders = sorted(
+        (_offender(ip, items) for ip, items in by_ip.items()), key=lambda item: (-item.count, item.ip)
+    )
+    targets = sorted(
+        (_target(path, items) for path, items in by_path.items()), key=lambda item: (-item.count, item.path)
+    )
+    return RefusedDigest(
+        start=start,
+        end=end,
+        total=len(requests),
+        capped=sample.capped,
+        since=min((request.at for request in requests), default=None),
+        statuses=_ranked(Counter(request.status for request in requests)),
+        tags=_ranked(Counter(tag for request in requests for tag in request.tags)),
+        offenders=tuple(offenders[:TOP]),
+        targets=tuple(targets[:TOP]),
+        logins=_logins(sample.logins),
+        login_total=len(sample.logins),
+    )
+
+
+# ----- what one address did --------------------------------------------------------
+
+TRAIL_MEASURES = (Measure.OK, Measure.CLIENT_ERROR, Measure.SERVER_ERROR, Measure.BLOCKED)
+SERVER_ERRORS, CLIENT_ERRORS, REDIRECTS, SUCCESSES = 500, 400, 300, 200
+
+
+def outcome(request: LoggedRequest) -> Measure:
+    """What became of a request, in the measures every surface shares. A
+    request a protection policy denied is blocked whatever status it got."""
+    if request.blocked:
+        return Measure.BLOCKED
+    if request.status >= SERVER_ERRORS:
+        return Measure.SERVER_ERROR
+    if request.status >= CLIENT_ERRORS:
+        return Measure.CLIENT_ERROR
+    return Measure.OK
+
+
+def served(request: LoggedRequest) -> bool:
+    """The request got content back: a 2xx nobody denied. A redirect counts as
+    answered, but it hands nothing over."""
+    return not request.blocked and SUCCESSES <= request.status < REDIRECTS
+
+
+@dataclass(frozen=True)
+class TrailPath:
+    """One path an address asked for, among its answered or its refused requests."""
+
+    path: str
+    count: int
+    statuses: tuple[tuple[int, int], ...]
+    tags: tuple[str, ...]
+    surfaces: tuple[Surface, ...]  # where it arrived, the most frequent first
+    last: datetime
+
+
+@dataclass(frozen=True)
+class PolicyVerdict:
+    """What one protection policy did with an address's requests."""
+
+    name: str
+    judged: int
+    denied: int
+
+
+@dataclass(frozen=True)
+class AddressTrail:
+    """Everything one address sent in [start, end), each request counted once.
+    `series` holds one count per `bucket` of the interval, the oldest first;
+    `first` is the oldest request read: with `capped`, older ones exist.
+    `exposed` counts the paths scanners ask for that were served (a 2xx),
+    which is what to look at first; a deny rule does not stop the `direct`
+    requests, which no policy sees."""
+
+    start: datetime
+    end: datetime
+    bucket: timedelta
+    total: int
+    capped: bool
+    first: datetime | None
+    last: datetime | None
+    outcomes: Mapping[Measure, int]
+    series: Mapping[Measure, tuple[int, ...]]
+    statuses: tuple[tuple[int, int], ...]
+    tags: tuple[tuple[str, int], ...]
+    answered: tuple[TrailPath, ...]  # paths answered below 400, the tagged and served first
+    answered_paths: int
+    exposed: int
+    refused: tuple[TrailPath, ...]  # paths answered 4xx or 5xx, or denied
+    refused_paths: int
+    direct: int  # requests that reached a service past every gateway: no policy judged them
+    agents: tuple[tuple[str, int], ...]
+    surfaces: tuple[tuple[Surface, int], ...]
+    policies: tuple[PolicyVerdict, ...]
+    country: str
+    network: str
+
+
+def _trail_path(path: str, requests: list[LoggedRequest]) -> TrailPath:
+    surfaces = _ranked(Counter(request.surface for request in requests))
+    return TrailPath(
+        path=path,
+        count=len(requests),
+        statuses=_ranked(Counter(request.status for request in requests)),
+        tags=_tags_of(requests),
+        surfaces=tuple(surface for surface, _ in surfaces),
+        last=max(request.at for request in requests),
+    )
+
+
+def _by_path(requests: Iterable[LoggedRequest]) -> dict[str, list[LoggedRequest]]:
+    groups: dict[str, list[LoggedRequest]] = {}
+    for request in requests:
+        groups.setdefault(request.path, []).append(request)
+    return groups
+
+
+def trail(sample: RequestSample, start: datetime, end: datetime, bucket: timedelta) -> AddressTrail:
+    """What an address did over [start, end): how its requests ended, when,
+    which paths were answered and which refused, and the policies that judged
+    them."""
+    requests = outermost(sample.requests)
+    buckets = max(1, -((end - start) // -bucket))
+    series = {measure: [0] * buckets for measure in TRAIL_MEASURES}
+    for request in requests:
+        index = min(max(int((request.at - start) / bucket), 0), buckets - 1)
+        series[outcome(request)][index] += 1
+    answered = _by_path(request for request in requests if outcome(request) is Measure.OK)
+    refused = _by_path(request for request in requests if outcome(request) is not Measure.OK)
+    exposed = {path for path, items in answered.items() if any(item.tags and served(item) for item in items)}
+    judged = Counter(request.policy for request in requests if request.policy)
+    denied = Counter(request.policy for request in requests if request.policy and request.blocked)
+    return AddressTrail(
+        start=start,
+        end=end,
+        bucket=bucket,
+        total=len(requests),
+        capped=sample.capped,
+        first=min((request.at for request in requests), default=None),
+        last=max((request.at for request in requests), default=None),
+        outcomes={measure: sum(values) for measure, values in series.items()},
+        series={measure: tuple(values) for measure, values in series.items()},
+        statuses=_ranked(Counter(request.status for request in requests)),
+        tags=_ranked(Counter(tag for request in requests for tag in request.tags)),
+        answered=tuple(
+            sorted(
+                (_trail_path(path, items) for path, items in answered.items()),
+                key=lambda item: (item.path not in exposed, not item.tags, -item.count, item.path),
+            )[:TOP]
+        ),
+        answered_paths=len(answered),
+        exposed=len(exposed),
+        refused=tuple(
+            sorted(
+                (_trail_path(path, items) for path, items in refused.items()),
+                key=lambda item: (-item.count, item.path),
+            )[:TOP]
+        ),
+        refused_paths=len(refused),
+        direct=sum(1 for request in requests if request.direct),
+        agents=_ranked(Counter(request.user_agent for request in requests if request.user_agent))[:3],
+        surfaces=_ranked(Counter(request.surface for request in requests)),
+        policies=tuple(PolicyVerdict(name, count, denied[name]) for name, count in _ranked(judged)),
+        country=next((request.country for request in requests if request.country), ""),
+        network=next((request.network for request in requests if request.network), ""),
+    )
+
+
+# ----- what reaches the services past the gateways -----------------------------------
+
+SENDERS = 5
+
+
+@dataclass(frozen=True)
+class DirectService:
+    """The requests one service got by its own address. `callers` are the
+    platform's own machinery (a scheduler, a task queue), by name; the rest
+    came from `outside`, of which `answered` got an answer below 400: a
+    service that refuses them all is closed to strangers anyway. `statuses`,
+    `tags` and `senders` describe the outside ones only."""
+
+    surface: Surface
+    callers: tuple[tuple[str, int], ...]
+    outside: int
+    answered: int
+    statuses: tuple[tuple[int, int], ...]
+    tags: tuple[str, ...]
+    senders: tuple[Offender, ...]  # the addresses that sent the most
+    distinct_senders: int
+
+
+@dataclass(frozen=True)
+class DirectDigest:
+    """The requests of [start, end) that reached services past every gateway,
+    by service, the ones answering strangers first. `outside` counts the ones
+    no platform caller sent; `since` is the oldest of them read: with
+    `capped`, older ones exist beyond it. With `callers_capped` the callers'
+    counts are lower bounds."""
+
+    start: datetime
+    end: datetime
+    outside: int
+    capped: bool
+    since: datetime | None
+    callers_capped: bool
+    services: tuple[DirectService, ...]
+
+
+def _direct_service(
+    surface: Surface, outside: list[LoggedRequest], calls: list[LoggedRequest]
+) -> DirectService:
+    by_ip: dict[str, list[LoggedRequest]] = {}
+    for request in outside:
+        by_ip.setdefault(request.ip or "unknown", []).append(request)
+    senders = sorted(
+        (_offender(ip, items) for ip, items in by_ip.items()), key=lambda item: (-item.count, item.ip)
+    )
+    return DirectService(
+        surface=surface,
+        callers=_ranked(Counter(request.caller for request in calls)),
+        outside=len(outside),
+        answered=sum(1 for request in outside if outcome(request) is Measure.OK),
+        statuses=_ranked(Counter(request.status for request in outside)),
+        tags=_tags_of(outside),
+        senders=tuple(senders[:SENDERS]),
+        distinct_senders=len(senders),
+    )
+
+
+def direct_digest(sample: DirectSample, start: datetime, end: datetime) -> DirectDigest:
+    """Which services are reached past the gateways, by whom and how they answer."""
+    outside: dict[Surface, list[LoggedRequest]] = {}
+    calls: dict[Surface, list[LoggedRequest]] = {}
+    for request in sample.requests:
+        outside.setdefault(request.surface, []).append(request)
+    for request in sample.calls:
+        calls.setdefault(request.surface, []).append(request)
+    services = sorted(
+        (
+            _direct_service(surface, outside.get(surface, []), calls.get(surface, []))
+            for surface in outside.keys() | calls.keys()
+        ),
+        key=lambda item: (-item.answered, -item.outside, item.surface.platform, item.surface.name),
+    )
+    return DirectDigest(
+        start=start,
+        end=end,
+        outside=len(sample.requests),
+        capped=sample.capped,
+        since=min((request.at for request in sample.requests), default=None),
+        callers_capped=sample.calls_capped,
+        services=tuple(services),
+    )
