@@ -1,6 +1,7 @@
 """The shield's pure rules: when a measure stands out, what a request looks
 like, which layer's record of a request counts, who is being refused the
-most, what one address did and what reaches the services past the gateways.
+most, what one address did, what reaches the services past the gateways and
+what is behind one surface's requests.
 No I/O; every threshold is a constant below, so a signal can always be
 explained ("4xx: 1,204 against a usual 190, the week's highest 310").
 """
@@ -8,20 +9,24 @@ explained ("4xx: 1,204 against a usual 190, the week's highest 310").
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from enum import StrEnum
 from statistics import median
 
 from opsdeck.domain.shield import (
     MIN_SEASONS,
     REQUEST_MEASURES,
+    Access,
     DirectSample,
+    Door,
     FailedLogin,
     Level,
     LoggedRequest,
     Measure,
     RefusedSample,
     RequestSample,
+    RouteMap,
     ShieldWindow,
     Signal,
     SignalKind,
@@ -104,8 +109,49 @@ def signals(traffic: SurfaceTraffic, window: ShieldWindow) -> list[Signal]:
         usual, peak = median(history), max(history)
         level = _level(observed, usual, peak)
         if level is not None:
-            found.append(Signal(traffic.surface, kind, level, observed, usual, peak))
+            hot = stretch(_buckets(traffic, kind), usual, kind is SignalKind.CONNECTIONS)
+            found.append(Signal(traffic.surface, kind, level, observed, usual, peak, *(hot or ())))
     return sorted(found, key=lambda signal: -signal.level.rank)
+
+
+# A bucket belongs to the stretch that stands out when it holds this many
+# times its usual share of the window, and the stretch goes on over this many
+# cooler buckets in a row: errors come in bursts, not one per bucket.
+HOT = 2.0
+GAP = 3
+
+
+def _buckets(traffic: SurfaceTraffic, kind: SignalKind) -> tuple[float, ...]:
+    """The kind's value in each bucket; TRAFFIC adds the request measures up."""
+    if kind is SignalKind.TRAFFIC:
+        series = [traffic.series[measure] for measure in REQUEST_MEASURES if measure in traffic.series]
+        return tuple(sum(values) for values in zip(*series, strict=False))
+    return tuple(traffic.series.get(_MEASURE_OF[kind], ()))
+
+
+def stretch(values: Sequence[float], usual: float, level: bool = False) -> tuple[int, int, bool] | None:
+    """Since when a measure stands out: the stretch of hot buckets around the
+    highest one, as the bucket it began in, the last one it holds and whether
+    it reaches the end of the window (it is still going). `usual` is what the
+    whole window usually comes to: a total shared out over the buckets, or,
+    for a `level`, the level itself. None when nothing was measured."""
+    if not values or max(values) <= 0:
+        return None
+    bar = (usual if level else usual / len(values)) * HOT
+    top = max(range(len(values)), key=lambda index: values[index])
+
+    def edge(step: int) -> int:
+        reached, cool, index = top, 0, top + step
+        while 0 <= index < len(values) and cool <= GAP:
+            if values[index] > bar:
+                reached, cool = index, 0
+            else:
+                cool += 1
+            index += step
+        return reached
+
+    last = edge(1)
+    return edge(-1), last, last >= len(values) - 1 - GAP
 
 
 def by_urgency(found: Iterable[Signal]) -> list[Signal]:
@@ -573,3 +619,130 @@ def direct_digest(sample: DirectSample, start: datetime, end: datetime) -> Direc
         callers_capped=sample.calls_capped,
         services=tuple(services),
     )
+
+
+# ----- what is behind a surface's requests ---------------------------------------
+
+MOSTLY = 0.8  # with this share, the platform's callers or one address are the whole story
+SCANNED = 0.5  # with this share of them asking for what scanners ask for, it is a scan
+ASKED = 8
+
+
+class Pattern(StrEnum):
+    """Who is behind a surface's requests, which says what to do about them."""
+
+    CALLERS = "callers"  # the platform's own machinery: a job of the project's own
+    ONE_SENDER = "one_sender"  # one address
+    SCAN = "scan"  # many of them ask for what scanners ask for
+    SPREAD = "spread"  # many senders and none stands out: it happens to everyone
+
+
+@dataclass(frozen=True)
+class Asked:
+    """One method and path among a surface's requests."""
+
+    method: str
+    path: str
+    count: int
+    ips: int  # distinct addresses asking for it
+    statuses: tuple[tuple[int, int], ...]
+    tags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Breakdown:
+    """A surface's requests of one kind over [start, end), summed up: what was
+    asked for and by whom. `callers` are the platform's own machinery (a
+    scheduler, a task queue), by the name it gives; the rest came from
+    `outside`, and `senders` are the addresses that sent the most of those.
+    `since` is the oldest request read: with `capped`, older ones exist.
+    `pattern` is None when there was nothing to read."""
+
+    start: datetime
+    end: datetime
+    total: int
+    capped: bool
+    since: datetime | None
+    statuses: tuple[tuple[int, int], ...]
+    tags: tuple[tuple[str, int], ...]
+    asked: tuple[Asked, ...]  # the most frequent first
+    distinct_asked: int
+    callers: tuple[tuple[str, int], ...]
+    outside: int
+    senders: tuple[Offender, ...]
+    distinct_senders: int
+    direct: int  # how many came by the service's own address, past every gateway
+    pattern: Pattern | None
+
+
+def _pattern(requests: Sequence[LoggedRequest], outside: int, top_sender: int) -> Pattern | None:
+    total = len(requests)
+    if not total:
+        return None
+    if total - outside >= total * MOSTLY:
+        return Pattern.CALLERS
+    if top_sender >= total * MOSTLY:
+        return Pattern.ONE_SENDER
+    if sum(1 for request in requests if request.tags) >= total * SCANNED:
+        return Pattern.SCAN
+    return Pattern.SPREAD
+
+
+def breakdown(sample: RequestSample, start: datetime, end: datetime) -> Breakdown:
+    """What a surface was asked for and who asked, from the requests read."""
+    requests = sample.requests
+    by_ask: dict[tuple[str, str], list[LoggedRequest]] = {}
+    by_ip: dict[str, list[LoggedRequest]] = {}
+    for request in requests:
+        by_ask.setdefault((request.method, request.path), []).append(request)
+        if not request.caller:
+            by_ip.setdefault(request.ip or "unknown", []).append(request)
+    asked = sorted(
+        (
+            Asked(
+                method=method,
+                path=path,
+                count=len(items),
+                ips=len({item.ip for item in items}),
+                statuses=_ranked(Counter(item.status for item in items)),
+                tags=_tags_of(items),
+            )
+            for (method, path), items in by_ask.items()
+        ),
+        key=lambda item: (-item.count, item.path, item.method),
+    )
+    senders = sorted(
+        (_offender(ip, items) for ip, items in by_ip.items()), key=lambda item: (-item.count, item.ip)
+    )
+    outside = sum(sender.count for sender in senders)
+    return Breakdown(
+        start=start,
+        end=end,
+        total=len(requests),
+        capped=sample.capped,
+        since=min((request.at for request in requests), default=None),
+        statuses=_ranked(Counter(request.status for request in requests)),
+        tags=_ranked(Counter(tag for request in requests for tag in request.tags)),
+        asked=tuple(asked[:ASKED]),
+        distinct_asked=len(asked),
+        callers=_ranked(Counter(request.caller for request in requests if request.caller)),
+        outside=outside,
+        senders=tuple(senders[:SENDERS]),
+        distinct_senders=len(senders),
+        direct=sum(1 for request in requests if request.direct),
+        pattern=_pattern(requests, outside, senders[0].count if senders else 0),
+    )
+
+
+def fronted(door: Door, routes: RouteMap) -> Door:
+    """The door with what the gateways in front of it ask. A sign-in counts
+    only when every route to the service asks for one: a route without it is
+    a way in that asks nothing. Unknown, with the reason, when the routes of
+    the door's place could not be read."""
+    place = door.surface.scope
+    if place in routes.unread:
+        return replace(door, gateway=None, gateway_detail=routes.unread[place])
+    sign_ins = {route.sign_in for route in routes.routes if route.service == door.surface}
+    if sign_ins and "" not in sign_ins:
+        return replace(door, gateway=Access.SIGN_IN, gateway_detail=min(sign_ins))
+    return replace(door, gateway=Access.OPEN, gateway_detail="")

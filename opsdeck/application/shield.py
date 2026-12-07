@@ -1,37 +1,45 @@
 """Use cases of the shield context: each source's surfaces and what stands
 out on them, the changes to its access and defenses, who is refused, what
-reaches its services past the gateways and what one address did across every
-source."""
+reaches its services past the gateways, what is behind one surface's requests
+and what one address did across every source."""
 
 import threading
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from opsdeck.domain.common import utc_now
 from opsdeck.domain.errors import ExternalServiceError, NotFoundError, ValidationError
 from opsdeck.domain.logs import LogSource, LogSourceKind, LogSourceRepository
 from opsdeck.domain.shield import (
+    REQUEST_MEASURES,
     Door,
     Level,
+    Measure,
+    Route,
+    RouteMap,
     SecurityChange,
     ShieldFrame,
     ShieldOverview,
     ShieldProvider,
     ShieldWindow,
     Signal,
+    Surface,
     SurfaceRole,
     client_address,
     shield_window,
 )
 from opsdeck.domain.shield_rules import (
     AddressTrail,
+    Breakdown,
     DirectDigest,
     RefusedDigest,
+    breakdown,
     by_urgency,
     digest,
     direct_digest,
+    fronted,
     signals,
     trail,
 )
@@ -67,6 +75,28 @@ class Standing:
 
 
 @dataclass(frozen=True)
+class Entrances:
+    """How requests get into a source's services: each service's door, with
+    what its gateways ask, and the routes through the gateways. `unread` says
+    why the routes of a place could not be read ("" is the source's own)."""
+
+    doors: tuple[Door, ...] = ()
+    routes: tuple[Route, ...] = ()
+    unread: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SurfaceReport:
+    """What is behind one surface's requests that ended as `measure` (None =
+    however they ended), and where the provider's console shows them."""
+
+    surface: Surface
+    measure: Measure | None
+    breakdown: Breakdown
+    logs_url: str = ""
+
+
+@dataclass(frozen=True)
 class BlockCommand:
     """The command that makes one protection policy deny an address."""
 
@@ -93,6 +123,20 @@ class AddressReport:
     sources: tuple[SourceTrail, ...]
 
 
+def _request_measure(value: Measure | str | None) -> Measure | None:
+    """One of the ways a request ends, or None for all of them."""
+    if value is None or value == "":
+        return None
+    try:
+        measure = Measure(value)
+    except ValueError:
+        measure = None
+    if measure not in REQUEST_MEASURES:
+        allowed = ", ".join(item.value for item in REQUEST_MEASURES)
+        raise ValidationError(f"The measure must be one of {allowed}")
+    return measure
+
+
 class ShieldService:
     """Reads through the provider of the source's kind.
 
@@ -114,6 +158,7 @@ class ShieldService:
         refused_limit: int = 1000,
         address_limit: int = 1000,
         direct_limit: int = 1000,
+        behind_limit: int = 500,
         doors_interval: timedelta = timedelta(minutes=10),
         workers: int = 4,
     ):
@@ -126,6 +171,7 @@ class ShieldService:
         self._refused_limit = refused_limit
         self._address_limit = address_limit
         self._direct_limit = direct_limit
+        self._behind_limit = behind_limit
         self._doors_interval = doors_interval
         self._workers = workers
         self._kept: dict[tuple, tuple[datetime, object]] = {}
@@ -169,23 +215,33 @@ class ShieldService:
 
         return self._kept_or_read(("refused", source.id, chosen), read)
 
-    def doors(self, source_id: str, window: ShieldWindow | str) -> tuple[Door, ...]:
-        """How each service of the window's overview lets requests in. Doors
-        change rarely, so one reading is kept for `doors_interval` and shared
-        by every window showing the same services."""
+    def doors(self, source_id: str, window: ShieldWindow | str) -> Entrances:
+        """How requests get into what the window's overview shows: the door of
+        each service and database and the routes through the gateways, which also say what
+        the gateways in front of a service ask. They change rarely, so one
+        reading is kept for `doors_interval` and shared by every window
+        showing the same surfaces."""
         source, provider = self._source(source_id)
-        services = tuple(
-            traffic.surface
-            for traffic in self.overview(source.id, window).surfaces
-            if traffic.surface.role is SurfaceRole.SERVICE
+        surfaces = tuple(traffic.surface for traffic in self.overview(source.id, window).surfaces)
+        doored = tuple(
+            surface for surface in surfaces if surface.role in (SurfaceRole.SERVICE, SurfaceRole.DATABASE)
         )
-        if not services:
-            return ()
-        return self._kept_or_read(
-            ("doors", source.id, frozenset(services)),
-            lambda _: tuple(provider.doors(source, services)),
-            self._doors_interval,
-        )
+        fronts = tuple(surface for surface in surfaces if surface.role is not SurfaceRole.DATABASE)
+        if not doored and not fronts:
+            return Entrances()
+
+        def read(_: datetime) -> Entrances:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                asked = pool.submit(provider.routes, source, fronts) if fronts else None
+                doors = provider.doors(source, doored) if doored else []
+                routes = asked.result() if asked else RouteMap()
+            # only a service has gateways in front of it
+            doors = [
+                fronted(door, routes) if door.surface.role is SurfaceRole.SERVICE else door for door in doors
+            ]
+            return Entrances(tuple(doors), tuple(routes.routes), dict(routes.unread))
+
+        return self._kept_or_read(("doors", source.id, frozenset(surfaces)), read, self._doors_interval)
 
     def direct(self, source_id: str, window: ShieldWindow | str) -> DirectDigest:
         """What reached the source's services by their own address over the
@@ -199,6 +255,33 @@ class ShieldService:
             return direct_digest(provider.direct(source, start, now, self._direct_limit), start, now)
 
         return self._kept_or_read(("direct", source.id, chosen), read)
+
+    def behind(
+        self, source_id: str, surface: Surface, measure: Measure | str | None, window: ShieldWindow | str
+    ) -> SurfaceReport:
+        """What one surface was asked for over the window and by whom, from
+        its newest `behind_limit` requests that ended as `measure` (None =
+        all of them): what a defender reads next when a measure stands out.
+        A database logs no requests, and a surface living in another place
+        writes its logs there, where this source does not read."""
+        source, provider = self._source(source_id)
+        chosen = shield_window(window)
+        ended = _request_measure(measure)
+        if surface.role is SurfaceRole.DATABASE:
+            raise ValidationError("A database logs no requests to look into")
+        if surface.scope:
+            raise ValidationError(
+                f"'{surface.name}' lives in '{surface.scope}', which writes its own logs: "
+                "add it as a log source to look into its requests"
+            )
+
+        def read(now: datetime) -> SurfaceReport:
+            start = now - chosen.span
+            sample = provider.requests_of(source, surface, ended, start, now, self._behind_limit)
+            url = provider.requests_url(source, surface, ended, start, now)
+            return SurfaceReport(surface, ended, breakdown(sample, start, now), url)
+
+        return self._kept_or_read(("behind", source.id, surface, ended, chosen), read)
 
     def address(self, address: str, window: ShieldWindow | str) -> AddressReport:
         """What one address did over the window in every source, from its
@@ -289,7 +372,8 @@ class ShieldService:
 
     def _forget(self, now: datetime) -> None:
         """Drops the expired readings once many are kept: every address looked
-        up adds its own, unlike the sources and windows, which are few."""
+        up, and every surface looked into, adds its own, unlike the sources and
+        windows, which are few."""
         with self._lock:
             if len(self._kept) <= KEPT_MAX:
                 return

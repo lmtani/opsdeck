@@ -27,7 +27,7 @@ from opsdeck.application.updates import UpdateService
 from opsdeck.domain.errors import ExternalServiceError, NotFoundError, ValidationError
 from opsdeck.domain.github import EventSubject, FeedSpec
 from opsdeck.domain.logs import LogQuery
-from opsdeck.domain.shield import ShieldWindow
+from opsdeck.domain.shield import ShieldWindow, Surface, SurfaceRole
 from opsdeck.presentation import schemas
 
 
@@ -276,15 +276,32 @@ def create_app(services: Services, web_dir: Path, images_dir: Path) -> FastAPI:
     def shield_refused(source_id: str, window: ShieldWindow = ShieldWindow.H6):
         return schemas.RefusedDigestOut.model_validate(services.shield.refused(source_id, window))
 
-    @app.get("/api/shield/sources/{source_id}/doors", response_model=list[schemas.DoorOut])
+    @app.get("/api/shield/sources/{source_id}/doors", response_model=schemas.EntrancesOut)
     def shield_doors(source_id: str, window: ShieldWindow = ShieldWindow.H6):
-        """How each service on the window's overview lets requests in."""
-        return [schemas.DoorOut.model_validate(item) for item in services.shield.doors(source_id, window)]
+        """How requests get into what the window's overview shows: each
+        service's door and the routes through the gateways."""
+        return schemas.EntrancesOut.model_validate(services.shield.doors(source_id, window))
 
     @app.get("/api/shield/sources/{source_id}/direct", response_model=schemas.DirectDigestOut)
     def shield_direct(source_id: str, window: ShieldWindow = ShieldWindow.H6):
         """What reached the source's services by their own address, past the gateways."""
         return schemas.DirectDigestOut.model_validate(services.shield.direct(source_id, window))
+
+    @app.get("/api/shield/sources/{source_id}/behind", response_model=schemas.SurfaceReportOut)
+    def shield_behind(
+        source_id: str,
+        role: SurfaceRole,
+        platform: str,
+        name: str,
+        scope: str = "",
+        measure: str = "",
+        window: ShieldWindow = ShieldWindow.H6,
+    ):
+        """What one surface was asked for and by whom: its requests that ended
+        as `measure` (ok, client_error, server_error, blocked; empty = all)."""
+        surface = Surface(role, platform, name, scope)
+        report = services.shield.behind(source_id, surface, measure, window)
+        return schemas.SurfaceReportOut.model_validate(report)
 
     @app.get("/api/shield/addresses/{address}", response_model=schemas.AddressReportOut)
     def shield_address(address: str, window: ShieldWindow = ShieldWindow.H6):

@@ -1,7 +1,5 @@
 """How Cloud Run services and App Engine services let requests in, read from
-their admin APIs (roles/run.viewer and roles/appengine.appViewer) and, for the
-load balancers in front of them, from the Compute Engine API
-(roles/compute.viewer).
+their admin APIs (roles/run.viewer and roles/appengine.appViewer).
 
 Cloud Run: the ingress setting says where requests may come from; who may
 call is the service's IAM policy (a grant to allUsers or allAuthenticatedUsers
@@ -10,20 +8,21 @@ Identity-Aware Proxy sits in front or the invoker check is switched off.
 App Engine has no such check: the platform lets anyone in unless the app is
 behind Identity-Aware Proxy, and each service has its own ingress setting.
 
-A load balancer reaches a serverless service through a backend service whose
-serverless network endpoint group names it, and Identity-Aware Proxy is
-switched on per backend service. That sign-in only meets the requests that
-come through the load balancer: a service whose ingress is "all" still answers
-at its own address without it.
+Identity-Aware Proxy is more often switched on at a load balancer, which is
+not this module's to read: routes.py reads the load balancers, and the domain
+rule puts what they ask on the door.
+
+Cloud SQL (roles/cloudsql.viewer): an instance without a public address is
+reached from the private network only; with one, the authorized networks say
+who may connect, and with none listed only the Cloud SQL connectors get
+through, which ask IAM first. Every connection still needs a database user.
 
 Nothing here knows what the application does with a request: an open service
 may well ask for a login of its own.
 """
 
-import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 
 from opsdeck.domain.errors import ShieldError
 from opsdeck.domain.shield import Access, Door, Reach, Surface
@@ -32,15 +31,16 @@ from opsdeck.infrastructure.shield.gcp.rest import GoogleRestClient, error_messa
 RUN = "https://run.googleapis.com"
 APP_ENGINE = "https://appengine.googleapis.com/v1"
 COMPUTE = "https://compute.googleapis.com/compute/v1"
+SQL = "https://sqladmin.googleapis.com/v1"
 MAX_PAGES = 5
 IAP = "Identity-Aware Proxy"
 _PRODUCTS = {
     "run": ("Cloud Run Admin API", "the Cloud Run services", "roles/run.viewer"),
     "appengine": ("App Engine Admin API", "the App Engine services", "roles/appengine.appViewer"),
     "compute": ("Compute Engine API", "the load balancers", "roles/compute.viewer"),
+    "sqladmin": ("Cloud SQL Admin API", "the Cloud SQL instances", "roles/cloudsql.viewer"),
 }
-# projects/p/regions/r/networkEndpointGroups/n, whatever host the link was written with
-_GROUP = re.compile(r"/projects/(?P<path>[^/]+/regions/(?P<region>[^/]+)/networkEndpointGroups/[^/?#]+)$")
+NETWORKS_NAMED = 8  # authorized networks spelled out in a door's detail
 EVERYONE = {"allUsers": "allUsers may invoke it", "allAuthenticatedUsers": "any Google account may invoke it"}
 _RUN_REACH = {
     "all": Reach.ANYWHERE,
@@ -57,8 +57,8 @@ _OPENNESS = {Access.OPEN: 0, Access.SIGN_IN: 1, Access.IDENTITY: 2}
 
 
 class ServiceAdminClient(GoogleRestClient):
-    """The few reads of the Cloud Run, App Engine and Compute Engine APIs a
-    door needs."""
+    """The few reads of the Cloud Run, App Engine and Compute Engine APIs
+    the doors and the routes need."""
 
     name = "The Cloud Run, App Engine and Compute Engine APIs"
     scopes = ("https://www.googleapis.com/auth/cloud-platform",)
@@ -97,9 +97,13 @@ class ServiceAdminClient(GoogleRestClient):
 
     def backend_services(self, project: str) -> list[dict]:
         """Every load balancer backend of the project, global and regional:
-        its name, whether Identity-Aware Proxy is on and the groups it sends to."""
+        its name, its Cloud Armor policy, whether Identity-Aware Proxy is on
+        and the groups it sends to."""
         url = f"{COMPUTE}/projects/{project}/aggregated/backendServices"
-        fields = "items/*/backendServices(name,iap/enabled,backends/group),nextPageToken"
+        fields = (
+            "items/*/backendServices(name,iap/enabled,securityPolicy,edgeSecurityPolicy,backends/group),"
+            "nextPageToken"
+        )
         found: list[dict] = []
         token = ""
         for _ in range(MAX_PAGES):
@@ -108,6 +112,38 @@ class ServiceAdminClient(GoogleRestClient):
             scopes = page.get("items")
             for scope in scopes.values() if isinstance(scopes, dict) else ():
                 found += [item for item in _get(scope, "backendServices") or () if isinstance(item, dict)]
+            token = page.get("nextPageToken") or ""
+            if not token:
+                break
+        return found
+
+    def sql_instances(self, project: str) -> list[dict]:
+        url = f"{SQL}/projects/{project}/instances"
+        found: list[dict] = []
+        token = ""
+        for _ in range(MAX_PAGES):
+            page = self._read(url, [("pageToken", token)] if token else [], project, "sqladmin")
+            found += [item for item in page.get("items") or () if isinstance(item, dict)]
+            token = page.get("nextPageToken") or ""
+            if not token:
+                break
+        return found
+
+    def url_maps(self, project: str) -> list[dict]:
+        """Every URL map of the project, global and regional: a load balancer
+        as the metrics name it, with the backends its hosts and paths go to."""
+        url = f"{COMPUTE}/projects/{project}/aggregated/urlMaps"
+        fields = (
+            "items/*/urlMaps(name,defaultService,defaultRouteAction,hostRules,pathMatchers),nextPageToken"
+        )
+        found: list[dict] = []
+        token = ""
+        for _ in range(MAX_PAGES):
+            params = [("fields", fields)] + ([("pageToken", token)] if token else [])
+            page = self._read(url, params, project, "compute")
+            scopes = page.get("items")
+            for scope in scopes.values() if isinstance(scopes, dict) else ():
+                found += [item for item in _get(scope, "urlMaps") or () if isinstance(item, dict)]
             token = page.get("nextPageToken") or ""
             if not token:
                 break
@@ -191,46 +227,48 @@ def app_engine_door(surface: Surface, app: dict, service: dict | None) -> Door:
     return Door(surface, Access.OPEN, reach, "App Engine has no check of its own")
 
 
-def _served(group: dict) -> tuple[str, str] | None:
-    """The (platform, service) a serverless endpoint group leads to; None for
-    any other group and for one that picks the service from the URL."""
-    for key, platform, fallback in (("appEngine", "app_engine", "default"), ("cloudRun", "cloud_run", "")):
-        target = group.get(key)
-        if isinstance(target, dict) and not target.get("urlMask"):
-            name = str(target.get("service") or fallback)
-            return (platform, name) if name else None
-    return None
+def _everyone(network: str) -> bool:
+    """Whether an authorized network is the whole internet (0.0.0.0/0, ::/0)."""
+    return network.strip().endswith("/0")
 
 
-def _group_path(link: object) -> str:
-    found = _GROUP.search(link) if isinstance(link, str) else None
-    return found["path"] if found else ""
-
-
-def group_regions(backends: Sequence[dict]) -> list[str]:
-    """The regions whose endpoint groups the backends send to."""
-    regions = set()
-    for backend in backends:
-        for target in backend.get("backends") or ():
-            found = _GROUP.search(str(_get(target, "group") or ""))
-            if found:
-                regions.add(found["region"])
-    return sorted(regions)
-
-
-def gateway_sign_ins(backends: Sequence[dict], groups: Sequence[dict]) -> dict[tuple[str, str], bool]:
-    """For each (platform, service) a load balancer leads to, whether every
-    backend service on the way asks for a sign-in: one without it is a way in
-    that asks nothing."""
-    served = {_group_path(group.get("selfLink")): _served(group) for group in groups}
-    asks: dict[tuple[str, str], bool] = {}
-    for backend in backends:
-        signs_in = _get(backend, "iap", "enabled") is True
-        for target in backend.get("backends") or ():
-            service = served.get(_group_path(_get(target, "group")))
-            if service:
-                asks[service] = asks.get(service, True) and signs_in
-    return asks
+def sql_door(surface: Surface, instance: dict) -> Door:
+    """A Cloud SQL instance's door: which networks may connect to it, and the
+    settings that weaken it. Every connection needs a database user, so the
+    access is always an identity."""
+    settings = _get(instance, "settings") or {}
+    ip = _get(settings, "ipConfiguration") or {}
+    networks = [item for item in ip.get("authorizedNetworks") or () if isinstance(item, dict)]
+    values = [str(item.get("value") or "") for item in networks]
+    if ip.get("ipv4Enabled") is not True:
+        reach, detail = Reach.INTERNAL, "it has no public address"
+    elif not networks:
+        reach = Reach.GATEWAY
+        detail = "a public address with no authorized network: only the Cloud SQL connectors, which ask IAM"
+    else:
+        reach = Reach.ANYWHERE if any(_everyone(value) for value in values) else Reach.LISTED
+        named = [
+            f"{item.get('name')} ({value})" if item.get("name") else value
+            for item, value in zip(networks, values, strict=True)
+        ]
+        more = len(named) - NETWORKS_NAMED
+        detail = (
+            f"{len(named)} authorized network{'' if len(named) == 1 else 's'}: "
+            + ", ".join(named[:NETWORKS_NAMED])
+            + (f" and {more} more" if more > 0 else "")
+        )
+    cautions = []
+    plain = ip.get("sslMode") == "ALLOW_UNENCRYPTED_AND_ENCRYPTED" or (
+        "sslMode" not in ip and ip.get("requireSsl") is not True
+    )
+    if plain and reach in (Reach.LISTED, Reach.ANYWHERE):
+        cautions.append("Connections may come unencrypted: SSL is not required.")
+    replica = instance.get("instanceType") == "READ_REPLICA_INSTANCE"
+    if not replica and _get(settings, "backupConfiguration", "enabled") is not True:
+        cautions.append("Automated backups are off.")
+    if settings.get("deletionProtectionEnabled") is not True:
+        cautions.append("Deletion protection is off.")
+    return Door(surface, Access.IDENTITY, reach, detail, cautions=tuple(cautions))
 
 
 def _widest(doors: Sequence[Door]) -> Door:
@@ -250,10 +288,13 @@ def read_doors(
     """One door per surface, in order. Each surface is asked about in its own
     project (its scope, else the source's) and only the platforms among the
     surfaces are asked; a platform that cannot be read leaves its doors
-    unknown, with the reason, instead of failing the others, and so do the
-    load balancers of a project for what its gateways ask."""
+    unknown, with the reason, instead of failing the others."""
     known: dict[Surface, Door] = {}
-    for platform, read in (("cloud_run", _run_doors), ("app_engine", _app_engine_doors)):
+    for platform, read in (
+        ("cloud_run", _run_doors),
+        ("app_engine", _app_engine_doors),
+        ("cloud_sql", _sql_doors),
+    ):
         for owner in sorted(
             {surface.scope or project for surface in surfaces if surface.platform == platform}
         ):
@@ -266,36 +307,7 @@ def read_doors(
                 known.update(read(client, owner, mine, workers))
             except ShieldError as error:
                 known.update({surface: Door(surface, detail=str(error)) for surface in mine})
-    doors = [known.get(surface, Door(surface)) for surface in surfaces]
-    fronts: dict[str, dict[tuple[str, str], bool] | str] = {}
-    for owner in sorted({door.surface.scope or project for door in doors}):
-        try:
-            fronts[owner] = _gateways(client, owner, workers)
-        except ShieldError as error:
-            fronts[owner] = str(error)
-    return [_fronted(door, fronts[door.surface.scope or project]) for door in doors]
-
-
-def _fronted(door: Door, front: dict[tuple[str, str], bool] | str) -> Door:
-    if isinstance(front, str):
-        return replace(door, gateway=None, gateway_detail=front)
-    if front.get((door.surface.platform, door.surface.name)):
-        return replace(door, gateway=Access.SIGN_IN, gateway_detail=IAP)
-    return replace(door, gateway=Access.OPEN)
-
-
-def _gateways(client: ServiceAdminClient, project: str, workers: int) -> dict[tuple[str, str], bool]:
-    backends = client.backend_services(project)
-    regions = group_regions(backends)
-    if not regions:
-        return {}
-    with ThreadPoolExecutor(max_workers=min(workers, len(regions))) as pool:
-        groups = [
-            group
-            for found in pool.map(lambda region: client.endpoint_groups(project, region), regions)
-            for group in found
-        ]
-    return gateway_sign_ins(backends, groups)
+    return [known.get(surface, Door(surface)) for surface in surfaces]
 
 
 def _run_doors(client: ServiceAdminClient, project: str, surfaces: Sequence[Surface], workers: int):
@@ -322,3 +334,12 @@ def _app_engine_doors(client: ServiceAdminClient, project: str, surfaces: Sequen
     app = client.app_engine_app(project)
     services = {item.get("id"): item for item in client.app_engine_services(project)}
     return {surface: app_engine_door(surface, app, services.get(surface.name)) for surface in surfaces}
+
+
+def _sql_doors(client: ServiceAdminClient, project: str, surfaces: Sequence[Surface], workers: int):
+    instances = {item.get("name"): item for item in client.sql_instances(project)}
+    return {
+        surface: sql_door(surface, instances[surface.name])
+        for surface in surfaces
+        if surface.name in instances
+    }

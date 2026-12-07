@@ -11,7 +11,7 @@ has no surface with the PROTECTION role.
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
 from ipaddress import ip_address
@@ -190,6 +190,7 @@ class Reach(StrEnum):
 
     ANYWHERE = "anywhere"  # the internet, its own address included
     GATEWAY = "gateway"  # only through a gateway, or from inside
+    LISTED = "listed"  # only from the addresses on a list
     INTERNAL = "internal"  # only from inside
 
 
@@ -198,11 +199,15 @@ class Door:
     """How a service lets requests in. `access` is what the service's own
     platform asks; None = the provider could not tell, and `detail` says why;
     otherwise `detail` names the access in the provider's words ("allUsers
-    may invoke it"). `gateway` is what the gateways in front of it ask:
-    a sign-in when every one of them does (`gateway_detail` names it), open
-    when one does not or there is none, None when that could not be read
-    (`gateway_detail` says why). A sign-in at the gateways only covers the
-    requests that come through them, which `reach` decides."""
+    may invoke it"). `gateway` is what the gateways in front of it ask,
+    which the routes to it say (`shield_rules.fronted`): a sign-in when every
+    one of them does (`gateway_detail` names it), open when one does not or
+    there is none, None when that could not be read (`gateway_detail` says
+    why). A sign-in at the gateways only covers the requests that come
+    through them, which `reach` decides. A database has a door too: its
+    `reach` is which networks may connect and `detail` says it in the
+    provider's words. `cautions` are the settings that weaken a door or what
+    is behind it, in the provider's words, each one a sentence."""
 
     surface: Surface
     access: Access | None = None
@@ -210,6 +215,7 @@ class Door:
     detail: str = ""
     gateway: Access | None = None
     gateway_detail: str = ""
+    cautions: tuple[str, ...] = ()
 
     @property
     def guarded(self) -> bool:
@@ -219,6 +225,31 @@ class Door:
         if self.access in (Access.IDENTITY, Access.SIGN_IN):
             return True
         return self.gateway is Access.SIGN_IN and self.reach in (Reach.GATEWAY, Reach.INTERNAL)
+
+
+@dataclass(frozen=True)
+class Route:
+    """One way in through a gateway: what stands on it and where it leads.
+    `gateway` and `policy` are spelled like the names of their surfaces, so a
+    route ties a gateway, the protection policy judging its requests and the
+    service behind it together."""
+
+    gateway: str
+    name: str  # the route's own name, in the provider's words (a backend service)
+    policy: str = ""  # "" = no protection policy judges its requests
+    sign_in: str = ""  # the sign-in it asks for ("Identity-Aware Proxy"); "" = none
+    service: Surface | None = None  # None = it leads to something the shield draws no surface for
+    hosts: tuple[str, ...] = ()  # the host names it answers for; () = any other
+    scope: str = ""  # the place it lives in, like a surface's
+
+
+@dataclass(frozen=True)
+class RouteMap:
+    """The routes of a source, and the places whose routes could not be read
+    with the reason ("" is the source's own place)."""
+
+    routes: tuple[Route, ...] = ()
+    unread: Mapping[str, str] = field(default_factory=dict)
 
 
 class Level(StrEnum):
@@ -247,7 +278,11 @@ class SignalKind(StrEnum):
 
 @dataclass(frozen=True)
 class Signal:
-    """A measure far above what its surface usually sees."""
+    """A measure far above what its surface usually sees. `since` and `until`
+    are the first and the last bucket of the frame in the stretch that stands
+    out (a `since` of 0 = when the window started, or before it; None =
+    unknown) and `ongoing` says it reaches the window's end
+    (`shield_rules.stretch`)."""
 
     surface: Surface
     kind: SignalKind
@@ -255,6 +290,9 @@ class Signal:
     observed: float
     usual: float  # the median of the earlier seasons
     peak: float  # the highest of the earlier seasons
+    since: int | None = None
+    until: int | None = None
+    ongoing: bool = False
 
 
 @dataclass(frozen=True)
@@ -335,8 +373,8 @@ class RefusedSample:
 
 @dataclass(frozen=True)
 class RequestSample:
-    """The latest requests one address sent in [start, end), whatever became
-    of them. `capped` as in RefusedSample."""
+    """The latest requests of [start, end) that one address sent or one
+    surface got. `capped` as in RefusedSample."""
 
     requests: tuple[LoggedRequest, ...] = ()
     capped: bool = False
@@ -394,9 +432,38 @@ class ShieldProvider(ABC):
         or not, as every layer that logged them saw them."""
 
     @abstractmethod
+    def requests_of(
+        self,
+        source: LogSource,
+        surface: Surface,
+        measure: Measure | None,
+        start: datetime,
+        end: datetime,
+        limit: int,
+    ) -> RequestSample:
+        """The newest `limit` requests `surface` logged in [start, end) that
+        ended as `measure` (None = however they ended). A surface whose
+        requests the provider cannot read is refused with a ValidationError."""
+
+    @abstractmethod
+    def requests_url(
+        self, source: LogSource, surface: Surface, measure: Measure | None, start: datetime, end: datetime
+    ) -> str:
+        """Where the user can read those same requests in the provider's own
+        console; empty when there is no such place."""
+
+    @abstractmethod
     def doors(self, source: LogSource, surfaces: Sequence[Surface]) -> list[Door]:
-        """How each of these services lets requests in: one Door per surface,
-        in the same order, with nothing set where it could not be read."""
+        """How each of these services and databases lets requests in: one
+        Door per surface, in the same order, with nothing set where it could
+        not be read. What
+        the gateways in front ask is not the provider's to say: the routes do."""
+
+    @abstractmethod
+    def routes(self, source: LogSource, surfaces: Sequence[Surface]) -> RouteMap:
+        """The ways in through the gateways of the places these surfaces live
+        in (the source's own always included). A place that cannot be read is
+        reported as unread instead of failing the others."""
 
     @abstractmethod
     def direct(self, source: LogSource, start: datetime, end: datetime, limit: int) -> DirectSample:

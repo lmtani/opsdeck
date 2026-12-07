@@ -1,5 +1,6 @@
-"""Requests answered 4xx or 5xx, the requests of one address, the requests
-that reached a service by its own address, and refused database logins, read
+"""Requests answered 4xx or 5xx, the requests of one address or of one
+surface, the requests that reached a service by its own address, and refused
+database logins, read
 from the logs each platform writes on its own, plus the command that blocks
 an address. Pure functions.
 
@@ -28,8 +29,9 @@ from ipaddress import ip_address
 from urllib.parse import urlsplit
 
 from opsdeck.domain.common import parse_timestamp
+from opsdeck.domain.errors import ValidationError
 from opsdeck.domain.logs import TimeRange
-from opsdeck.domain.shield import FailedLogin, LoggedRequest, Surface, SurfaceRole
+from opsdeck.domain.shield import FailedLogin, LoggedRequest, Measure, Surface, SurfaceRole
 from opsdeck.domain.shield_rules import plain_path, request_tags
 from opsdeck.infrastructure.logs.gcp.expression import range_clause, string_literal
 
@@ -76,6 +78,60 @@ def address_filter(project: str, address: str, start: datetime, end: datetime) -
         f"(httpRequest.remoteIp={literal} OR protoPayload.ip={literal})"
         f" AND {_request_logs(project)} AND {range_clause(TimeRange(start, end))}"
     )
+
+
+def _log(project: str, name: str) -> str:
+    return f"logName={string_literal(f'projects/{project}/logs/{name}')}"
+
+
+# (role, platform) -> the clause picking the requests one surface logged, by its name
+_LOGGED_BY = {
+    (SurfaceRole.SERVICE, "cloud_run"): lambda project, name: (
+        f"{_log(project, 'run.googleapis.com%2Frequests')} AND resource.labels.service_name={name}"
+    ),
+    (SurfaceRole.SERVICE, "app_engine"): lambda project, name: (
+        f"{_log(project, 'appengine.googleapis.com%2Frequest_log')} AND resource.labels.module_id={name}"
+    ),
+    (SurfaceRole.GATEWAY, "load_balancer"): lambda _project, name: (
+        f'resource.type="http_load_balancer" AND resource.labels.url_map_name={name}'
+    ),
+    # a policy writes no log of its own: the balancer's entries name the policy that judged them
+    (SurfaceRole.PROTECTION, "cloud_armor"): lambda _project, name: (
+        f'resource.type="http_load_balancer" AND jsonPayload.enforcedSecurityPolicy.name={name}'
+    ),
+}
+_POLICY_DENIED = 'jsonPayload.enforcedSecurityPolicy.outcome="DENY"'
+# how the metrics count a request: by its status, a policy by its verdict (platforms.py)
+_ENDED = {
+    Measure.OK: "httpRequest.status<400",
+    Measure.CLIENT_ERROR: "httpRequest.status>=400 AND httpRequest.status<500",
+    Measure.SERVER_ERROR: "httpRequest.status>=500",
+    Measure.BLOCKED: _POLICY_DENIED,
+}
+
+
+def surface_clause(project: str, surface: Surface, measure: Measure | None) -> str:
+    """The requests one surface logged that ended as `measure`, None being
+    all of them, in the terms its metrics count them in. A surface that
+    writes no request log the shield knows is refused."""
+    logged_by = _LOGGED_BY.get((surface.role, surface.platform))
+    if logged_by is None:
+        raise ValidationError(f"The shield reads no requests of '{surface.platform}' surfaces")
+    clause = logged_by(project, string_literal(surface.name))
+    if measure is None:
+        return clause
+    if surface.role is SurfaceRole.PROTECTION and measure is Measure.OK:
+        return f"{clause} AND NOT {_POLICY_DENIED}"
+    ended = _ENDED.get(measure)
+    if ended is None:
+        raise ValidationError(f"No request ends as '{measure}'")
+    return f"{clause} AND {ended}"
+
+
+def surface_filter(
+    project: str, surface: Surface, measure: Measure | None, start: datetime, end: datetime
+) -> str:
+    return f"{surface_clause(project, surface, measure)} AND {range_clause(TimeRange(start, end))}"
 
 
 def block_command(project: str, policy: str, address: str, day: str) -> str:

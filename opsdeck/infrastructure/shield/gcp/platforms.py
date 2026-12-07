@@ -101,6 +101,14 @@ PROBES: tuple[Probe, ...] = (
         _always(Measure.CONNECTIONS),
         name=_instance,
     ),
+    Probe(  # the metric above is MySQL's and SQL Server's; PostgreSQL counts its backends per database
+        "cloud_sql",
+        SurfaceRole.DATABASE,
+        "cloudsql.googleapis.com/database/postgresql/num_backends",
+        "database_id",
+        _always(Measure.CONNECTIONS),
+        name=_instance,
+    ),
     Probe(  # MySQL only; PostgreSQL's refused logins show among the refused (refused.py)
         "cloud_sql",
         SurfaceRole.DATABASE,

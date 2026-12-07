@@ -15,6 +15,8 @@ from opsdeck.domain.shield import (
     LoggedRequest,
     Measure,
     Reach,
+    Route,
+    RouteMap,
     ShieldWindow,
     Surface,
     SurfaceRole,
@@ -181,6 +183,46 @@ def test_direct_requests_are_read_over_the_window_and_kept(world):
         service.direct("nope", "6h")
 
 
+def test_what_is_behind_a_surface_is_read_from_its_own_requests_of_one_kind(world):
+    provider, _, service = world
+    api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    other = Surface(SurfaceRole.SERVICE, "cloud_run", "orders")
+    provider.sent = [
+        LoggedRequest(ts("2026-10-31T11:30:00Z"), api, "203.0.113.7", "POST", "/jobs/export", 500),
+        LoggedRequest(ts("2026-10-31T11:31:00Z"), api, "203.0.113.7", "GET", "/", 200),
+        LoggedRequest(ts("2026-10-31T11:32:00Z"), other, "203.0.113.7", "GET", "/", 500),
+    ]
+    report = service.behind("s1", api, "server_error", "6h")
+    start, end = ts("2026-10-31T06:00:30Z"), ts("2026-10-31T12:00:30Z")
+    assert provider.intervals == [("surface", api, Measure.SERVER_ERROR, start, end, 500)]
+    assert (report.surface, report.measure, report.breakdown.total) == (api, Measure.SERVER_ERROR, 1)
+    assert report.breakdown.asked[0].path == "/jobs/export"
+    assert report.logs_url == "https://console.example/proj-x/api/server_error"
+    service.behind("s1", api, Measure.SERVER_ERROR, "6h")
+    assert len(provider.intervals) == 1  # kept, like every reading
+    # without a measure: however its requests ended
+    everything = service.behind("s1", api, "", "6h")
+    assert (everything.measure, everything.breakdown.total) == (None, 2)
+    assert everything.logs_url.endswith("/api/all")
+
+
+def test_only_surfaces_that_log_requests_here_can_be_looked_into(world):
+    provider, _, service = world
+    database = Surface(SurfaceRole.DATABASE, "cloud_sql", "main")
+    elsewhere = Surface(SurfaceRole.SERVICE, "cloud_run", "api", "proj-z")
+    api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    with pytest.raises(ValidationError, match="logs no requests"):
+        service.behind("s1", database, None, "6h")
+    with pytest.raises(ValidationError, match="lives in 'proj-z'"):
+        service.behind("s1", elsewhere, None, "6h")
+    for measure in ("connections", "refused", "nonsense"):
+        with pytest.raises(ValidationError, match="must be one of ok, client_error"):
+            service.behind("s1", api, measure, "6h")
+    with pytest.raises(NotFoundError):
+        service.behind("nope", api, None, "6h")
+    assert provider.intervals == []
+
+
 def test_doors_are_asked_for_the_services_of_the_overview_and_kept_longer(world):
     provider, clock, service = world
     api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
@@ -188,9 +230,13 @@ def test_doors_are_asked_for_the_services_of_the_overview_and_kept_longer(world)
         traffic_of(ok=[5]),
         traffic_of("edge", role=SurfaceRole.GATEWAY, platform="load_balancer", ok=[5]),
     ]
+    edge = Surface(SurfaceRole.GATEWAY, "load_balancer", "edge")
     provider.door_of = {"api": Door(api, Access.IDENTITY, Reach.ANYWHERE, "IAM")}
-    assert service.doors("s1", "6h") == (Door(api, Access.IDENTITY, Reach.ANYWHERE, "IAM"),)
+    # the routes were read and none leads to it: nothing in front asks anything
+    known = Door(api, Access.IDENTITY, Reach.ANYWHERE, "IAM", gateway=Access.OPEN)
+    assert service.doors("s1", "6h").doors == (known,)
     assert provider.asked_doors == [("s1", (api,))]  # the gateway has no door
+    assert provider.asked_routes == [("s1", (api, edge))]  # but it is a place to read routes of
     assert provider.frames[0][1].window == ShieldWindow.H6
     clock.tick(minutes=9)
     service.doors("s1", "6h")
@@ -210,6 +256,41 @@ def test_doors_are_read_again_when_the_services_on_screen_change(world):
     assert [len(asked) for _, asked in provider.asked_doors] == [1, 2]
 
 
+def test_the_routes_say_what_the_gateways_in_front_of_a_service_ask(world):
+    provider, _, service = world
+    api, shop = (Surface(SurfaceRole.SERVICE, "cloud_run", name) for name in ("api", "shop"))
+    provider.surfaces = [
+        traffic_of(ok=[5]),
+        traffic_of("shop", ok=[5]),
+        traffic_of("far", ok=[5], scope="proj-z"),
+        traffic_of("orders", role=SurfaceRole.DATABASE, platform="cloud_sql", connections=[3]),
+    ]
+    provider.door_of = {
+        "api": Door(api, Access.OPEN, Reach.GATEWAY, "allUsers may invoke it"),
+        "shop": Door(shop, Access.OPEN, Reach.GATEWAY, "allUsers may invoke it"),
+    }
+    routes = (
+        Route("edge", "api-backend", "waf", "Identity-Aware Proxy", api),
+        Route("edge", "shop-backend", "waf", "Identity-Aware Proxy", shop),
+        Route("edge", "shop-internal", "", "", shop),  # a way to the shop that asks nothing
+    )
+    provider.route_map = RouteMap(routes, {"proj-z": "No permission to read the load balancers."})
+    entrances = service.doors("s1", "1h")
+    behind, around, unread, database = entrances.doors
+    # a database has a door too, but no gateway in front of it to ask anything
+    assert (database.surface.name, database.gateway, database.gateway_detail) == ("orders", None, "")
+    assert (behind.gateway, behind.gateway_detail, behind.guarded) == (
+        Access.SIGN_IN,
+        "Identity-Aware Proxy",
+        True,
+    )
+    assert (around.gateway, around.guarded) == (Access.OPEN, False)
+    assert (unread.gateway, unread.gateway_detail) == (None, "No permission to read the load balancers.")
+    assert entrances.routes == routes and dict(entrances.unread) == dict(provider.route_map.unread)
+    # databases are not a place to look for load balancers
+    assert [surface.name for surface in provider.asked_routes[0][1]] == ["api", "shop", "far"]
+
+
 def test_a_surface_living_in_a_place_another_source_watches_is_left_to_it(world):
     provider, _, service = world
     mine, theirs, nobodys = (
@@ -219,12 +300,18 @@ def test_a_surface_living_in_a_place_another_source_watches_is_left_to_it(world)
     )
     provider.surfaces = [mine, theirs, nobodys]
     assert service.overview("s1", "1h").surfaces == (mine, nobodys)
-    assert [door.surface.name for door in service.doors("s1", "1h")] == ["api", "lab"]
+    assert [door.surface.name for door in service.doors("s1", "1h").doors] == ["api", "lab"]
 
 
 def test_a_source_without_services_has_no_doors_to_ask_for(world):
     provider, _, service = world
-    assert service.doors("s1", "6h") == () and provider.asked_doors == []
+    assert service.doors("s1", "6h").doors == () and provider.asked_doors == []
+    assert provider.asked_routes == []
+    # databases alone: their doors are read, and there is no load balancer to look for
+    orders = traffic_of("orders", role=SurfaceRole.DATABASE, platform="cloud_sql", connections=[3])
+    provider.surfaces = [orders]
+    assert [door.surface for door in service.doors("s1", "1h").doors] == [orders.surface]
+    assert provider.asked_routes == []
     with pytest.raises(NotFoundError):
         service.doors("nope", "6h")
 

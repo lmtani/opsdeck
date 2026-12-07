@@ -1,6 +1,6 @@
 """The shield's pure rules: when a measure stands out, what a request looks
-like, which layer's record of a request counts, who is refused the most and
-what one address did."""
+like, which layer's record of a request counts, who is refused the most,
+what one address did and what is behind one surface's requests."""
 
 from datetime import timedelta
 
@@ -8,13 +8,18 @@ import pytest
 
 from opsdeck.domain.errors import ValidationError
 from opsdeck.domain.shield import (
+    Access,
     DirectSample,
+    Door,
     FailedLogin,
     Level,
     LoggedRequest,
     Measure,
+    Reach,
     RefusedSample,
     RequestSample,
+    Route,
+    RouteMap,
     ShieldFrame,
     ShieldWindow,
     SignalKind,
@@ -24,14 +29,18 @@ from opsdeck.domain.shield import (
     shield_window,
 )
 from opsdeck.domain.shield_rules import (
+    Pattern,
+    breakdown,
     by_urgency,
     digest,
     direct_digest,
     floor,
+    fronted,
     outermost,
     plain_path,
     request_tags,
     signals,
+    stretch,
     trail,
 )
 from tests.fakes import traffic_of, ts
@@ -161,6 +170,45 @@ def test_blocked_requests_and_database_measures_signal_too():
         (SignalKind.REFUSED, Level.ALERT),
         (SignalKind.CONNECTIONS, Level.WATCH),
     ]
+
+
+def test_a_stretch_starts_where_the_hot_buckets_begin_and_may_still_be_going():
+    quiet = [0.0] * 12
+    # usually 12 a window, one per bucket: a bucket is hot above 2
+    assert stretch([*quiet, 9, 8, 0, 0, 7, 9, 8, 9], usual=24) == (
+        12,
+        19,
+        True,
+    )  # two cool buckets do not end it
+    assert stretch([1, 0, 9, 9, 8, *quiet], usual=24) == (2, 4, False)  # over long before the window ends
+    assert stretch([9, 9, 9, 9, *quiet], usual=24) == (0, 3, False)  # it began with the window, or before
+    # the stretch around the highest bucket, not an earlier burst
+    assert stretch([0, 9, 0, 0, 0, 0, 30, 20, *quiet], usual=24) == (6, 7, False)
+    assert stretch([], usual=5) is None and stretch(quiet, usual=5) is None
+
+
+def test_a_level_is_compared_with_the_usual_level_not_with_a_share_of_it():
+    # usually 20 open connections: a bucket is hot above 40, whatever the number of buckets
+    assert stretch([18, 22, 19, 90, 95, 30, 21, 20, 19, 20, 22], usual=20, level=True) == (3, 4, False)
+    assert stretch([18, 22, 19, 90, 95], usual=20, level=True) == (3, 4, True)
+
+
+def test_a_signal_says_since_when_it_stands_out():
+    usual = {"ok": [1000] * 7, "server_error": [2, 3, 1, 2, 4, 2, 3]}
+    errors = [0] * 40 + [12, 15, 14, 16] * 5
+    found = signals(traffic_of(ok=[20] * 60, server_error=errors, usual=usual), ShieldWindow.H1)
+    assert [(item.kind, item.since, item.until, item.ongoing) for item in found] == [
+        (SignalKind.SERVER_ERRORS, 40, 59, True)
+    ]
+    # all the traffic at once: every request measure added up, bucket by bucket
+    flood = traffic_of(
+        ok=[10] * 50 + [900] * 10,
+        client_error=[0] * 50 + [100] * 10,
+        usual={"ok": [600] * 7, "client_error": [0] * 7},
+    )
+    assert [
+        (item.kind, item.since) for item in signals(flood, ShieldWindow.H1) if item.kind is SignalKind.TRAFFIC
+    ] == [(SignalKind.TRAFFIC, 50)]
 
 
 def test_signals_are_listed_alerts_first_then_by_how_far_above_the_usual():
@@ -414,3 +462,102 @@ def test_direct_requests_are_told_by_who_sent_them_and_how_they_were_answered():
 def test_nothing_direct_is_an_empty_digest():
     result = direct_digest(DirectSample(), ts("2026-10-31T06:00:00Z"), NOON)
     assert (result.outside, result.since, result.services) == (0, None, ())
+
+
+def test_a_sign_in_at_the_gateways_counts_only_when_every_route_to_the_service_asks_for_it():
+    api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    far = Surface(SurfaceRole.SERVICE, "cloud_run", "api", "elsewhere")  # the same name in another place
+    door = Door(api, Access.OPEN, Reach.GATEWAY, "allUsers may invoke it")
+    asking = Route("edge", "api-backend", "waf", "Identity-Aware Proxy", api)
+    bare = Route("edge", "api-internal", "", "", api)
+    other = Route("edge", "far-backend", "", "", far, scope="elsewhere")
+
+    behind = fronted(door, RouteMap((asking, other)))
+    assert (behind.gateway, behind.gateway_detail, behind.guarded) == (
+        Access.SIGN_IN,
+        "Identity-Aware Proxy",
+        True,
+    )
+    assert fronted(door, RouteMap((asking, bare))).gateway is Access.OPEN  # one way in asks nothing
+    assert fronted(door, RouteMap(())).gateway is Access.OPEN  # no gateway leads to it
+    # a sign-in at the gateway does not cover a service that also answers at its own address
+    reachable = Door(api, Access.OPEN, Reach.ANYWHERE)
+    assert fronted(reachable, RouteMap((asking,))).guarded is False
+    unread = fronted(
+        Door(far, Access.OPEN, Reach.GATEWAY), RouteMap((asking,), {"elsewhere": "No permission."})
+    )
+    assert (unread.gateway, unread.gateway_detail, unread.guarded) == (None, "No permission.", False)
+
+
+# ----- what is behind a surface's requests -------------------------------------------
+
+
+def asked(minute, path="/jobs/export", status=500, ip="203.0.113.7", method="POST", **extra):
+    return LoggedRequest(ts(f"2026-10-31T11:{minute:02d}:00Z"), API, ip, method, path, status, **extra)
+
+
+def behind(*requests, capped=False):
+    return breakdown(RequestSample(tuple(requests), capped), ts("2026-10-31T11:00:00Z"), NOON)
+
+
+def test_a_job_of_the_projects_own_is_told_from_strangers():
+    found = behind(
+        *(
+            asked(minute, ip=f"198.51.100.{minute % 3}", caller="Cloud Tasks", direct=True)
+            for minute in range(9)
+        ),
+        asked(30, "/login", 502, method="GET"),
+    )
+    assert (found.pattern, found.total, found.outside, found.direct) == (Pattern.CALLERS, 10, 1, 9)
+    assert found.callers == (("Cloud Tasks", 9),)
+    assert [(item.method, item.path, item.count, item.ips, item.statuses) for item in found.asked] == [
+        ("POST", "/jobs/export", 9, 3, ((500, 9),)),
+        ("GET", "/login", 1, 1, ((502, 1),)),
+    ]
+    # the callers' addresses are the platform's, not somebody to follow
+    assert [(sender.ip, sender.count) for sender in found.senders] == [("203.0.113.7", 1)]
+    assert (found.distinct_asked, found.distinct_senders, found.since) == (2, 1, ts("2026-10-31T11:00:00Z"))
+
+
+def test_one_address_a_scan_and_everyone_are_three_different_stories():
+    one = behind(
+        *(asked(minute, status=404) for minute in range(8)),
+        asked(9, ip="203.0.113.9"),
+        asked(10, ip="203.0.113.10"),
+    )
+    assert (one.pattern, one.senders[0].ip, one.senders[0].count, one.distinct_senders) == (
+        Pattern.ONE_SENDER,
+        "203.0.113.7",
+        8,
+        3,
+    )
+    scan = behind(
+        *(
+            asked(minute, "/.env", 404, ip=f"203.0.113.{minute}", method="GET", tags=("secrets",))
+            for minute in range(5)
+        ),
+        *(asked(minute, "/", 404, ip=f"203.0.113.{minute}", method="GET") for minute in range(5, 9)),
+    )
+    assert (scan.pattern, scan.tags, scan.asked[0].tags) == (Pattern.SCAN, (("secrets", 5),), ("secrets",))
+    spread = behind(*(asked(minute, ip=f"203.0.113.{minute}") for minute in range(10)))
+    assert (spread.pattern, spread.callers, spread.outside) == (Pattern.SPREAD, (), 10)
+
+
+def test_the_same_path_asked_two_ways_is_two_lines_and_only_the_top_ones_are_kept():
+    found = behind(
+        asked(1, "/items", 500, method="GET"),
+        asked(2, "/items", 500),
+        asked(3, "/items", 500),
+        *(asked(10 + index, f"/p{index}", 500) for index in range(10)),
+        capped=True,
+    )
+    assert [(item.method, item.path, item.count) for item in found.asked[:2]] == [
+        ("POST", "/items", 2),
+        ("GET", "/items", 1),
+    ]
+    assert (len(found.asked), found.distinct_asked, found.capped) == (8, 12, True)
+
+
+def test_nothing_read_is_an_empty_breakdown_with_no_pattern():
+    found = behind()
+    assert (found.total, found.pattern, found.since, found.asked, found.senders) == (0, None, None, (), ())

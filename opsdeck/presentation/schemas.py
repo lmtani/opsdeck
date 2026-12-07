@@ -41,7 +41,7 @@ from opsdeck.domain.shield import (
     SurfaceRole,
     SurfaceTraffic,
 )
-from opsdeck.domain.shield_rules import AddressTrail
+from opsdeck.domain.shield_rules import AddressTrail, Pattern
 
 
 class LinkIn(BaseModel):
@@ -691,6 +691,9 @@ class SignalOut(BaseModel):
     observed: float
     usual: float  # the median of the earlier seasons
     peak: float  # the highest of them
+    since: int | None = None  # the bucket of the window the stretch that stands out began in
+    until: int | None = None  # the last bucket of that stretch
+    ongoing: bool = False  # it reaches the end of the window
 
 
 class ShieldOverviewOut(BaseModel):
@@ -796,6 +799,53 @@ class RefusedDigestOut(BaseModel):
     login_total: int
 
 
+class AskedOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    method: str
+    path: str
+    count: int
+    ips: int
+    statuses: list[tuple[int, int]]
+    tags: list[str]
+
+
+class BreakdownOut(BaseModel):
+    """A surface's requests of one kind, summed up; `capped` = only the newest
+    were read, back to `since`. `pattern` says who is behind them (`callers`,
+    `one_sender`, `scan`, `spread`), null when there were none."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    start: datetime
+    end: datetime
+    total: int
+    capped: bool
+    since: datetime | None
+    statuses: list[tuple[int, int]]
+    tags: list[tuple[str, int]]
+    asked: list[AskedOut]
+    distinct_asked: int
+    callers: list[tuple[str, int]]  # the platform's own machinery, by the name it gives
+    outside: int  # sent by anyone else
+    senders: list[OffenderOut]
+    distinct_senders: int
+    direct: int
+    pattern: Pattern | None
+
+
+class SurfaceReportOut(BaseModel):
+    """What is behind one surface's requests that ended as `measure` (null =
+    however they ended) and where the provider's console shows them."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    surface: SurfaceOut
+    measure: Measure | None
+    breakdown: BreakdownOut
+    logs_url: str = ""
+
+
 class DoorOut(BaseModel):
     """How a service lets requests in; a null `access` = it could not be
     read, and `detail` says why (otherwise it names the access in the
@@ -812,6 +862,35 @@ class DoorOut(BaseModel):
     gateway: Access | None = None
     gateway_detail: str = ""
     guarded: bool = False
+    cautions: list[str] = []
+
+
+class RouteOut(BaseModel):
+    """One way in through a gateway: the protection `policy` and the
+    `sign_in` on it ("" = none), the `service` it leads to (null = not one
+    of the surfaces) and the `hosts` it answers for (none = any other)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    gateway: str
+    name: str
+    policy: str = ""
+    sign_in: str = ""
+    service: SurfaceOut | None = None
+    hosts: list[str] = []
+    scope: str = ""
+
+
+class EntrancesOut(BaseModel):
+    """How requests get into a source: the doors of its services and the
+    routes through its gateways; `unread` says why the routes of a place
+    could not be read ("" is the source's own place)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    doors: list[DoorOut]
+    routes: list[RouteOut]
+    unread: dict[str, str] = {}
 
 
 class DirectServiceOut(BaseModel):

@@ -9,7 +9,7 @@ import httpx
 import pytest
 from google.auth import exceptions as auth_exceptions
 
-from opsdeck.domain.errors import ShieldError
+from opsdeck.domain.errors import ShieldError, ValidationError
 from opsdeck.domain.shield import (
     Access,
     ChangeKind,
@@ -17,6 +17,8 @@ from opsdeck.domain.shield import (
     Level,
     Measure,
     Reach,
+    Route,
+    RouteMap,
     ShieldFrame,
     ShieldWindow,
     Surface,
@@ -26,10 +28,9 @@ from opsdeck.infrastructure.shield.gcp.changes import changes_filter, parse_chan
 from opsdeck.infrastructure.shield.gcp.doors import (
     ServiceAdminClient,
     app_engine_door,
-    gateway_sign_ins,
-    group_regions,
     read_doors,
     run_door,
+    sql_door,
 )
 from opsdeck.infrastructure.shield.gcp.metrics import MonitoringClient, points
 from opsdeck.infrastructure.shield.gcp.platforms import PROBES
@@ -42,7 +43,10 @@ from opsdeck.infrastructure.shield.gcp.refused import (
     parse_logins,
     parse_requests,
     requests_filter,
+    surface_clause,
+    surface_filter,
 )
+from opsdeck.infrastructure.shield.gcp.routes import group_regions, read_routes, routes_from
 from tests.fakes import gcp_source, ts
 
 SOURCE = gcp_source("proj-x")
@@ -50,6 +54,7 @@ END = ts("2026-10-31T12:00:00Z")
 RUN = "run.googleapis.com/request_count"
 SQL = "cloudsql.googleapis.com/database/network/connections"
 SQL_REFUSED = "cloudsql.googleapis.com/database/mysql/aborted_connects_count"
+SQL_POSTGRES = "cloudsql.googleapis.com/database/postgresql/num_backends"
 BALANCER = "loadbalancing.googleapis.com/https/request_count"
 ARMOR = "networksecurity.googleapis.com/https/request_count"
 
@@ -295,6 +300,21 @@ def test_a_database_gathers_two_metrics_and_drops_the_project_from_its_name():
     assert traffic.usual == {Measure.CONNECTIONS: (40, 41), Measure.REFUSED: (0, 1)}
     peaks = {call[0]: call[4] for call in metrics.calls}
     assert peaks[SQL] is True and peaks[SQL_REFUSED] is False  # a level peaks, a count adds up
+
+
+def test_a_postgresql_instance_is_found_by_its_own_connections_metric():
+    day = timedelta(days=1)
+    bucket = ShieldWindow.D1.bucket
+    db = {"database_id": "proj-x:ledger"}
+    answers = {
+        (SQL_POSTGRES, bucket): [series(db, values={0: 7, 1: 12}, period=bucket)],
+        (SQL_POSTGRES, day): [series(db, values={1: 9}, period=day)],
+    }
+    shield, metrics, _ = provider(answers)
+    (traffic,) = shield.traffic(SOURCE, ShieldFrame(ShieldWindow.D1, END))
+    assert traffic.surface == Surface(SurfaceRole.DATABASE, "cloud_sql", "ledger")
+    assert (traffic.total(Measure.CONNECTIONS), traffic.usual) == (12, {Measure.CONNECTIONS: (9,)})
+    assert {call[0]: call[4] for call in metrics.calls}[SQL_POSTGRES] is True  # a level, like MySQL's
 
 
 def test_surfaces_come_outside_in_and_a_balancer_without_a_url_map_is_kept():
@@ -877,6 +897,69 @@ def test_the_provider_reads_strangers_and_callers_apart_and_judges_each_entry_it
     assert [limit for _, limit in asked] == [2, 2]
 
 
+def test_one_surfaces_requests_are_picked_by_its_own_log_and_how_its_metrics_count_them():
+    run = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    app = Surface(SurfaceRole.SERVICE, "app_engine", "default")
+    edge = Surface(SurfaceRole.GATEWAY, "load_balancer", "edge")
+    waf = Surface(SurfaceRole.PROTECTION, "cloud_armor", 'waf"x')
+    assert surface_clause("proj-x", run, Measure.SERVER_ERROR) == (
+        'logName="projects/proj-x/logs/run.googleapis.com%2Frequests"'
+        ' AND resource.labels.service_name="api" AND httpRequest.status>=500'
+    )
+    assert surface_clause("proj-x", app, Measure.CLIENT_ERROR) == (
+        'logName="projects/proj-x/logs/appengine.googleapis.com%2Frequest_log"'
+        ' AND resource.labels.module_id="default" AND httpRequest.status>=400 AND httpRequest.status<500'
+    )
+    assert surface_clause("proj-x", edge, None) == (
+        'resource.type="http_load_balancer" AND resource.labels.url_map_name="edge"'
+    )
+    # a policy is told by the balancer's entries it judged, and counts verdicts, not statuses
+    judged = 'resource.type="http_load_balancer" AND jsonPayload.enforcedSecurityPolicy.name="waf\\"x"'
+    denied = 'jsonPayload.enforcedSecurityPolicy.outcome="DENY"'
+    assert surface_clause("proj-x", waf, Measure.BLOCKED) == f"{judged} AND {denied}"
+    assert surface_clause("proj-x", waf, Measure.OK) == f"{judged} AND NOT {denied}"
+    assert surface_filter("proj-x", edge, Measure.OK, ts("2026-10-31T06:00:00Z"), END).endswith(
+        ' AND httpRequest.status<400 AND timestamp>="2026-10-31T06:00:00.000000Z"'
+        ' AND timestamp<"2026-10-31T12:00:00.000000Z"'
+    )
+    with pytest.raises(ValidationError, match="reads no requests of 'cloud_sql'"):
+        surface_clause("proj-x", Surface(SurfaceRole.DATABASE, "cloud_sql", "main"), None)
+    with pytest.raises(ValidationError, match="No request ends as 'connections'"):
+        surface_clause("proj-x", run, Measure.CONNECTIONS)
+
+
+def test_the_provider_reads_one_surfaces_requests_and_links_to_them():
+    asked = []
+
+    def read_entries(source, filter_, limit):
+        asked.append((filter_, limit))
+        return [
+            run_entry("https://api-abc-uc.a.run.app/jobs/export", "Google-Cloud-Tasks", "198.51.100.4"),
+            run_entry("https://api.example.com/jobs/export"),
+        ]
+
+    shield = GcpShieldProvider(FakeMetrics({}), read_entries)
+    run = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    start = ts("2026-10-31T06:00:00Z")
+    sample = shield.requests_of(SOURCE, run, Measure.SERVER_ERROR, start, END, limit=2)
+    assert asked == [(surface_filter("proj-x", run, Measure.SERVER_ERROR, start, END), 2)]
+    assert [(item.caller, item.direct, item.path) for item in sample.requests] == [
+        ("Cloud Tasks", True, "/jobs/export"),
+        ("", False, "/jobs/export"),
+    ]
+    assert sample.capped  # a full page
+    url = shield.requests_url(SOURCE, run, Measure.SERVER_ERROR, start, END)
+    assert url.startswith("https://console.cloud.google.com/logs/query;query=logName%3D%22projects%2Fproj-x")
+    assert "httpRequest.status%3E%3D500" in url and url.endswith("?project=proj-x")
+    assert ";timeRange=2026-10-31T06%3A00%3A00.000000Z%2F2026-10-31T12%3A00%3A00.000000Z" in url
+    # the balancer Google runs has no name to look for in the logs
+    unnamed = Surface(SurfaceRole.GATEWAY, "load_balancer", "unnamed")
+    with pytest.raises(ValidationError, match="cannot be told apart"):
+        shield.requests_of(SOURCE, unnamed, None, start, END, limit=2)
+    with pytest.raises(ValidationError, match="cannot be told apart"):
+        shield.requests_url(SOURCE, unnamed, None, start, END)
+
+
 # ----- how services let requests in ---------------------------------------------------------
 
 API_RUN = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
@@ -946,8 +1029,6 @@ def test_doors_are_read_per_platform_and_only_for_the_platforms_asked():
     def handler(request):
         asked.append(request.url.path)
         path = request.url.path
-        if request.url.host == "compute.googleapis.com":
-            return httpx.Response(200, json={})  # no load balancer
         if path == "/apis/serving.knative.dev/v1/namespaces/proj-x/services":
             if "continue" not in request.url.params:
                 return httpx.Response(
@@ -967,8 +1048,8 @@ def test_doors_are_read_per_platform_and_only_for_the_platforms_asked():
 
     doors = read_doors(admin(handler), "proj-x", [API_RUN, JOBS_RUN])
     assert doors == [
-        Door(API_RUN, Access.OPEN, Reach.ANYWHERE, "allUsers may invoke it", gateway=Access.OPEN),
-        Door(JOBS_RUN, gateway=Access.OPEN),  # not among the project's services any more
+        Door(API_RUN, Access.OPEN, Reach.ANYWHERE, "allUsers may invoke it"),
+        Door(JOBS_RUN),  # not among the project's services any more
     ]
     assert not any("appengine" in path or "/apps/" in path for path in asked)
     assert not any("services/other" in path for path in asked)  # nobody asked about it
@@ -995,17 +1076,13 @@ def test_a_platform_that_cannot_be_read_leaves_its_doors_unknown_and_says_why():
     def handler(request):
         if request.url.host == "run.googleapis.com":
             return httpx.Response(403, json={"error": {"message": "Permission 'run.services.list' denied"}})
-        if request.url.host == "compute.googleapis.com":
-            return httpx.Response(403, json={"error": {"message": "Required 'compute.backendServices.list'"}})
         if request.url.path == "/v1/apps/proj-x":
             return httpx.Response(200, json={"iap": {"enabled": True}})
         return httpx.Response(200, json={"services": [{"id": "default"}]})
 
     run_, gae = read_doors(admin(handler), "proj-x", [API_RUN, WEB_GAE])
     assert (run_.access, run_.reach) == (None, None) and "roles/run.viewer" in run_.detail
-    assert (gae.access, gae.reach, gae.detail) == (Access.SIGN_IN, Reach.ANYWHERE, "Identity-Aware Proxy")
-    # the load balancers could not be read either: what they ask stays unknown, with the reason
-    assert gae.gateway is None and "roles/compute.viewer" in gae.gateway_detail
+    assert gae == Door(WEB_GAE, Access.SIGN_IN, Reach.ANYWHERE, "Identity-Aware Proxy")
 
 
 def test_a_policy_that_cannot_be_read_keeps_the_ingress_and_a_disabled_api_says_how_to_enable_it():
@@ -1030,15 +1107,105 @@ def test_the_provider_reads_doors_only_with_an_admin_client():
         lambda *_: [],
         admin=admin(lambda request: httpx.Response(200, json={"items": []})),
     )
-    assert with_admin.doors(SOURCE, [API_RUN]) == [Door(API_RUN, gateway=Access.OPEN)]
+    assert with_admin.doors(SOURCE, [API_RUN]) == [Door(API_RUN)]
+    assert shield.routes(SOURCE, [API_RUN]) == RouteMap()
+    assert with_admin.routes(SOURCE, [API_RUN]) == RouteMap()  # no load balancer in the project
 
 
-GROUPS = "https://www.googleapis.com/compute/v1/projects/proj-x/regions"
+# ----- the doors of the databases ----------------------------------------------------------------
+
+ORDERS_SQL = Surface(SurfaceRole.DATABASE, "cloud_sql", "orders")
+PLAIN = "ALLOW_UNENCRYPTED_AND_ENCRYPTED"
+OFFICE = {"name": "office", "value": "203.0.113.7/32"}
 
 
-def backend(name, *groups, iap=None):
-    record = {"name": name, "backends": [{"group": f"{GROUPS}/{group}"} for group in groups]}
-    return record if iap is None else record | {"iap": {"enabled": iap}}
+def sql_instance(name="orders", public=True, networks=(), ssl="ENCRYPTED_ONLY", backups=True, kept=True):
+    ip = {"ipv4Enabled": public, "authorizedNetworks": list(networks)}
+    if ssl:
+        ip["sslMode"] = ssl
+    settings = {
+        "ipConfiguration": ip,
+        "backupConfiguration": {"enabled": backups},
+        "deletionProtectionEnabled": kept,
+    }
+    return {"name": name, "instanceType": "CLOUD_SQL_INSTANCE", "settings": settings}
+
+
+def test_a_database_door_is_the_networks_that_may_connect():
+    private = sql_door(ORDERS_SQL, sql_instance(public=False))
+    assert private == Door(ORDERS_SQL, Access.IDENTITY, Reach.INTERNAL, "it has no public address")
+    connectors = sql_door(ORDERS_SQL, sql_instance())
+    assert connectors.reach is Reach.GATEWAY and "Cloud SQL connectors" in connectors.detail
+    listed = sql_door(ORDERS_SQL, sql_instance(networks=[OFFICE, {"value": "198.51.100.0/24"}]))
+    assert (listed.reach, listed.detail) == (
+        Reach.LISTED,
+        "2 authorized networks: office (203.0.113.7/32), 198.51.100.0/24",
+    )
+    everyone = sql_door(ORDERS_SQL, sql_instance(networks=[OFFICE, {"name": "all", "value": "0.0.0.0/0"}]))
+    assert everyone.reach is Reach.ANYWHERE
+    many = [{"value": f"203.0.113.{host}"} for host in range(11)]
+    assert sql_door(ORDERS_SQL, sql_instance(networks=many)).detail.endswith("203.0.113.7 and 3 more")
+    assert all(door.cautions == () for door in (private, connectors, listed, everyone))
+
+
+def test_a_database_door_says_what_weakens_it():
+    weak = sql_door(ORDERS_SQL, sql_instance(networks=[OFFICE], ssl=PLAIN, backups=False, kept=False))
+    assert weak.cautions == (
+        "Connections may come unencrypted: SSL is not required.",
+        "Automated backups are off.",
+        "Deletion protection is off.",
+    )
+    # the older setting, on an instance that never got the newer one
+    legacy = sql_door(ORDERS_SQL, sql_instance(networks=[OFFICE], ssl=""))
+    assert legacy.cautions == ("Connections may come unencrypted: SSL is not required.",)
+    # the connectors always encrypt, and a replica has no backups of its own
+    replica = sql_instance(ssl=PLAIN, backups=False) | {"instanceType": "READ_REPLICA_INSTANCE"}
+    assert sql_door(ORDERS_SQL, replica).cautions == ()
+
+
+def test_database_doors_are_read_from_the_cloud_sql_admin_api():
+    asked = []
+
+    def handler(request):
+        asked.append((request.url.host, request.url.path, request.url.params.get("pageToken")))
+        if request.url.host != "sqladmin.googleapis.com":
+            return httpx.Response(404, json={"error": {"message": "unexpected"}})
+        if "pageToken" not in request.url.params:
+            return httpx.Response(200, json={"items": [sql_instance("other")], "nextPageToken": "p2"})
+        return httpx.Response(200, json={"items": [sql_instance(public=False)]})
+
+    gone = Surface(SurfaceRole.DATABASE, "cloud_sql", "gone")
+    doors = read_doors(admin(handler), "proj-x", [ORDERS_SQL, gone])
+    assert doors == [
+        Door(ORDERS_SQL, Access.IDENTITY, Reach.INTERNAL, "it has no public address"),
+        Door(gone),
+    ]
+    assert asked == [
+        ("sqladmin.googleapis.com", "/v1/projects/proj-x/instances", None),
+        ("sqladmin.googleapis.com", "/v1/projects/proj-x/instances", "p2"),
+    ]
+
+    def refused(request):
+        return httpx.Response(403, json={"error": {"message": "The client is not authorized"}})
+
+    (unread,) = read_doors(admin(refused), "proj-x", [ORDERS_SQL])
+    assert unread.reach is None and "roles/cloudsql.viewer" in unread.detail
+
+
+# ----- the ways in through the load balancers ---------------------------------------------------
+
+COMPUTE = "https://www.googleapis.com/compute/v1/projects/proj-x"
+
+
+def backend(name, *groups, iap=None, policy="", edge_policy=""):
+    record = {"name": name, "backends": [{"group": f"{COMPUTE}/regions/{group}"} for group in groups]}
+    if iap is not None:
+        record["iap"] = {"enabled": iap}
+    if policy:
+        record["securityPolicy"] = f"{COMPUTE}/global/securityPolicies/{policy}"
+    if edge_policy:
+        record["edgeSecurityPolicy"] = f"{COMPUTE}/global/securityPolicies/{edge_policy}"
+    return record
 
 
 def serverless(region, name, **target):
@@ -1047,69 +1214,108 @@ def serverless(region, name, **target):
     return {"selfLink": link} | target
 
 
-def test_a_sign_in_at_the_load_balancer_counts_only_when_every_backend_on_the_way_asks_for_it():
-    backends = [
-        backend("web", "us-east1/networkEndpointGroups/web-neg", iap=True),
-        backend("api", "us-east1/networkEndpointGroups/api-neg", iap=True),
-        backend(
-            "api-internal", "us-east1/networkEndpointGroups/api-neg", iap=False
-        ),  # a way in that asks nothing
-        backend("jobs", "europe-west1/networkEndpointGroups/jobs-neg", iap=True),
-        backend("by-url", "us-east1/networkEndpointGroups/masked-neg", iap=True),
-        backend("vms", "us-east1/instanceGroups/vms"),  # not a serverless group
-    ]
-    assert group_regions(backends) == ["europe-west1", "us-east1"]
-    groups = [
-        serverless("us-east1", "web-neg", appEngine={}),  # no service named: the default one
-        serverless("us-east1", "api-neg", cloudRun={"service": "api"}),
-        serverless("europe-west1", "jobs-neg", appEngine={"service": "jobs"}),
-        serverless("us-east1", "masked-neg", cloudRun={"urlMask": "<service>.example.com"}),
-        serverless("us-east1", "unused-neg", cloudRun={"service": "lonely"}),
-    ]
-    assert gateway_sign_ins(backends, groups) == {
-        ("app_engine", "default"): True,
-        ("cloud_run", "api"): False,
-        ("app_engine", "jobs"): True,
-    }
+def to(name):
+    return f"{COMPUTE}/global/backendServices/{name}"
 
 
-def test_a_door_says_what_the_load_balancer_in_front_asks_and_whether_it_can_be_gone_around():
+EDGE = {
+    "name": "edge",
+    "defaultService": to("web"),
+    "hostRules": [
+        {"hosts": ["api.example.com", "api2.example.com"], "pathMatcher": "api"},
+        {"hosts": ["jobs.example.com"], "pathMatcher": "jobs"},
+    ],
+    "pathMatchers": [
+        {
+            "name": "api",
+            "defaultService": to("api"),
+            "pathRules": [{"paths": ["/internal/*"], "service": to("api-internal")}],
+            "routeRules": [
+                {"routeAction": {"weightedBackendServices": [{"backendService": to("vms")}]}},
+                {"service": f"{COMPUTE}/global/backendBuckets/assets"},  # not a backend service
+            ],
+        },
+        {"name": "jobs", "defaultService": to("jobs")},
+    ],
+}
+BACKENDS = [
+    backend("web", "us-east1/networkEndpointGroups/web-neg", iap=True, policy="waf"),
+    backend("api", "us-east1/networkEndpointGroups/api-neg", iap=True, policy="waf"),
+    backend("api-internal", "us-east1/networkEndpointGroups/api-neg", iap=False),
+    backend("jobs", "europe-west1/networkEndpointGroups/jobs-neg", edge_policy="edge-waf"),
+    backend("vms", "us-east1/instanceGroups/vms", policy="waf"),  # not a serverless group
+    backend("unused", "us-east1/networkEndpointGroups/web-neg"),  # no URL map sends to it
+]
+GROUPS = [
+    serverless("us-east1", "web-neg", appEngine={}),  # no service named: the default one
+    serverless("us-east1", "api-neg", cloudRun={"service": "api"}),
+    serverless("europe-west1", "jobs-neg", cloudRun={"urlMask": "<service>.example.com"}),
+]
+
+
+def test_a_route_is_a_backend_a_url_map_uses_with_its_policy_sign_in_hosts_and_service():
+    assert group_regions(BACKENDS) == ["europe-west1", "us-east1"]
+    api_hosts = ("api.example.com", "api2.example.com")
+    assert routes_from([EDGE], BACKENDS, GROUPS) == [
+        Route("edge", "api", "waf", "Identity-Aware Proxy", API_RUN, api_hosts),
+        # the same service by a way that asks nothing and no policy judges
+        Route("edge", "api-internal", "", "", API_RUN, api_hosts),
+        # a group that picks the service from the URL: the route is known, its service is not
+        Route("edge", "jobs", "edge-waf", "", None, ("jobs.example.com",)),
+        Route("edge", "vms", "waf", "", None, api_hosts),
+        Route("edge", "web", "waf", "Identity-Aware Proxy", WEB_GAE, ()),  # whatever no host rule matched
+    ]
+    elsewhere = routes_from([EDGE], BACKENDS[:1], GROUPS, scope="other")
+    assert elsewhere == [
+        Route(
+            "edge",
+            "web",
+            "waf",
+            "Identity-Aware Proxy",
+            Surface(SurfaceRole.SERVICE, "app_engine", "default", "other"),
+            scope="other",
+        )
+    ]
+
+
+def test_routes_are_read_per_project_and_an_unreadable_one_says_why():
     asked = []
-    lb_only = "INGRESS_TRAFFIC_ALLOWED_INTERNAL_AND_LB"
 
     def handler(request):
         path = request.url.path
         asked.append(path)
-        if path == "/compute/v1/projects/proj-x/aggregated/backendServices":
-            scope = {
-                "backendServices": [
-                    backend("web", "us-east1/networkEndpointGroups/web-neg", iap=True),
-                    backend("side", "us-east1/networkEndpointGroups/side-neg", iap=True),
-                ]
-            }
-            return httpx.Response(200, json={"items": {"global": scope, "regions/us-east1": {"warning": {}}}})
-        if path == "/compute/v1/projects/proj-x/regions/us-east1/networkEndpointGroups":
-            groups = [
-                serverless("us-east1", "web-neg", appEngine={"service": "default"}),
-                serverless("us-east1", "side-neg", appEngine={"service": "side"}),
-            ]
-            return httpx.Response(200, json={"items": groups})
-        if path == "/v1/apps/proj-x":
-            return httpx.Response(200, json={})  # no sign-in on the app itself
-        services = [
-            {"id": "default", "networkSettings": {"ingressTrafficAllowed": lb_only}},
-            {"id": "side", "networkSettings": {"ingressTrafficAllowed": "INGRESS_TRAFFIC_ALLOWED_ALL"}},
-            {"id": "bare"},
-        ]
-        return httpx.Response(200, json={"services": services})
+        if "/projects/other/" in path:
+            return httpx.Response(403, json={"error": {"message": "Required 'compute.urlMaps.list'"}})
+        if "/projects/empty/" in path:
+            return httpx.Response(200, json={})
+        if path.endswith("/aggregated/urlMaps"):
+            return httpx.Response(200, json={"items": {"global": {"urlMaps": [EDGE]}, "regions/x": {}}})
+        if path.endswith("/aggregated/backendServices"):
+            return httpx.Response(200, json={"items": {"global": {"backendServices": BACKENDS}}})
+        region = path.split("/regions/")[1].split("/")[0]
+        return httpx.Response(
+            200, json={"items": [group for group in GROUPS if f"/{region}/" in group["selfLink"]]}
+        )
 
-    side_gae = Surface(SurfaceRole.SERVICE, "app_engine", "side")
-    bare_gae = Surface(SurfaceRole.SERVICE, "app_engine", "bare")
-    behind, around, bare = read_doors(admin(handler), "proj-x", [WEB_GAE, side_gae, bare_gae])
-    # only through the load balancer, which asks for a sign-in: strangers never reach it
-    assert (behind.access, behind.reach, behind.gateway) == (Access.OPEN, Reach.GATEWAY, Access.SIGN_IN)
-    assert behind.gateway_detail == "Identity-Aware Proxy" and behind.guarded
-    # the same sign-in, but its own address answers without it
-    assert (around.reach, around.gateway, around.guarded) == (Reach.ANYWHERE, Access.SIGN_IN, False)
-    assert (bare.gateway, bare.gateway_detail, bare.guarded) == (Access.OPEN, "", False)
-    assert asked.count("/compute/v1/projects/proj-x/regions/us-east1/networkEndpointGroups") == 1
+    surfaces = [
+        API_RUN,
+        Surface(SurfaceRole.GATEWAY, "load_balancer", "edge", "other"),
+        Surface(SurfaceRole.SERVICE, "cloud_run", "quiet", "empty"),
+    ]
+    found = read_routes(admin(handler), "proj-x", surfaces)
+    assert [(route.gateway, route.name) for route in found.routes] == [
+        ("edge", "api"),
+        ("edge", "api-internal"),
+        ("edge", "jobs"),
+        ("edge", "vms"),
+        ("edge", "web"),
+    ]
+    assert list(found.unread) == ["other"] and "roles/compute.viewer" in found.unread["other"]
+    # a project without load balancers costs one call, and each region is listed once
+    assert [path for path in asked if "/projects/empty/" in path] == [
+        "/compute/v1/projects/empty/aggregated/urlMaps"
+    ]
+    assert sorted(path.split("/regions/")[1] for path in asked if "/regions/" in path) == [
+        "europe-west1/networkEndpointGroups",
+        "us-east1/networkEndpointGroups",
+    ]

@@ -40,6 +40,8 @@ from opsdeck.domain.shield import (
     Level,
     LoggedRequest,
     Reach,
+    Route,
+    RouteMap,
     SecurityChange,
     Surface,
     SurfaceRole,
@@ -782,6 +784,63 @@ def test_shield_changes_and_refused(world):
     ]
 
 
+def test_shield_says_what_is_behind_a_surfaces_requests(world):
+    source = add_source(world)["id"]
+    api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    world.shield.sent = [
+        LoggedRequest(
+            ts(f"2026-10-31T11:{minute:02d}:00Z"),
+            api,
+            "198.51.100.4",
+            "POST",
+            "/jobs/export",
+            500,
+            caller="Cloud Tasks",
+        )
+        for minute in range(4)
+    ] + [LoggedRequest(ts("2026-10-31T11:30:00Z"), api, "203.0.113.7", "GET", "/", 200)]
+    surface = {"role": "service", "platform": "cloud_run", "name": "api"}
+    response = world.client.get(
+        f"/api/shield/sources/{source}/behind", params={**surface, "measure": "server_error", "window": "1h"}
+    )
+    report = response.json()
+    assert response.status_code == 200 and report["surface"] == {**surface, "scope": ""}
+    assert (report["measure"], report["logs_url"]) == (
+        "server_error",
+        "https://console.example/p/api/server_error",
+    )
+    found = report["breakdown"]
+    assert (found["pattern"], found["total"], found["outside"], found["callers"]) == (
+        "callers",
+        4,
+        0,
+        [["Cloud Tasks", 4]],
+    )
+    assert [(item["method"], item["path"], item["count"], item["statuses"]) for item in found["asked"]] == [
+        ("POST", "/jobs/export", 4, [[500, 4]])
+    ]
+    everything = world.client.get(f"/api/shield/sources/{source}/behind", params=surface).json()
+    assert (everything["measure"], everything["breakdown"]["total"]) == (None, 5)
+    assert everything["breakdown"]["senders"][0]["ip"] == "203.0.113.7"
+
+
+def test_shield_refuses_to_look_behind_what_logs_no_requests(world):
+    source = add_source(world)["id"]
+    url = f"/api/shield/sources/{source}/behind"
+    api = {"role": "service", "platform": "cloud_run", "name": "api"}
+    assert (
+        world.client.get(
+            url, params={"role": "database", "platform": "cloud_sql", "name": "main"}
+        ).status_code
+        == 422
+    )
+    assert world.client.get(url, params={**api, "scope": "proj-z"}).status_code == 422
+    assert world.client.get(url, params={**api, "measure": "connections"}).status_code == 422
+    assert world.client.get(url, params={**api, "role": "castle"}).status_code == 422
+    assert world.client.get(url, params={"role": "service", "platform": "cloud_run"}).status_code == 422
+    assert world.client.get("/api/shield/sources/nope/behind", params=api).status_code == 404
+
+
 def test_shield_follows_an_address_across_the_sources(world):
     source = add_source(world)["id"]
     edge = Surface(SurfaceRole.GATEWAY, "load_balancer", "edge")
@@ -851,37 +910,71 @@ def test_shield_lists_what_reaches_the_services_directly(world):
     assert trail["sources"][0]["trail"]["direct"] == 1
 
 
-def test_shield_tells_how_each_service_lets_requests_in(world):
+def test_shield_tells_how_each_service_lets_requests_in_and_the_routes_to_it(world):
     source = add_source(world)["id"]
     api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
     world.shield.surfaces = [traffic_of(ok=[5]), traffic_of("jobs", ok=[1])]
     world.shield.door_of = {
-        "api": Door(
-            api, Access.OPEN, Reach.GATEWAY, "allUsers may invoke it", Access.SIGN_IN, "Identity-Aware Proxy"
-        )
+        "api": Door(api, Access.OPEN, Reach.GATEWAY, "allUsers may invoke it"),
+        "jobs": Door(
+            Surface(SurfaceRole.SERVICE, "cloud_run", "jobs"), cautions=("Deletion protection is off.",)
+        ),
     }
-    assert world.client.get(f"/api/shield/sources/{source}/doors", params={"window": "1h"}).json() == [
-        {
-            "surface": {"role": "service", "platform": "cloud_run", "name": "api", "scope": ""},
-            "access": "open",
-            "reach": "gateway",
-            "detail": "allUsers may invoke it",
-            # the service asks nothing, but only the gateway reaches it, and that asks for a sign-in
-            "gateway": "sign_in",
-            "gateway_detail": "Identity-Aware Proxy",
-            "guarded": True,
-        },
-        # one the provider could not read
-        {
-            "surface": {"role": "service", "platform": "cloud_run", "name": "jobs", "scope": ""},
-            "access": None,
-            "reach": None,
-            "detail": "",
-            "gateway": None,
-            "gateway_detail": "",
-            "guarded": False,
-        },
-    ]
+    world.shield.route_map = RouteMap(
+        (
+            Route("edge", "api-backend", "waf", "Identity-Aware Proxy", api, ("api.example.com",)),
+            Route("edge", "vms", "", ""),
+        ),
+        {"other": "No permission to read the load balancers of project 'other'."},
+    )
+    surface = {"role": "service", "platform": "cloud_run", "name": "api", "scope": ""}
+    assert world.client.get(f"/api/shield/sources/{source}/doors", params={"window": "1h"}).json() == {
+        "doors": [
+            {
+                "surface": surface,
+                "access": "open",
+                "reach": "gateway",
+                "detail": "allUsers may invoke it",
+                # the service asks nothing, but only the gateway reaches it, and that asks for a sign-in
+                "gateway": "sign_in",
+                "gateway_detail": "Identity-Aware Proxy",
+                "guarded": True,
+                "cautions": [],
+            },
+            # one the provider could not read
+            {
+                "surface": {"role": "service", "platform": "cloud_run", "name": "jobs", "scope": ""},
+                "access": None,
+                "reach": None,
+                "detail": "",
+                "gateway": "open",
+                "gateway_detail": "",
+                "guarded": False,
+                "cautions": ["Deletion protection is off."],
+            },
+        ],
+        "routes": [
+            {
+                "gateway": "edge",
+                "name": "api-backend",
+                "policy": "waf",
+                "sign_in": "Identity-Aware Proxy",
+                "service": surface,
+                "hosts": ["api.example.com"],
+                "scope": "",
+            },
+            {
+                "gateway": "edge",
+                "name": "vms",
+                "policy": "",
+                "sign_in": "",
+                "service": None,
+                "hosts": [],
+                "scope": "",
+            },
+        ],
+        "unread": {"other": "No permission to read the load balancers of project 'other'."},
+    }
     assert world.client.get("/api/shield/sources/nope/doors").status_code == 404
 
 

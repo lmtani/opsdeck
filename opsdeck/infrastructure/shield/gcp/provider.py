@@ -15,13 +15,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from opsdeck.domain.common import utc_now
-from opsdeck.domain.logs import LogSource
+from opsdeck.domain.errors import ValidationError
+from opsdeck.domain.logs import LogQuery, LogSource, TimeRange
 from opsdeck.domain.shield import (
     DirectSample,
     Door,
     Measure,
     RefusedSample,
     RequestSample,
+    RouteMap,
     SecurityChange,
     ShieldFrame,
     ShieldProvider,
@@ -29,6 +31,7 @@ from opsdeck.domain.shield import (
     Surface,
     SurfaceTraffic,
 )
+from opsdeck.infrastructure.logs.gcp.expression import logs_explorer_url
 from opsdeck.infrastructure.shield.gcp.changes import changes_filter, parse_changes
 from opsdeck.infrastructure.shield.gcp.doors import ServiceAdminClient, read_doors
 from opsdeck.infrastructure.shield.gcp.metrics import MonitoringClient, label, points
@@ -41,7 +44,10 @@ from opsdeck.infrastructure.shield.gcp.refused import (
     parse_logins,
     parse_requests,
     requests_filter,
+    surface_clause,
+    surface_filter,
 )
+from opsdeck.infrastructure.shield.gcp.routes import read_routes
 
 MAX_CHANGES = 300
 MAX_LOGINS = 500
@@ -183,10 +189,47 @@ class GcpShieldProvider(ShieldProvider):
         items = self._read_entries(source, filter_, limit)
         return RequestSample(tuple(parse_requests(items)), capped=len(items) >= limit)
 
+    def requests_of(
+        self,
+        source: LogSource,
+        surface: Surface,
+        measure: Measure | None,
+        start: datetime,
+        end: datetime,
+        limit: int,
+    ) -> RequestSample:
+        filter_ = surface_filter(source.config["project"], self._logged(surface), measure, start, end)
+        items = self._read_entries(source, filter_, limit)
+        return RequestSample(tuple(parse_requests(items)), capped=len(items) >= limit)
+
+    def requests_url(
+        self, source: LogSource, surface: Surface, measure: Measure | None, start: datetime, end: datetime
+    ) -> str:
+        project = source.config["project"]
+        clause = surface_clause(project, self._logged(surface), measure)
+        return logs_explorer_url(project, LogQuery(expression=clause, time_range=TimeRange(start, end)))
+
+    def _logged(self, surface: Surface) -> Surface:
+        """The surface, when its requests can be told apart in the logs: one
+        called by a probe's stand-in name has no name to look for."""
+        if any(
+            probe.platform == surface.platform and probe.unnamed == surface.name for probe in self._probes
+        ):
+            raise ValidationError(
+                f"'{surface.name}' stands for a {surface.platform} without a name: "
+                "its requests cannot be told apart in the logs"
+            )
+        return surface
+
     def doors(self, source: LogSource, surfaces: Sequence[Surface]) -> list[Door]:
         if self._admin is None:
             return [Door(surface) for surface in surfaces]
         return read_doors(self._admin, source.config["project"], surfaces, self._workers)
+
+    def routes(self, source: LogSource, surfaces: Sequence[Surface]) -> RouteMap:
+        if self._admin is None:
+            return RouteMap()
+        return read_routes(self._admin, source.config["project"], surfaces, self._workers)
 
     def direct(self, source: LogSource, start: datetime, end: datetime, limit: int) -> DirectSample:
         project = source.config["project"]

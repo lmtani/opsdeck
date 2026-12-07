@@ -45,12 +45,14 @@ from opsdeck.domain.shield import (
     Measure,
     RefusedSample,
     RequestSample,
+    RouteMap,
     SecurityChange,
     ShieldProvider,
     Surface,
     SurfaceRole,
     SurfaceTraffic,
 )
+from opsdeck.domain.shield_rules import outcome
 from opsdeck.domain.updates import Release, ReleaseFeed
 
 
@@ -162,9 +164,11 @@ class FakeShieldProvider(ShieldProvider):
         self.surfaces: list[SurfaceTraffic] = []
         self.change_log: list[SecurityChange] = []
         self.failed: list[LoggedRequest] = []
-        self.sent: list[LoggedRequest] = []  # every request, for requests_from
+        self.sent: list[LoggedRequest] = []  # every request, for requests_from and requests_of
         self.door_of: dict[str, Door] = {}  # by service name
         self.asked_doors: list = []
+        self.asked_routes: list = []
+        self.route_map = RouteMap()
         self.capped = False
         self.error: Exception | None = None
         self.frames: list = []
@@ -194,11 +198,31 @@ class FakeShieldProvider(ShieldProvider):
             raise self.error
         return RequestSample(tuple(item for item in self.sent if item.ip == address), self.capped)
 
+    def requests_of(self, source, surface, measure, start, end, limit):
+        self.intervals.append(("surface", surface, measure, start, end, limit))
+        if self.error:
+            raise self.error
+        found = [
+            item
+            for item in self.sent
+            if item.surface == surface and (measure is None or outcome(item) is measure)
+        ]
+        return RequestSample(tuple(found), self.capped)
+
+    def requests_url(self, source, surface, measure, start, end):
+        return f"https://console.example/{source.config['project']}/{surface.name}/{measure or 'all'}"
+
     def doors(self, source, surfaces):
         self.asked_doors.append((source.id, tuple(surfaces)))
         if self.error:
             raise self.error
         return [self.door_of.get(surface.name, Door(surface)) for surface in surfaces]
+
+    def routes(self, source, surfaces):
+        self.asked_routes.append((source.id, tuple(surfaces)))
+        if self.error:
+            raise self.error
+        return self.route_map
 
     def direct(self, source, start, end, limit):
         self.intervals.append(("direct", start, end, limit))
