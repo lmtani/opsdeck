@@ -4,7 +4,7 @@ A personal devops dashboard that runs on your machine:
 
 - **GitHub**: activity feeds for an organization or some of its repositories, with contributors and network views.
 - **Logs**: saved Google Cloud Logging queries, with click-to-refine, trace drill-down and filters watched in the background.
-- **Shield**: what each Google Cloud project exposes to the internet (Cloud Armor, load balancers, Cloud Run, App Engine, Cloud SQL), its traffic against what is usual and, for what stands out, since when, what was asked for, by whom and what changed just before, the changes to access and defenses, who is being refused, how each service lets requests in (open, IAM, sign-in) and which networks reach each database, which Cloud Armor policy and sign-in stand on each way in through the load balancers, what reaches the services around the protection and everything one address did across the projects.
+- **Shield**: what each Google Cloud project exposes to the internet (Cloud Armor, load balancers, Cloud Run, App Engine, Cloud SQL), its traffic against what is usual and, for what stands out, since when, what was asked for, by whom and what changed just before, the changes to access and defenses, who is being refused, how each service lets requests in (open, IAM, sign-in) and which networks reach each database, which Cloud Armor policy and sign-in stand on each way in through the load balancers (also drawn as a map of the ways in), what reaches the services around the protection and everything one address did across the projects.
 - **Links**: cards for the consoles, dashboards and tools you open every day.
 
 What each tab does is described in [docs/features.md](docs/features.md).

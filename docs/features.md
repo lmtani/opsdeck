@@ -63,6 +63,16 @@ Each row draws the chosen window (1 h, 6 h, 24 h or 7 d) as stacked bars: answer
 
 **Usual** is the median of the same hours on the previous 7 days (the previous 4 weeks for the 7 d window), so a quiet night is compared with other nights. A number is flagged when it is at least 3 times the usual and 1.5 times the highest of those earlier days, above a small floor; 10 times and 3 times make it an alert. The flagged surfaces of every project are listed at the top, the most urgent first, and the tab shows how many stand out in the last hour. A surface with less than three days of history is marked *new* and never flagged. Each flagged number says since when it stands out and whether it is still going, e.g. "since 19:03, still going" or "16:49–17:44".
 
+### The map
+
+The **list | map** switch in the toolbar draws each project as its ways in instead of rows (on screens at least 800 px wide; the choice is remembered). Every line leaves the *Internet* rail on the left, so a line is a way a stranger can knock:
+
+- **Through a load balancer**: from the rail to the balancer, on to the Cloud Armor policy that judges that way in and to the service behind it. A way in no policy judges runs straight past the policies' column, dashed and tagged "no policy". A ring at the service's end means people sign in on the way. A balancer and a service that both stand out are joined by a line in the alert's color: one incident, one line.
+- **At its own address**: a service that also answers at its `*.run.app` or `*.appspot.com` address gets a line of its own under its row, which meets no balancer and no policy. It is dashed in the warning color when a policy judges the service's other ways in and nobody is asked who is calling (solid when requests from outside were answered that way), dotted when the platform asks for an identity first, and tagged with how many requests came that way.
+- **Databases**: a line when networks on the internet may connect (dotted for the connectors only, in the warning color for any address), none for a private one.
+
+A node shows what its row shows in short: the door, the requests and the flag. Pointing at a node or a line lights that way back to the rail and dims the rest; a line's tooltip names its hosts, policy and sign-in. Clicking a node opens its row under the map, with everything the list shows. Backends that lead to nothing the tab draws a surface for (a URL mask, instance groups) end in a dashed box, and a balancer with no line onward only redirects or is run by the platform itself.
+
 ### Look into
 
 The opened row of a service, a load balancer or a policy starts with **Look into**: its 4xx, its 5xx (or what a policy blocked) and all its requests, each one a button. Opening a row that stands out reads the flagged one right away; the others are read on a click. The answer comes from the newest 500 such requests in the surface's own request log and begins with a verdict, since who is behind the requests decides what to do next:
