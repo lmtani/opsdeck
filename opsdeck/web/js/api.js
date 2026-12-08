@@ -61,6 +61,8 @@ export const api = {
   shieldChanges: (id) => request(`/api/shield/sources/${id}/changes`),
   shieldRefused: (id, window) => request(`/api/shield/sources/${id}/refused?window=${window}`),
   shieldDoors: (id, window) => request(`/api/shield/sources/${id}/doors?window=${window}`),
+  shieldAccept: (id, keys) =>
+    request(`/api/shield/sources/${id}/exposure/accept`, json("POST", { keys })),
   shieldDirect: (id, window) => request(`/api/shield/sources/${id}/direct?window=${window}`),
   shieldBehind: (id, surface, measure, window) =>
     request(

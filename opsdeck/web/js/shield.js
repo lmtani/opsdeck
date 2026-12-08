@@ -688,11 +688,192 @@ function directVerdict(state, surface, direct, door) {
   return `${lead}; the logs do not say whether they carried credentials.${close}`;
 }
 
+// ----- what lets more in than the user accepted (state.exposure) -----------------------
+
+const ASKS = { identity: "an identity", sign_in: "a sign-in" };
+const TAKES = {
+  anywhere: "from anywhere",
+  gateway: "only through a load balancer",
+  internal: "only from inside the project",
+};
+const CONNECTS = {
+  anywhere: "open to any address on the internet",
+  listed: "open to the networks on its list",
+  gateway: "reached through the connectors only",
+  internal: "on the private network only",
+};
+
+const entranceWords = (entrance) =>
+  entrance.surface ? surfaceWords(entrance.surface) : `${entrance.gateway} › ${entrance.name}`;
+
+// One fact that changed, in words. Plain text: whoever puts it in the page escapes it.
+function driftWords(change, drift) {
+  const { fact, shift, before, after, items } = drift;
+  const database = change.entrance.surface?.role === "database";
+  const listed = items.join(", ");
+  if (fact === "access") {
+    if (shift === "opened") return `now lets anyone in (it asked for ${ASKS[before] || before})`;
+    if (shift === "closed") return `now asks for ${ASKS[after] || after} (it let anyone in)`;
+    return `now asks for ${ASKS[after] || after} instead of ${ASKS[before] || before}`;
+  }
+  if (fact === "reach") {
+    const words = database ? CONNECTS : TAKES;
+    const now = words[after] || after;
+    const was = words[before] || before;
+    return database ? `now ${now} (it was ${was})` : `now takes requests ${now} (it was ${was})`;
+  }
+  if (fact === "gateway") {
+    return shift === "opened"
+      ? "its load balancer no longer asks for a sign-in"
+      : "its load balancer now asks for a sign-in";
+  }
+  if (fact === "networks") {
+    return `${plural(items.length, "network", "networks")} ${shift === "opened" ? "added" : "removed"}: ${listed}`;
+  }
+  if (fact === "cautions") {
+    return shift === "opened" ? items.join(" ") : `no longer so: ${items.join(" ")}`;
+  }
+  if (fact === "policy") {
+    if (shift === "opened") return `no policy judges it anymore (it was ${before})`;
+    if (shift === "closed") return `${after} now judges it`;
+    return `${after} now judges it instead of ${before}`;
+  }
+  if (fact === "sign_in") {
+    if (shift === "opened") return `no longer asks for a sign-in (it was ${before})`;
+    if (shift === "closed") return `now asks for a sign-in (${after})`;
+    return `now asks for ${after} instead of ${before}`;
+  }
+  if (fact === "service") {
+    return `now leads to ${after || "something the shield draws no row for"} (it led to ${before || "none"})`;
+  }
+  return `${fact}: ${after || listed}`;
+}
+
+// A change in sentences, the openings first.
+function changeWords(change) {
+  if (change.gone) return ["this way in is gone"];
+  if (change.appeared) {
+    const { policy, sign_in: signIn, service } = change.facts;
+    let guard = "no policy judges it and it asks for no sign-in";
+    if (policy && signIn) guard = `${policy} judges it and it asks for a sign-in`;
+    else if (policy) guard = `${policy} judges it`;
+    else if (signIn) guard = "it asks for a sign-in, and no policy judges it";
+    return [`a new way in${service ? ` to ${service}` : ""}: ${guard}`];
+  }
+  const order = { opened: 0, changed: 1, closed: 2 };
+  return [...change.drifts]
+    .sort((a, b) => order[a.shift] - order[b.shift])
+    .map((drift) => driftWords(change, drift));
+}
+
+// The key of the row a change belongs to, "" when this window shows none:
+// a door's own surface, a route's load balancer.
+function changeRow(state, change) {
+  const { entrance } = change;
+  const surfaces = (state.overview?.surfaces || []).map((traffic) => traffic.surface);
+  const found = entrance.surface
+    ? surfaces.find((surface) => surfaceKey(surface) === surfaceKey(entrance.surface))
+    : surfaces.find(
+        (surface) =>
+          surface.role === "gateway" &&
+          surface.name === entrance.gateway &&
+          (surface.scope || "") === entrance.scope
+      );
+  return found ? surfaceKey(found) : "";
+}
+
+// The changes waiting on a surface's row, the most urgent first.
+function shiftsOf(state, surface) {
+  const key = surfaceKey(surface);
+  return (state.exposure || []).filter((change) => changeRow(state, change) === key);
+}
+const openings = (state) => (state.exposure || []).filter((change) => change.level !== "info");
+const shiftLevel = (state, surface) =>
+  shiftsOf(state, surface).find((change) => change.level !== "info")?.level || "";
+
+// On the row and on the map's node: something here lets more in than accepted.
+function shiftChip(state, surface) {
+  const mine = shiftsOf(state, surface).filter((change) => change.level !== "info");
+  if (!mine.length) return "";
+  const told = mine.map((change) =>
+    change.entrance.surface
+      ? changeWords(change).join("; ")
+      : `${change.entrance.name}: ${changeWords(change).join("; ")}`
+  );
+  return (
+    `<span class="sh-shift-chip is-${mine[0].level}" data-hint="It lets more in than you accepted" ` +
+    `data-hint-sub="${escapeHtml(told.join(" · "))}">${LEVEL_MARK[mine[0].level]} opened</span>`
+  );
+}
+
+const ACCEPT_HINT =
+  'data-hint="Take it as the new normal" data-hint-sub="It stops standing out, and a later change is compared with what it lets in now."';
+
+function shiftLine(state, change, { named = true } = {}) {
+  const row = changeRow(state, change);
+  const words = entranceWords(change.entrance);
+  const name = row
+    ? `<button type="button" class="sh-jump" data-act="jump" data-key="${escapeHtml(row)}">${escapeHtml(words)}</button>`
+    : `<span class="sh-shift-name">${escapeHtml(words)}</span>`;
+  const scope = change.entrance.scope
+    ? ` <span class="sh-scope">${escapeHtml(change.entrance.scope)}</span>`
+    : "";
+  return (
+    `<li class="sh-shift is-${change.level}${named ? "" : " is-bare"}">` +
+    `<span class="sh-level" aria-label="${change.level}">${LEVEL_MARK[change.level]}</span>` +
+    `${named ? `<span class="sh-shift-who">${name}${scope}</span>` : ""}` +
+    `<span class="sh-shift-what">${changeWords(change)
+      .map((sentence) => `<span>${escapeHtml(sentence)}</span>`)
+      .join("")}</span>` +
+    `<time data-hint="When OpsDeck noticed it" data-hint-sub="The changes to access and defenses below may say who did it.">noticed ${escapeHtml(stamp(new Date(change.noticed_at)))}</time>` +
+    `<button type="button" class="sh-accept" data-act="accept" data-change="${escapeHtml(change.key)}" ${ACCEPT_HINT}${state.accepting ? " disabled" : ""}>Accept</button>` +
+    "</li>"
+  );
+}
+
+// At the top of a project: every door and route that differs from what was
+// accepted, whichever window found it.
+function exposureHtml(state) {
+  const changes = state.exposure || [];
+  if (!changes.length) return "";
+  const worst = changes[0].level;
+  const open = openings(state).length;
+  const title = open ? "Lets more in than you accepted" : "Changed since you accepted it";
+  const note = open
+    ? "Each one was compared with what it let in when you last accepted it. If you meant it, accept it; if not, close it."
+    : "Nothing here lets more in than before: these only tell you what moved, and settle by themselves in a week.";
+  return (
+    `<section class="sh-expo${worst === "info" ? "" : ` is-${worst}`}">` +
+    `<h3 class="sh-expo-title">${title}<span>${changes.length}</span>` +
+    `${changes.length > 1 ? `<button type="button" class="sh-accept" data-act="accept-all" ${ACCEPT_HINT}${state.accepting ? " disabled" : ""}>Accept all</button>` : ""}</h3>` +
+    `<p class="sh-note">${note}</p>` +
+    `${state.acceptProblem ? `<p class="sh-problem">${messageHtml(state.acceptProblem)}</p>` : ""}` +
+    `<ul class="sh-shift-list">${changes.map((change) => shiftLine(state, change)).join("")}</ul>` +
+    "</section>"
+  );
+}
+
+// In an opened row: what changed on this surface.
+function shiftHtml(state, surface) {
+  const mine = shiftsOf(state, surface);
+  if (!mine.length) return "";
+  const worst = mine[0].level;
+  return (
+    `<div class="sh-expo is-inline${worst === "info" ? "" : ` is-${worst}`}">` +
+    `<h4>${worst === "info" ? "Changed since you accepted it" : "Lets more in than you accepted"}</h4>` +
+    `<ul class="sh-shift-list">${mine
+      .map((change) => shiftLine(state, change, { named: !change.entrance.surface }))
+      .join("")}</ul></div>`
+  );
+}
+
 function rowHtml(traffic, index, state, signals) {
   const { surface } = traffic;
   const key = surfaceKey(surface);
   const open = state.open.has(key);
-  const level = signals.find((signal) => surfaceKey(signal.surface) === key)?.level || "";
+  const level =
+    signals.find((signal) => surfaceKey(signal.surface) === key)?.level ||
+    shiftLevel(state, surface);
   const spark =
     surface.role === "database"
       ? sparkHtml(traffic, ["connections"], {
@@ -705,7 +886,7 @@ function rowHtml(traffic, index, state, signals) {
     `<span class="sh-name"><span class="sh-surface" data-tip="${escapeHtml(surface.name)}">${escapeHtml(surface.name)}</span>` +
     `<span class="sh-platform"><span class="sh-where">${escapeHtml(platformLabel(surface.platform))}` +
     `${surface.scope ? ` <span class="sh-scope" data-hint="It lives in another project" data-hint-sub="This project's metrics scope also reports ${escapeHtml(surface.scope)}.">${escapeHtml(surface.scope)}</span>` : ""}</span>` +
-    `${surface.role === "service" || surface.role === "database" ? doorChip(state, surface) : ""}${routeChip(state, surface)}${directChip(state, surface)}</span></span>` +
+    `${surface.role === "service" || surface.role === "database" ? doorChip(state, surface) : ""}${routeChip(state, surface)}${directChip(state, surface)}${shiftChip(state, surface)}</span></span>` +
     spark +
     `<span class="sh-stats">${statsHtml(traffic)}</span>` +
     flagHtml(traffic, signals) +
@@ -1132,6 +1313,7 @@ function detailHtml(traffic, state) {
   const seasons = Math.round(overview.season_seconds / 86_400) === 7 ? "4 weeks" : "7 days";
   return (
     '<div class="sh-detail">' +
+    shiftHtml(state, traffic.surface) +
     behindHtml(traffic, state) +
     `<div class="sh-charts">${charts}</div>` +
     `<div class="sh-detail-side">${measuresHtml(traffic)}` +
@@ -1522,13 +1704,15 @@ function projectHtml(source) {
   const folded = stored(FOLDED_KEY, []).includes(source.id);
   const place = source.config?.project || "";
   const signals = state.overview?.signals || [];
-  const worst = signals[0]?.level || "";
+  const out = [...signals, ...openings(state)];
+  const worst = out.some((item) => item.level === "alert") ? "alert" : out[0]?.level || "";
   const summary = state.overview ? projectSummary(state.overview) : "";
   let body;
   if (state.overview) {
     const empty = !state.overview.surfaces.length;
     body =
       (state.problem ? `<p class="sh-problem">${messageHtml(state.problem)}</p>` : "") +
+      exposureHtml(state) +
       (empty
         ? '<p class="sh-quiet">Nothing in this project reported traffic lately: no service, load balancer, protection policy or database was found.</p>'
         : mapShown()
@@ -1546,7 +1730,7 @@ function projectHtml(source) {
     `<button type="button" class="sh-fold" data-act="fold" aria-expanded="${!folded}" aria-label="${folded ? "Show" : "Hide"} ${escapeHtml(source.name)}"></button>` +
     `<h2 class="sh-project-name">${escapeHtml(source.name)}</h2>` +
     `${place && place !== source.name ? `<span class="sh-project-id">${escapeHtml(place)}</span>` : ""}` +
-    `${worst ? `<span class="sh-flag is-${worst}">${LEVEL_MARK[worst]} ${signals.length} standing out</span>` : ""}` +
+    `${worst ? `<span class="sh-flag is-${worst}">${LEVEL_MARK[worst]} ${out.length} standing out</span>` : ""}` +
     `<span class="sh-project-sum">${escapeHtml(summary)}</span>` +
     "</header>" +
     `<div class="sh-project-body">${body}</div>` +
@@ -1575,29 +1759,37 @@ function renderSignals() {
     node.innerHTML = "";
     return;
   }
-  const found = sources.flatMap((source) =>
-    (project(source.id).overview?.signals || []).map((signal) => ({ signal, source }))
-  );
+  const found = sources.flatMap((source) => [
+    ...openings(project(source.id)).map((change) => ({ signal: change, change, source })),
+    ...(project(source.id).overview?.signals || []).map((signal) => ({ signal, source })),
+  ]);
   const rank = { alert: 0, watch: 1 };
   found.sort((a, b) => rank[a.signal.level] - rank[b.signal.level]);
   if (!found.length) {
     node.innerHTML =
       `<p class="sh-calm"><span class="sh-calm-mark">✓</span>Nothing stands out in ${escapeHtml(currentWindow().words)}: ` +
-      "every surface is within what it usually sees.</p>";
+      "every surface is within what it usually sees, and nothing lets more in than you accepted.</p>";
     return;
   }
   node.innerHTML =
     `<h2 class="sh-signals-title">Standing out<span>${found.length}</span></h2><ul class="sh-signal-list">` +
     found
-      .map(
-        ({ signal, source }) =>
-          `<li><button type="button" class="sh-signal is-${signal.level}" data-source="${escapeHtml(source.id)}" data-key="${escapeHtml(surfaceKey(signal.surface))}">` +
-          `<span class="sh-level" aria-label="${signal.level}">${LEVEL_MARK[signal.level]}</span>` +
-          `<span class="sh-signal-times">${escapeHtml(times(signal.observed, signal.usual))}</span>` +
-          `<span class="sh-signal-what">${escapeHtml(signalText(signal))}` +
-          `<span class="sh-signal-peak">${escapeHtml(sinceText(signal, project(source.id).overview) || `highest lately ${count(signal.peak)}`)}</span></span>` +
-          `<span class="sh-signal-where">${escapeHtml(source.name)} › ${escapeHtml(surfaceWords(signal.surface))}</span>` +
-          "</button></li>"
+      .map(({ signal, change, source }) =>
+        change
+          ? `<li><button type="button" class="sh-signal is-${change.level}" data-source="${escapeHtml(source.id)}" data-key="${escapeHtml(changeRow(project(source.id), change))}">` +
+            `<span class="sh-level" aria-label="${change.level}">${LEVEL_MARK[change.level]}</span>` +
+            '<span class="sh-signal-times is-word">opened</span>' +
+            `<span class="sh-signal-what">${escapeHtml(changeWords(change).join("; "))}` +
+            `<span class="sh-signal-peak">noticed ${escapeHtml(stamp(new Date(change.noticed_at)))}</span></span>` +
+            `<span class="sh-signal-where">${escapeHtml(source.name)} › ${escapeHtml(entranceWords(change.entrance))}</span>` +
+            "</button></li>"
+          : `<li><button type="button" class="sh-signal is-${signal.level}" data-source="${escapeHtml(source.id)}" data-key="${escapeHtml(surfaceKey(signal.surface))}">` +
+            `<span class="sh-level" aria-label="${signal.level}">${LEVEL_MARK[signal.level]}</span>` +
+            `<span class="sh-signal-times">${escapeHtml(times(signal.observed, signal.usual))}</span>` +
+            `<span class="sh-signal-what">${escapeHtml(signalText(signal))}` +
+            `<span class="sh-signal-peak">${escapeHtml(sinceText(signal, project(source.id).overview) || `highest lately ${count(signal.peak)}`)}</span></span>` +
+            `<span class="sh-signal-where">${escapeHtml(source.name)} › ${escapeHtml(surfaceWords(signal.surface))}</span>` +
+            "</button></li>"
       )
       .join("") +
     "</ul>";
@@ -1830,12 +2022,32 @@ async function loadDoors(source, round) {
     state.doors = entrances.doors;
     state.routes = entrances.routes;
     state.routesUnread = entrances.unread;
+    state.exposure = entrances.changes;
     state.doorsProblem = "";
   } catch (error) {
     if (round !== rounds) return;
     state.doorsProblem = error.message;
   }
   renderProject(source);
+  renderSignals();
+}
+
+// Takes what the named doors and routes let in now as accepted.
+async function acceptChanges(source, keys) {
+  const state = project(source.id);
+  if (!keys.length || state.accepting) return;
+  state.accepting = true;
+  state.acceptProblem = "";
+  renderProject(source);
+  try {
+    state.exposure = (await api.shieldAccept(source.id, keys)).changes;
+  } catch (error) {
+    state.acceptProblem = error.message;
+  }
+  state.accepting = false;
+  renderProject(source);
+  renderSignals();
+  refreshStanding();
 }
 
 async function loadRefused(source) {
@@ -1889,9 +2101,15 @@ function renderBadge() {
   badge.hidden = total === 0;
   badge.textContent = String(alerts || watches);
   badge.classList.toggle("is-warn", alerts === 0);
-  badge.title = alerts
-    ? `${alerts} alert${alerts === 1 ? "" : "s"} in the last hour`
-    : `${watches} surface${watches === 1 ? "" : "s"} above the usual in the last hour`;
+  const opened = standing.reduce((sum, item) => sum + item.exposure.length, 0);
+  const more = opened
+    ? `${plural(opened, "door or route", "doors or routes")} letting more in`
+    : "";
+  const above = total - opened;
+  const traffic = above
+    ? `${plural(above, "surface", "surfaces")} above the usual in the last hour`
+    : "";
+  badge.title = [more, traffic].filter(Boolean).join(", ");
   setBadgeCount("shield", alerts);
 }
 
@@ -1907,6 +2125,16 @@ function announceAlerts() {
         item,
       }))
   );
+  // an opening is told once per time it was noticed
+  for (const item of standing) {
+    for (const change of item.exposure.filter((found) => found.level === "alert")) {
+      current.push({
+        id: `${item.source_id}|exposure|${change.key}|${change.noticed_at}`,
+        change,
+        item,
+      });
+    }
+  }
   const told = new Set(notifier.mark(NOTIFY_ID) || []);
   const fresh = current.filter((alert) => !told.has(alert.id));
   notifier.setMark(
@@ -1915,14 +2143,17 @@ function announceAlerts() {
   );
   const watching = visible && !document.hidden;
   if (!fresh.length || watching || notifier.setting(NOTIFY_ID) === null) return;
-  const { signal, item } = fresh[0];
+  const { signal, change, item } = fresh[0];
   const source = sources.find((candidate) => candidate.id === item.source_id);
   const more = fresh.length > 1 ? ` (+${fresh.length - 1} more)` : "";
+  const body = change
+    ? `${entranceWords(change.entrance)}: ${changeWords(change).join("; ")}`
+    : `${platformLabel(signal.surface.platform)} ${signal.surface.name}: ${signalText(signal)}`;
   notifier.show(
     NOTIFY_ID,
     {
       title: `Shield: ${source?.name || "a project"}${more}`,
-      body: `${platformLabel(signal.surface.platform)} ${signal.surface.name}: ${signalText(signal)}`,
+      body,
       icon: "/icons/icon-192.png",
     },
     () => document.querySelector('.tab[data-view="shield"]')?.click()
@@ -1978,6 +2209,24 @@ function focusSurface(sourceId, key) {
   row.querySelector(".sh-row-main").focus({ preventScroll: true });
 }
 
+// A change whose row this window does not show: its line at the top of the project.
+function showExposure(sourceId) {
+  const source = sources.find((item) => item.id === sourceId);
+  if (!source) return;
+  store(
+    FOLDED_KEY,
+    stored(FOLDED_KEY, []).filter((id) => id !== sourceId)
+  );
+  renderProject(source);
+  const block = document.querySelector(
+    `.sh-project[data-source="${CSS.escape(sourceId)}"] .sh-expo`
+  );
+  if (!block) return;
+  const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  block.scrollIntoView({ block: "center", behavior: calm ? "auto" : "smooth" });
+  block.querySelector("button")?.focus({ preventScroll: true });
+}
+
 function toggleRow(row) {
   const section = row.closest(".sh-project");
   const source = sources.find((item) => item.id === section.dataset.source);
@@ -2016,6 +2265,17 @@ function onProjectsClick(event) {
   }
   if (act === "refused") {
     loadRefused(source);
+    return;
+  }
+  if (act === "accept") {
+    acceptChanges(source, [event.target.closest("[data-change]").dataset.change]);
+    return;
+  }
+  if (act === "accept-all") {
+    acceptChanges(
+      source,
+      (project(source.id).exposure || []).map((change) => change.key)
+    );
     return;
   }
   if (act === "jump") {
@@ -2130,6 +2390,8 @@ export async function initShield() {
     directOf,
     routesRead,
     hasProtection,
+    shiftChip,
+    shiftLevel,
   });
   renderMode();
   renderBell();
@@ -2186,7 +2448,9 @@ export async function initShield() {
   list.addEventListener("animationend", (event) => event.target.classList.remove("is-flash"));
   document.getElementById("shield-signals").addEventListener("click", (event) => {
     const button = event.target.closest(".sh-signal");
-    if (button) focusSurface(button.dataset.source, button.dataset.key);
+    if (!button) return;
+    if (button.dataset.key) focusSurface(button.dataset.source, button.dataset.key);
+    else showExposure(button.dataset.source);
   });
 
   document.addEventListener("view:change", (event) => {

@@ -48,6 +48,8 @@ export function createShieldMap({
   directOf,
   routesRead,
   hasProtection,
+  shiftChip,
+  shiftLevel,
 }) {
   const fits = (width) => width >= MIN_WIDTH;
 
@@ -351,7 +353,8 @@ export function createShieldMap({
       );
     }
     const level =
-      state.overview.signals.find((signal) => surfaceKey(signal.surface) === item.key)?.level || "";
+      state.overview.signals.find((signal) => surfaceKey(signal.surface) === item.key)?.level ||
+      shiftLevel(state, surface);
     let number = `${count(traffic.requests)} req`;
     if (surface.role === "protection") number = `${count(traffic.totals.blocked || 0)} blocked`;
     if (surface.role === "database") number = `peak ${count(traffic.totals.connections || 0)} conn`;
@@ -362,7 +365,7 @@ export function createShieldMap({
       `<button type="button" class="sh-node is-${surface.role}${level ? ` is-${level}` : ""}${open ? " is-open" : ""}" style="${place}" ` +
       `data-act="node" data-key="${escapeHtml(item.key)}" data-ways="${ways}" aria-pressed="${open}">` +
       `<span class="sh-node-top">${name}${flagHtml(traffic, state.overview.signals)}</span>` +
-      `<span class="sh-node-sub"><span>${escapeHtml(platformLabel(surface.platform))}${scope}</span>${door}` +
+      `<span class="sh-node-sub"><span>${escapeHtml(platformLabel(surface.platform))}${scope}</span>${door}${shiftChip(state, surface)}` +
       `<span class="sh-node-num">${number}</span></span></button>`
     );
   }

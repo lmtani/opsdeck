@@ -2950,6 +2950,29 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .sh-skel-row { height: 42px; }
 .sh-skel-line { height: 20px; }
 
+/* a door or a route that lets more in than the user accepted */
+.sh-expo { --k: initial; margin: 4px 0 14px; padding: 12px 14px 8px; border: 1px solid var(--border); border-left: 3px solid var(--k, var(--border-strong)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--k, var(--text-dim)) 5%, transparent); }
+.sh-expo-title { display: flex; align-items: baseline; gap: 8px; margin: 0; font: 600 13px var(--font-body); }
+.sh-expo-title span { font: 400 11px var(--font-mono); color: var(--text-dim); }
+.sh-expo-title .sh-accept { margin-left: auto; }
+.sh-expo > .sh-note { margin: 4px 0 6px; max-width: 84ch; }
+.sh-expo.is-inline { grid-column: 1 / -1; min-width: 0; margin: 0; }
+.sh-expo.is-inline h4 { margin: 0 0 4px; font: 600 12.5px var(--font-body); }
+.sh-shift-list { margin: 0; padding: 0; list-style: none; }
+.sh-shift { --k: initial; display: grid; grid-template-columns: 12px minmax(120px, 0.5fr) minmax(0, 1.5fr) 140px auto; gap: 10px; align-items: baseline; padding: 6px 0; font-size: 13px; }
+.sh-shift.is-bare { grid-template-columns: 12px minmax(0, 1fr) 140px auto; }
+.sh-shift + .sh-shift { border-top: 1px solid var(--border); }
+.sh-shift.is-info { color: var(--text-dim); }
+.sh-shift-who { min-width: 0; font: 12px var(--font-mono); overflow-wrap: anywhere; }
+.sh-shift-what { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.sh-shift time { font: 11.5px var(--font-mono); color: var(--text-dim); text-align: right; white-space: nowrap; }
+.sh-accept { padding: 2px 10px; border: 1px solid var(--border-strong); border-radius: 999px; background: none; color: var(--text); font: 11.5px/18px var(--font-mono); cursor: pointer; }
+.sh-accept:hover { border-color: var(--accent); color: var(--accent); }
+.sh-accept:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.sh-accept:disabled { opacity: 0.5; cursor: default; }
+.sh-shift-chip { padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--k) 18%, transparent); color: var(--k); font: 500 10.5px/16px var(--font-mono); white-space: nowrap; }
+.sh-signal-times.is-word { font: 600 12.5px/1.5 var(--font-mono); color: var(--k); }
+
 @media (max-width: 1080px) {
   .sh-detail, .sh-extras { grid-template-columns: 1fr; }
   .sh-row-main { grid-template-columns: minmax(120px, 200px) minmax(100px, 1fr) auto; }
@@ -2963,6 +2986,10 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
   .sh-stats { grid-template-columns: repeat(3, auto); justify-content: start; gap: 14px; text-align: left; }
   .sh-signal { grid-template-columns: 14px 60px minmax(0, 1fr); }
   .sh-signal-where { grid-column: 3; text-align: left; }
+  .sh-shift, .sh-shift.is-bare { grid-template-columns: 12px minmax(0, 1fr) auto; }
+  .sh-shift-what { grid-column: 2 / -1; grid-row: 2; }
+  .sh-shift.is-bare .sh-shift-what { grid-column: 2; grid-row: 1; }
+  .sh-shift time { display: none; }
   .sh-project-sum { margin-left: 0; }
 }
 
