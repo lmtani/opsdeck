@@ -37,16 +37,10 @@ const STORES_SHOWN = 8; // buckets listed before "show all": the open ones and t
 const READERS_SHOWN = 8; // readers listed before "show all": the ones worth a look come first
 
 const WINDOWS = [
-  { key: "1h", label: "1 h", words: "the last hour", same: "the same hour", explorer: "PT1H" },
-  {
-    key: "6h",
-    label: "6 h",
-    words: "the last 6 hours",
-    same: "the same 6 hours",
-    explorer: "PT6H",
-  },
-  { key: "24h", label: "24 h", words: "the last 24 hours", same: "the same day", explorer: "P1D" },
-  { key: "7d", label: "7 d", words: "the last 7 days", same: "the week", explorer: "P7D" },
+  { key: "1h", label: "1 h", words: "the last hour", same: "the same hour" },
+  { key: "6h", label: "6 h", words: "the last 6 hours", same: "the same 6 hours" },
+  { key: "24h", label: "24 h", words: "the last 24 hours", same: "the same day" },
+  { key: "7d", label: "7 d", words: "the last 7 days", same: "the week" },
 ];
 // outside-in: reading down a project follows a request from the internet to the data
 const ROLES = [
@@ -1059,6 +1053,25 @@ function sinceText(signal, overview) {
   return signal.since === 0 ? `until ${ended}` : `${stamp(from)}–${ended}`;
 }
 
+// A link the backend built into the provider's console; anything but https is left out.
+const safeUrl = (url) => (/^https:\/\//.test(url || "") ? url : "");
+
+// What a signal's surface logged over the stretch that stands out, in the provider's console: the
+// evidence. A placeholder keeps the list's column when there is none.
+function evidenceLink(signal, overview) {
+  const url = safeUrl(signal.logs_url);
+  if (!url) return '<span class="sh-evidence" aria-hidden="true"></span>';
+  const what =
+    signal.surface.role === "database"
+      ? "What the instance logged"
+      : `The ${SIGNALS[signal.kind] || "requests"}`;
+  const when = sinceText(signal, overview) || currentWindow().words;
+  return (
+    `<a class="sh-evidence" href="${escapeHtml(url)}" target="_blank" rel="noopener" ` +
+    `data-hint="Open the evidence in the Logs Explorer" data-hint-sub="${escapeHtml(`${what}, ${when}`)}">logs ↗</a>`
+  );
+}
+
 const signalsOf = (state, surface) =>
   state.overview.signals.filter((signal) => surfaceKey(signal.surface) === surfaceKey(surface));
 const signalFor = (state, surface, measure) =>
@@ -1303,7 +1316,7 @@ function behindHtml(traffic, state) {
     })
     .join("");
   if (!choices) return "";
-  const url = /^https:\/\//.test(entry?.report?.logs_url || "") ? entry.report.logs_url : "";
+  const url = safeUrl(entry?.report?.logs_url);
   const head =
     '<div class="sh-behind-head"><h4>Look into</h4>' +
     `<span class="sh-picks" role="group" aria-label="Which requests">${choices}</span>` +
@@ -1312,10 +1325,16 @@ function behindHtml(traffic, state) {
   const signal = signalFor(state, surface, chosen);
   const usual = signal ? signal.usual : chosen ? traffic.usual[chosen] : null;
   const since = signal ? sinceText(signal, state.overview) : "";
+  const stretchUrl = since ? safeUrl(signal.logs_url) : "";
+  const stretch = stretchUrl
+    ? `<a class="sh-stretch" href="${escapeHtml(stretchUrl)}" target="_blank" rel="noopener" ` +
+      'data-hint="This stretch in the Logs Explorer" data-hint-sub="Only the requests of the stretch that stands out">' +
+      `${escapeHtml(since)} ↗</a>`
+    : `<b>${escapeHtml(since)}</b>`;
   const when =
     `<p class="sh-behind-when"><b>${count(behindCount(traffic, chosen))}</b> ${escapeHtml(chosen ? BEHIND_LABEL[chosen] : "requests")} in ${escapeHtml(currentWindow().words)}` +
     `${usual === null || usual === undefined ? "" : `, usually ${usual < 1 ? "none" : count(usual)}`}` +
-    `${since ? ` · <b>${escapeHtml(since)}</b>` : ""}</p>`;
+    `${since ? ` · ${stretch}` : ""}</p>`;
   let body;
   if (entry.problem) {
     body = `<p class="sh-problem">${messageHtml(entry.problem)}</p>`;
@@ -2013,12 +2032,24 @@ function changesHtml(state) {
   );
 }
 
-function explorerUrl(source, expression) {
+// The console reads `;query=…;timeRange=…` as matrix parameters, where a bare ( or ) ends the
+// value: the query would be dropped and the console falls back to another project. So encode
+// what encodeURIComponent leaves alone too.
+const explorerPart = (text) =>
+  encodeURIComponent(text).replace(
+    /[!'()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+
+// The Logs Explorer showing `expression` over [start, end), the span that was read, so the
+// link shows the same entries however late it is opened.
+function explorerUrl(source, expression, start, end) {
   if (source.kind !== "gcp") return "";
+  const range = `${new Date(start).toISOString()}/${new Date(end).toISOString()}`;
   return (
     "https://console.cloud.google.com/logs/query" +
-    `;query=${encodeURIComponent(expression)}` +
-    `;timeRange=${currentWindow().explorer}` +
+    `;query=${explorerPart(expression)}` +
+    `;timeRange=${explorerPart(range)}` +
     `?project=${encodeURIComponent(source.config.project)}`
   );
 }
@@ -2041,7 +2072,9 @@ function offendersHtml(digest, source) {
       const literal = `"${offender.ip.replaceAll('"', "")}"`;
       const url = explorerUrl(
         source,
-        `(httpRequest.remoteIp=${literal} OR protoPayload.ip=${literal}) AND httpRequest.status>=400`
+        `(httpRequest.remoteIp=${literal} OR protoPayload.ip=${literal}) AND httpRequest.status>=400`,
+        digest.start,
+        digest.end
       );
       const paths =
         offender.distinct_paths > 1
@@ -2229,14 +2262,14 @@ function renderSignals() {
             `<span class="sh-signal-what">${escapeHtml(changeWords(change).join("; "))}` +
             `<span class="sh-signal-peak">noticed ${escapeHtml(stamp(new Date(change.noticed_at)))}</span></span>` +
             `<span class="sh-signal-where">${escapeHtml(source.name)} › ${escapeHtml(entranceWords(change.entrance))}</span>` +
-            "</button></li>"
+            '</button><span class="sh-evidence" aria-hidden="true"></span></li>'
           : `<li><button type="button" class="sh-signal is-${signal.level}" data-source="${escapeHtml(source.id)}" data-key="${escapeHtml(surfaceKey(signal.surface))}">` +
             `<span class="sh-level" aria-label="${signal.level}">${LEVEL_MARK[signal.level]}</span>` +
             `<span class="sh-signal-times">${escapeHtml(times(signal.observed, signal.usual))}</span>` +
             `<span class="sh-signal-what">${escapeHtml(signalText(signal))}` +
             `<span class="sh-signal-peak">${escapeHtml(sinceText(signal, project(source.id).overview) || `highest lately ${count(signal.peak)}`)}</span></span>` +
             `<span class="sh-signal-where">${escapeHtml(source.name)} › ${escapeHtml(surfaceWords(signal.surface))}</span>` +
-            "</button></li>"
+            `</button>${evidenceLink(signal, project(source.id).overview)}</li>`
       )
       .join("") +
     "</ul>";

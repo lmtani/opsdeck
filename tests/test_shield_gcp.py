@@ -4,6 +4,7 @@ audit-log and request-log parsers over fixtures shaped like real entries
 (trimmed, with made-up names)."""
 
 from datetime import timedelta
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -958,6 +959,18 @@ def test_the_provider_reads_one_surfaces_requests_and_links_to_them():
     assert url.startswith("https://console.cloud.google.com/logs/query;query=logName%3D%22projects%2Fproj-x")
     assert "httpRequest.status%3E%3D500" in url and url.endswith("?project=proj-x")
     assert ";timeRange=2026-10-31T06%3A00%3A00.000000Z%2F2026-10-31T12%3A00%3A00.000000Z" in url
+    # a surface of another project is read where it writes its logs
+    there = Surface(SurfaceRole.SERVICE, "cloud_run", "api", "proj-z")
+    url = shield.requests_url(SOURCE, there, None, start, END)
+    assert "logName%3D%22projects%2Fproj-z%2Flogs%2Frun.googleapis.com%252Frequests%22" in url
+    assert url.endswith("?project=proj-z")
+    # a database logs no requests: everything its instance logged is the evidence
+    database = Surface(SurfaceRole.DATABASE, "cloud_sql", "orders")
+    url = shield.requests_url(SOURCE, database, Measure.REFUSED, start, END)
+    expected = 'resource.type="cloudsql_database" AND resource.labels.database_id="proj-x:orders"'
+    assert f";query={quote(expected, safe='')};" in url
+    with pytest.raises(ValidationError, match="no logs of 'spanner' databases"):
+        shield.requests_url(SOURCE, Surface(SurfaceRole.DATABASE, "spanner", "ledger"), None, start, END)
     # the balancer Google runs has no name to look for in the logs
     unnamed = Surface(SurfaceRole.GATEWAY, "load_balancer", "unnamed")
     with pytest.raises(ValidationError, match="cannot be told apart"):

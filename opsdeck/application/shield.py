@@ -60,6 +60,7 @@ from opsdeck.domain.shield_rules import (
     fronted,
     merged_reads,
     readers_digest,
+    signal_measure,
     signals,
     trail,
 )
@@ -178,6 +179,20 @@ def _request_measure(value: Measure | str | None) -> Measure | None:
     return measure
 
 
+def _with_evidence(
+    provider: ShieldProvider, source: LogSource, frame: ShieldFrame, now: datetime, signal: Signal
+) -> Signal:
+    """The signal with the place where the provider's console shows what its
+    surface logged over the stretch that stands out: what a defender opens
+    first. A surface whose logs cannot be told apart gets none."""
+    start, end = signal.span(frame, now)
+    try:
+        url = provider.requests_url(source, signal.surface, signal_measure(signal.kind), start, end)
+    except ValidationError:
+        return signal
+    return replace(signal, logs_url=url)
+
+
 class ShieldService:
     """Reads through the provider of the source's kind.
 
@@ -235,7 +250,11 @@ class ShieldService:
             elsewhere = self._watched_elsewhere(source)
             reported = provider.traffic(source, frame)
             surfaces = tuple(traffic for traffic in reported if traffic.surface.scope not in elsewhere)
-            found = [signal for traffic in surfaces for signal in signals(traffic, chosen)]
+            found = [
+                _with_evidence(provider, source, frame, now, signal)
+                for traffic in surfaces
+                for signal in signals(traffic, chosen)
+            ]
             return ShieldOverview(source, frame, surfaces, tuple(by_urgency(found)), read_at=now)
 
         return self._kept_or_read(("overview", source.id, chosen), read)

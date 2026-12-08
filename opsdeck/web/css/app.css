@@ -2685,6 +2685,14 @@ body {
 .sh-signals-title, .sh-extra-title { margin: 0 0 10px; font: 600 14px var(--font-display); text-transform: uppercase; letter-spacing: 0.07em; color: var(--text-dim); }
 .sh-signals-title span, .sh-extra-title span, .sh-layer-name span { margin-left: 8px; font: 400 11px var(--font-mono); letter-spacing: 0; text-transform: none; }
 .sh-signal-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.sh-signal-list > li { display: flex; gap: 6px; }
+.sh-signal-list > li > .sh-signal { flex: 1; min-width: 0; }
+/* the evidence beside each signal; the placeholders keep the cards one width, unless no signal has any */
+.sh-evidence { display: flex; flex: 0 0 auto; align-items: center; justify-content: center; min-width: 72px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-panel); font: 11.5px var(--font-mono); color: var(--accent); text-decoration: none; white-space: nowrap; transition: border-color var(--speed) ease, background var(--speed) ease; }
+span.sh-evidence { border-color: transparent; background: none; }
+.sh-signal-list:not(:has(a.sh-evidence)) span.sh-evidence { display: none; }
+a.sh-evidence:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--bg-panel)); }
+a.sh-evidence:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .sh-signal { display: grid; grid-template-columns: 14px 68px minmax(0, 1.3fr) minmax(0, 1fr); gap: 12px; align-items: baseline; width: 100%; padding: 10px 14px; border: 1px solid var(--border); border-left: 3px solid var(--k); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--k) 6%, var(--bg-panel)); color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: border-color var(--speed) ease, background var(--speed) ease; }
 .sh-signal:hover { border-color: var(--k); background: color-mix(in srgb, var(--k) 11%, var(--bg-panel)); }
 .sh-signal:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -2868,6 +2876,8 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .sh-pick.is-on { border-color: var(--text-dim); background: color-mix(in srgb, var(--text-dim) 14%, transparent); color: var(--text); }
 .sh-behind-when { margin: 10px 0 0; font: 12px var(--font-mono); color: var(--text-dim); }
 .sh-behind-when b { font-weight: 500; color: var(--text); }
+.sh-stretch { font-weight: 500; color: var(--accent); text-decoration: none; }
+.sh-stretch:hover { text-decoration: underline; }
 .sh-behind-say { max-width: 86ch; margin: 8px 0 0; font-size: 13.5px; line-height: 1.5; }
 .sh-behind-say b { font-weight: 600; }
 .sh-behind-say .sh-ip { font-size: 12.5px; }

@@ -696,6 +696,7 @@ class SignalOut(BaseModel):
     since: int | None = None  # the bucket of the window the stretch that stands out began in
     until: int | None = None  # the last bucket of that stretch
     ongoing: bool = False  # it reaches the end of the window
+    logs_url: str = ""  # what the surface logged over that stretch in the provider's console
 
 
 class ShieldOverviewOut(BaseModel):

@@ -68,6 +68,11 @@ _MEASURE_OF: dict[SignalKind, Measure] = {
 }
 
 
+def signal_measure(kind: SignalKind) -> Measure | None:
+    """The measure a kind of signal is read from; None for TRAFFIC, which is every request."""
+    return _MEASURE_OF.get(kind)
+
+
 def floor(kind: SignalKind, window: ShieldWindow) -> float:
     if kind is SignalKind.CONNECTIONS:
         return CONNECTIONS_FLOOR
