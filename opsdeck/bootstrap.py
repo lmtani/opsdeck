@@ -10,6 +10,9 @@ concrete implementations — and the only place that reads the environment
   directory, or OPSDECK_DATA_DIR.
 - logs: one provider per kind of log source; GCP sources read Cloud Logging
   through its API client with Application Default Credentials.
+- shield: one provider per kind of log source; GCP sources read Cloud
+  Monitoring over REST with the same credentials, and their logs through the
+  log provider.
 - github: REST/GraphQL API with GITHUB_TOKEN or, locally, the
   token of the `gh` CLI login.
 - updates: the latest GitHub release of OpsDeck itself, unless
@@ -32,6 +35,7 @@ from opsdeck.application.links import ImageService, LinkService
 from opsdeck.application.logs import LogFilterService, LogQueryService, LogSourceService, LogWatchService
 from opsdeck.application.settings import SettingsService
 from opsdeck.application.sharing import SharingService
+from opsdeck.application.shield import ShieldService
 from opsdeck.application.updates import UpdateService
 from opsdeck.config import Settings
 from opsdeck.domain.deploys import DeployFeed
@@ -39,10 +43,13 @@ from opsdeck.domain.github import GithubFeedRepository
 from opsdeck.domain.links import LinkRepository
 from opsdeck.domain.logs import LogFilterRepository, LogProvider, LogSourceKind, LogSourceRepository
 from opsdeck.domain.settings import SettingsRepository
+from opsdeck.domain.shield import ShieldProvider
+from opsdeck.domain.shield_exposure import BaselineRepository
 from opsdeck.infrastructure.github import GithubApiProvider, GithubReleaseFeed, resolve_github_token
 from opsdeck.infrastructure.host import LocalImageStore
 from opsdeck.infrastructure.logs.gcp import CloudLoggingApiProvider
 from opsdeck.infrastructure.persistence.sql import (
+    SqlBaselineRepository,
     SqlGithubFeedRepository,
     SqlLinkRepository,
     SqlLogFilterRepository,
@@ -51,6 +58,7 @@ from opsdeck.infrastructure.persistence.sql import (
     create_database_engine,
     run_migrations,
 )
+from opsdeck.infrastructure.shield.gcp import GcpShieldProvider, MonitoringClient, ServiceAdminClient
 from opsdeck.presentation.api import Services
 from opsdeck.presentation.api import create_app as _create_app
 
@@ -94,6 +102,7 @@ class _Repositories:
     sources: LogSourceRepository
     settings: SettingsRepository
     feeds: GithubFeedRepository
+    baselines: BaselineRepository
 
 
 def database_url(data_dir: Path, settings: Settings) -> str:
@@ -109,6 +118,7 @@ def _build_repositories(data_dir: Path, settings: Settings) -> _Repositories:
         sources=SqlLogSourceRepository(engine),
         settings=SqlSettingsRepository(engine),
         feeds=SqlGithubFeedRepository(engine),
+        baselines=SqlBaselineRepository(engine),
     )
 
 
@@ -135,6 +145,12 @@ def build_services(data_dir: Path, settings: Settings) -> Services:
     log_providers = _build_log_providers(settings)
     providers: dict[LogSourceKind, LogProvider] = dict(log_providers)
     deploy_feeds: dict[LogSourceKind, DeployFeed] = dict(log_providers)
+    # the shield of GCP sources reads their logs through the same provider
+    shields: dict[LogSourceKind, ShieldProvider] = {
+        LogSourceKind.GCP: GcpShieldProvider(
+            MonitoringClient(), log_providers[LogSourceKind.GCP].read_entries, admin=ServiceAdminClient()
+        )
+    }
     return Services(
         links=LinkService(repositories.links),
         sources=LogSourceService(repositories.sources, repositories.filters, providers),
@@ -142,6 +158,7 @@ def build_services(data_dir: Path, settings: Settings) -> Services:
         logs=LogQueryService(providers, repositories.sources, repositories.filters, deploy_feeds),
         watch=LogWatchService(providers, repositories.sources, repositories.filters),
         deploys=DeployService(deploy_feeds, repositories.sources),
+        shield=ShieldService(shields, repositories.sources, repositories.baselines),
         settings=SettingsService(repositories.settings),
         images=images,
         github_feeds=GithubFeedService(repositories.feeds),

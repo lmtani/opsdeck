@@ -157,6 +157,12 @@ class CloudLoggingApiProvider(LogProvider, DeployFeed):
         filter_ = deploys_filter(source.config["project"], window)
         return parse_deploys(self._read(source, filter_, MAX_AUDIT_ENTRIES), window)
 
+    def read_entries(self, source: LogSource, filter_: str, limit: int) -> list[dict]:
+        """The raw API records of a filter written in the Cloud Logging language,
+        for the adapters that read this project's logs for something other than
+        the Logs tab (the shield)."""
+        return self._read(source, filter_, limit)
+
     def _read(self, source: LogSource, filter_: str, limit: int) -> list[dict]:
         """Up to `limit` entries, newest first, as API records; the library's
         errors become LogProviderErrors that say what to do."""
@@ -216,27 +222,16 @@ class CloudLoggingApiProvider(LogProvider, DeployFeed):
             return self._clients[project]
 
     def _credentials_or_raise(self):
-        from google.auth import exceptions as auth_exceptions
-
         with self._lock:
             if self._credentials is not None:
                 return self._credentials
             try:
                 self._credentials = self._load_credentials()
-            except auth_exceptions.DefaultCredentialsError as error:
-                raise LogProviderError(_missing_credentials_message(error)) from None
-            except auth_exceptions.RefreshError as error:
-                raise LogProviderError(_refresh_message(error)) from None
-            except auth_exceptions.TransportError as error:
-                raise LogProviderError(
-                    "Could not reach Google to validate the credentials; check the network."
-                    f" ({_first_line(error)})"
-                ) from None
-            except PermissionError:
-                raise LogProviderError(
-                    "The credentials file exists but cannot be read by the app. With Docker,"
-                    " run `chmod 644 secrets/gcp-adc.json`."
-                ) from None
+            except Exception as error:
+                problem = credentials_problem(error)
+                if problem is None:
+                    raise
+                raise LogProviderError(problem) from None
             return self._credentials
 
     def _forget_credentials(self) -> None:
@@ -248,6 +243,27 @@ class CloudLoggingApiProvider(LogProvider, DeployFeed):
 def _first_line(error: Exception) -> str:
     text = getattr(error, "message", None) or str(error)
     return text.strip().splitlines()[0] if text.strip() else type(error).__name__
+
+
+def credentials_problem(error: Exception) -> str | None:
+    """What to tell the user when loading or refreshing the Application
+    Default Credentials raised `error`; None when it is not about credentials."""
+    from google.auth import exceptions as auth_exceptions
+
+    if isinstance(error, auth_exceptions.DefaultCredentialsError):
+        return _missing_credentials_message(error)
+    if isinstance(error, auth_exceptions.RefreshError):
+        return _refresh_message(error)
+    if isinstance(error, auth_exceptions.TransportError):
+        return (
+            f"Could not reach Google to validate the credentials; check the network. ({_first_line(error)})"
+        )
+    if isinstance(error, PermissionError):
+        return (
+            "The credentials file exists but cannot be read by the app. With Docker,"
+            " run `chmod 644 secrets/gcp-adc.json`."
+        )
+    return None
 
 
 def _missing_credentials_message(error: Exception) -> str:

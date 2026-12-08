@@ -13,6 +13,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from opsdeck.application.sharing import Bundle, ImportAction, ImportStatus, ItemType
+from opsdeck.application.shield import AddressReport
 from opsdeck.domain.deploys import DeployKind, DeployPlatform, DeployTarget
 from opsdeck.domain.errors import ValidationError
 from opsdeck.domain.github import (
@@ -28,6 +29,21 @@ from opsdeck.domain.github import (
 )
 from opsdeck.domain.logs import Freshness, LogSourceKind, Refinement, SeverityBand, TimeRange
 from opsdeck.domain.settings import EVERY_CHOICES
+from opsdeck.domain.shield import (
+    Access,
+    ChangeKind,
+    Level,
+    Measure,
+    Reach,
+    ReaderKind,
+    ShieldOverview,
+    ShieldWindow,
+    SignalKind,
+    SurfaceRole,
+    SurfaceTraffic,
+)
+from opsdeck.domain.shield_exposure import EntranceKind, Shift
+from opsdeck.domain.shield_rules import AddressTrail, Pattern
 
 
 class LinkIn(BaseModel):
@@ -247,6 +263,7 @@ class SettingsModel(BaseModel):
     logs_every: int = 120
     github_every: int = 300
     feed_refresh_every: int = 60
+    shield_every: int = 300
     every_choices: dict[str, list[int]] = Field(default_factory=_every_choices)
 
 
@@ -258,6 +275,7 @@ class SettingsUpdate(BaseModel):
     logs_every: int | None = None
     github_every: int | None = None
     feed_refresh_every: int | None = None
+    shield_every: int | None = None
 
 
 class ImageOut(BaseModel):
@@ -630,3 +648,548 @@ class ImportedItemOut(BaseModel):
 class ImportResultOut(BaseModel):
     created: list[ImportedItemOut]
     replaced: list[ImportedItemOut]
+
+
+# ----- Shield ---------------------------------------------------------------
+
+
+class SurfaceOut(BaseModel):
+    """One exposed thing: a service, a database, a load balancer, a policy."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    role: SurfaceRole
+    platform: str  # the provider's name for what it runs on: cloud_run, app_engine, cloud_sql…
+    name: str
+    scope: str = ""  # where it lives, when not in the source's own place (another project)
+
+
+class SurfaceTrafficOut(BaseModel):
+    surface: SurfaceOut
+    series: dict[Measure, list[float]]  # one value per bucket, oldest first
+    totals: dict[Measure, float]  # the window's total, or the peak of a level
+    usual: dict[Measure, float | None]  # the median of the earlier seasons; null = too few to tell
+    requests: float
+
+    @classmethod
+    def from_entity(cls, traffic: SurfaceTraffic) -> "SurfaceTrafficOut":
+        return cls(
+            surface=SurfaceOut.model_validate(traffic.surface),
+            series={measure: list(values) for measure, values in traffic.series.items()},
+            totals={measure: traffic.total(measure) for measure in traffic.series},
+            usual={measure: traffic.usually(measure) for measure in traffic.series},
+            requests=traffic.requests,
+        )
+
+
+class SignalOut(BaseModel):
+    """A measure far above what its surface usually sees."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    surface: SurfaceOut
+    kind: SignalKind
+    level: Level
+    observed: float
+    usual: float  # the median of the earlier seasons
+    peak: float  # the highest of them
+    since: int | None = None  # the bucket of the window the stretch that stands out began in
+    until: int | None = None  # the last bucket of that stretch
+    ongoing: bool = False  # it reaches the end of the window
+
+
+class ShieldOverviewOut(BaseModel):
+    source_id: str
+    window: ShieldWindow
+    start: datetime
+    end: datetime
+    bucket_seconds: int
+    season_seconds: int  # how far apart the windows it is compared with are
+    surfaces: list[SurfaceTrafficOut]
+    signals: list[SignalOut]
+    read_at: datetime
+
+    @classmethod
+    def from_entity(cls, overview: ShieldOverview) -> "ShieldOverviewOut":
+        window = overview.frame.window
+        return cls(
+            source_id=overview.source.id,
+            window=window,
+            start=overview.frame.start,
+            end=overview.frame.end,
+            bucket_seconds=int(window.bucket.total_seconds()),
+            season_seconds=int(window.season.total_seconds()),
+            surfaces=[SurfaceTrafficOut.from_entity(traffic) for traffic in overview.surfaces],
+            signals=[SignalOut.model_validate(signal) for signal in overview.signals],
+            read_at=overview.read_at,
+        )
+
+
+class SecurityChangeOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    at: datetime
+    kind: ChangeKind
+    level: Level
+    summary: str
+    target: str = ""
+    actor: str = ""
+    failed: bool = False
+
+
+class ChangeLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    start: datetime
+    end: datetime
+    changes: list[SecurityChangeOut]
+
+
+class OffenderOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    ip: str
+    count: int
+    blocked: int
+    statuses: list[tuple[int, int]]  # (status, count), the most frequent first
+    paths: list[tuple[str, int]]
+    distinct_paths: int
+    tags: list[str]
+    country: str = ""
+    network: str = ""
+    user_agent: str = ""
+    first: datetime
+    last: datetime
+
+
+class TargetOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    path: str
+    count: int
+    ips: int
+    statuses: list[tuple[int, int]]
+    tags: list[str]
+
+
+class LoginTargetOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    database: str
+    user: str = ""
+    host: str = ""
+    count: int
+    last: datetime
+
+
+class RefusedDigestOut(BaseModel):
+    """The refused requests and logins of [start, end); `capped` = only the
+    newest were read, back to `since`."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    start: datetime
+    end: datetime
+    total: int
+    capped: bool
+    since: datetime | None
+    statuses: list[tuple[int, int]]
+    tags: list[tuple[str, int]]
+    offenders: list[OffenderOut]
+    targets: list[TargetOut]
+    logins: list[LoginTargetOut]
+    login_total: int
+
+
+class AskedOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    method: str
+    path: str
+    count: int
+    ips: int
+    statuses: list[tuple[int, int]]
+    tags: list[str]
+
+
+class BreakdownOut(BaseModel):
+    """A surface's requests of one kind, summed up; `capped` = only the newest
+    were read, back to `since`. `pattern` says who is behind them (`callers`,
+    `one_sender`, `scan`, `spread`), null when there were none."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    start: datetime
+    end: datetime
+    total: int
+    capped: bool
+    since: datetime | None
+    statuses: list[tuple[int, int]]
+    tags: list[tuple[str, int]]
+    asked: list[AskedOut]
+    distinct_asked: int
+    callers: list[tuple[str, int]]  # the platform's own machinery, by the name it gives
+    outside: int  # sent by anyone else
+    senders: list[OffenderOut]
+    distinct_senders: int
+    direct: int
+    pattern: Pattern | None
+
+
+class SurfaceReportOut(BaseModel):
+    """What is behind one surface's requests that ended as `measure` (null =
+    however they ended) and where the provider's console shows them."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    surface: SurfaceOut
+    measure: Measure | None
+    breakdown: BreakdownOut
+    logs_url: str = ""
+
+
+class DoorOut(BaseModel):
+    """How a service lets requests in; a null `access` = it could not be
+    read, and `detail` says why (otherwise it names the access in the
+    provider's words). `gateway` is what the gateways in front ask (null =
+    unread, `gateway_detail` says why) and `guarded` whether strangers are
+    turned away before the application runs, whichever way they come."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    surface: SurfaceOut
+    access: Access | None = None
+    reach: Reach | None = None
+    detail: str = ""
+    gateway: Access | None = None
+    gateway_detail: str = ""
+    guarded: bool = False
+    cautions: list[str] = []
+
+
+class StoreOut(BaseModel):
+    """One place files are kept (a bucket): its door (`access` open = anyone
+    may read it), where it is and what it holds (`size` in bytes, null =
+    unknown)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    door: DoorOut
+    location: str = ""
+    size: float | None = None
+
+
+class StoresOut(BaseModel):
+    """Every store of a source's place, the open ones first, then the
+    largest; `problem` says why they could not be listed."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    stores: list[StoreOut] = []
+    problem: str = ""
+
+
+class RouteOut(BaseModel):
+    """One way in through a gateway: the protection `policy` and the
+    `sign_in` on it ("" = none), the `service` it leads to (null = not one
+    of the surfaces) and the `hosts` it answers for (none = any other)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    gateway: str
+    name: str
+    policy: str = ""
+    sign_in: str = ""
+    service: SurfaceOut | None = None
+    hosts: list[str] = []
+    scope: str = ""
+
+
+class DriftOut(BaseModel):
+    """One fact of a door or route that is no longer what was accepted: a
+    list fact (`networks`, `cautions`) names the `items` added or removed,
+    any other its value `before` and `after`, "" being none."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    fact: str
+    shift: Shift
+    before: str = ""
+    after: str = ""
+    items: list[str] = []
+
+
+class EntranceOut(BaseModel):
+    """What changed: a door (`surface`), a route (`gateway` and `name`), a
+    reader of the stores (`name`, "" = nobody signed in) or a whole list
+    (`place`)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    kind: EntranceKind
+    surface: SurfaceOut | None = None
+    gateway: str = ""
+    name: str = ""
+    scope: str = ""
+
+
+class ExposureChangeOut(BaseModel):
+    """A door or a route that differs from what the user last accepted,
+    named by `key` when accepting it. `level`: an alert when it now stands
+    open to anyone and did not, a watch for any other opening, info for the
+    rest. A route may have `appeared` or be `gone`; `facts` are what it lets
+    in now (what it did, when gone)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    key: str
+    entrance: EntranceOut
+    shift: Shift
+    level: Level
+    noticed_at: datetime
+    drifts: list[DriftOut] = []
+    appeared: bool = False
+    gone: bool = False
+    facts: dict[str, str | list[str]] = {}
+
+
+class AcceptIn(BaseModel):
+    """The keys of the exposure changes to accept."""
+
+    keys: list[str] = Field(min_length=1, max_length=500)
+
+
+class ExposureOut(BaseModel):
+    changes: list[ExposureChangeOut]
+
+
+class EntrancesOut(BaseModel):
+    """How requests get into a source: the doors of its services and the
+    routes through its gateways; `unread` says why the routes of a place
+    could not be read ("" is the source's own place). `changes` are the
+    doors and routes that differ from what was accepted, the most urgent
+    first."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    doors: list[DoorOut]
+    routes: list[RouteOut]
+    unread: dict[str, str] = {}
+    changes: list[ExposureChangeOut] = []
+
+
+class ReaderOut(BaseModel):
+    """One reader of the stores' files ("" = nobody signed in): reads
+    `answered` and `refused`, distinct `items` read, the stores and folders
+    it read most, the keys it signed in with, where from and with what, and
+    the `home` its account belongs to ("" = unknown)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    kind: ReaderKind
+    answered: int
+    refused: int
+    items: int
+    stores: list[tuple[str, int]]
+    folders: list[tuple[str, int]]
+    keys: list[str]
+    addresses: list[tuple[str, int]]
+    distinct_addresses: int
+    agents: list[tuple[str, int]]
+    first: datetime
+    last: datetime
+    home: str = ""
+
+
+class ReadLogOut(BaseModel):
+    """Whether reads are logged (null = unknown, `detail` says why); when
+    not, `detail` says how to turn that on and `url` where. `exempted` are
+    the accounts whose reads are never logged."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    logged: bool | None = None
+    detail: str = ""
+    url: str = ""
+    exempted: list[str] = []
+
+
+class ReadersDigestOut(BaseModel):
+    """Who read the stores over [start, end), the ones worth a look first;
+    `capped` = only the newest reads were read, back to `since`, while the
+    strangers' (readers and keys not known yet) were read apart, whole unless
+    `strangers_capped`. `changes` are those still waiting to be accepted."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    start: datetime
+    end: datetime
+    total: int
+    answered: int
+    capped: bool
+    since: datetime | None
+    strangers_capped: bool
+    readers: list[ReaderOut]
+    log: ReadLogOut
+    problem: str = ""
+    changes: list[ExposureChangeOut] = []
+
+
+class DirectServiceOut(BaseModel):
+    """The requests a service got by its own address: `callers` are the
+    platform's own machinery, the rest came from `outside`, `answered` of
+    them below 400; statuses, tags and senders describe the outside ones."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    surface: SurfaceOut
+    callers: list[tuple[str, int]]
+    outside: int
+    answered: int
+    statuses: list[tuple[int, int]]
+    tags: list[str]
+    senders: list[OffenderOut]
+    distinct_senders: int
+
+
+class DirectDigestOut(BaseModel):
+    """The requests of [start, end) that reached services past every gateway;
+    `capped` = only the newest from outside were read, back to `since`;
+    `callers_capped` = the callers' counts are lower bounds."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    start: datetime
+    end: datetime
+    outside: int
+    capped: bool
+    since: datetime | None
+    callers_capped: bool
+    services: list[DirectServiceOut]
+
+
+class TrailPathOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    path: str
+    count: int
+    statuses: list[tuple[int, int]]
+    tags: list[str]
+    surfaces: list[SurfaceOut]
+    last: datetime
+
+
+class PolicyVerdictOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    judged: int
+    denied: int
+
+
+class AddressTrailOut(BaseModel):
+    """What one address sent in [start, end), each request counted once;
+    `series` has one count per bucket, oldest first. `capped` = only the
+    newest were read, back to `first`. `exposed` = paths scanners ask for
+    that were served."""
+
+    start: datetime
+    end: datetime
+    bucket_seconds: int
+    total: int
+    capped: bool
+    first: datetime | None
+    last: datetime | None
+    outcomes: dict[Measure, int]
+    series: dict[Measure, list[int]]
+    statuses: list[tuple[int, int]]
+    tags: list[tuple[str, int]]
+    answered: list[TrailPathOut]
+    answered_paths: int
+    exposed: int
+    refused: list[TrailPathOut]
+    refused_paths: int
+    direct: int  # requests that reached a service past every gateway
+    agents: list[tuple[str, int]]
+    surfaces: list[tuple[SurfaceOut, int]]
+    policies: list[PolicyVerdictOut]
+    country: str = ""
+    network: str = ""
+
+    @classmethod
+    def from_entity(cls, trail: AddressTrail) -> "AddressTrailOut":
+        return cls(
+            start=trail.start,
+            end=trail.end,
+            bucket_seconds=int(trail.bucket.total_seconds()),
+            total=trail.total,
+            capped=trail.capped,
+            first=trail.first,
+            last=trail.last,
+            outcomes=dict(trail.outcomes),
+            series={measure: list(values) for measure, values in trail.series.items()},
+            statuses=list(trail.statuses),
+            tags=list(trail.tags),
+            answered=[TrailPathOut.model_validate(item) for item in trail.answered],
+            answered_paths=trail.answered_paths,
+            exposed=trail.exposed,
+            refused=[TrailPathOut.model_validate(item) for item in trail.refused],
+            refused_paths=trail.refused_paths,
+            direct=trail.direct,
+            agents=list(trail.agents),
+            surfaces=[(SurfaceOut.model_validate(surface), count) for surface, count in trail.surfaces],
+            policies=[PolicyVerdictOut.model_validate(item) for item in trail.policies],
+            country=trail.country,
+            network=trail.network,
+        )
+
+
+class BlockCommandOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    policy: str
+    command: str
+
+
+class SourceTrailOut(BaseModel):
+    """An address in one source: its trail, the commands that would block it
+    (never run by OpsDeck), or why the source could not be read."""
+
+    source_id: str
+    trail: AddressTrailOut | None = None
+    commands: list[BlockCommandOut] = []
+    problem: str = ""
+
+
+class AddressReportOut(BaseModel):
+    address: str
+    window: str
+    sources: list[SourceTrailOut]
+
+    @classmethod
+    def from_entity(cls, report: AddressReport) -> "AddressReportOut":
+        return cls(
+            address=report.address,
+            window=report.window.value,
+            sources=[
+                SourceTrailOut(
+                    source_id=item.source.id,
+                    trail=AddressTrailOut.from_entity(item.trail) if item.trail else None,
+                    commands=[BlockCommandOut.model_validate(command) for command in item.commands],
+                    problem=item.problem,
+                )
+                for item in report.sources
+            ],
+        )
+
+
+class StandingOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    source_id: str
+    alerts: int = 0
+    watches: int = 0
+    signals: list[SignalOut] = []  # the most urgent first
+    exposure: list[ExposureChangeOut] = []  # the doors and routes that let more in than accepted
+    problem: str = ""

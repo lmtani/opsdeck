@@ -55,6 +55,31 @@ export const api = {
   queryLogs: (data) => request("/api/logs/query", json("POST", data)),
   deploys: (data) => request("/api/deploys", json("POST", data)),
 
+  // window: "1h", "6h", "24h" or "7d"
+  shieldStanding: () => request("/api/shield/standing"),
+  shieldOverview: (id, window) => request(`/api/shield/sources/${id}?window=${window}`),
+  shieldChanges: (id) => request(`/api/shield/sources/${id}/changes`),
+  shieldRefused: (id, window) => request(`/api/shield/sources/${id}/refused?window=${window}`),
+  shieldDoors: (id, window) => request(`/api/shield/sources/${id}/doors?window=${window}`),
+  shieldStores: (id) => request(`/api/shield/sources/${id}/stores`),
+  shieldReaders: (id, window) => request(`/api/shield/sources/${id}/readers?window=${window}`),
+  shieldAccept: (id, keys) =>
+    request(`/api/shield/sources/${id}/exposure/accept`, json("POST", { keys })),
+  shieldDirect: (id, window) => request(`/api/shield/sources/${id}/direct?window=${window}`),
+  shieldBehind: (id, surface, measure, window) =>
+    request(
+      `/api/shield/sources/${id}/behind?${new URLSearchParams({
+        role: surface.role,
+        platform: surface.platform,
+        name: surface.name,
+        scope: surface.scope || "",
+        measure,
+        window,
+      })}`
+    ),
+  shieldAddress: (address, window) =>
+    request(`/api/shield/addresses/${encodeURIComponent(address)}?window=${window}`),
+
   listGithubFeeds: () => request("/api/github/feeds"),
   createGithubFeed: (data) => request("/api/github/feeds", json("POST", data)),
   updateGithubFeed: (id, data) => request(`/api/github/feeds/${id}`, json("PUT", data)),

@@ -14,6 +14,8 @@ from opsdeck.domain.github import EventKind, GithubFeed
 from opsdeck.domain.links import Link
 from opsdeck.domain.logs import Freshness, LogFilter, LogSource, LogSourceKind
 from opsdeck.domain.settings import AppSettings
+from opsdeck.domain.shield import Surface
+from opsdeck.domain.shield_exposure import Baseline, Entrance, Facts
 
 
 def _text(value) -> str:
@@ -90,6 +92,62 @@ def row_to_feed(row: dict) -> GithubFeed:
     values["last_seen_at"] = parse_timestamp(values.get("last_seen_at"))
     values["created_at"] = _created_at(row)
     return GithubFeed(**values)
+
+
+def _facts_to_row(facts: Facts | None) -> dict | None:
+    if facts is None:
+        return None
+    return {name: list(value) if isinstance(value, tuple) else value for name, value in facts.items()}
+
+
+def _row_to_facts(value) -> Facts | None:
+    if not isinstance(value, dict):
+        return None
+    return {
+        str(name): tuple(str(item) for item in fact) if isinstance(fact, list) else str(fact)
+        for name, fact in value.items()
+    }
+
+
+def baseline_to_row(baseline: Baseline) -> dict:
+    """The entrance and the facts stay dicts (None = not there) here."""
+    entrance = baseline.entrance
+    surface = entrance.surface
+    return {
+        "source_id": baseline.source_id,
+        "entrance": {
+            "kind": entrance.kind.value,
+            "surface": [surface.role.value, surface.platform, surface.name] if surface else None,
+            "gateway": entrance.gateway,
+            "name": entrance.name,
+            "scope": entrance.scope,
+        },
+        "accepted": _facts_to_row(baseline.accepted),
+        "accepted_at": _text(baseline.accepted_at),
+        "current": _facts_to_row(baseline.current),
+        "noticed_at": _text(baseline.noticed_at),
+    }
+
+
+def row_to_baseline(row: dict) -> Baseline:
+    told = dict(row["entrance"])
+    scope = str(told.get("scope") or "")
+    surface = told.get("surface")
+    entrance = Entrance(
+        told["kind"],
+        Surface(surface[0], surface[1], surface[2], scope) if surface else None,
+        str(told.get("gateway") or ""),
+        str(told.get("name") or ""),
+        scope,
+    )
+    return Baseline(
+        row["source_id"],
+        entrance,
+        _row_to_facts(row.get("accepted")),
+        parse_timestamp(row.get("accepted_at")) or EPOCH,
+        _row_to_facts(row.get("current")),
+        parse_timestamp(row.get("noticed_at")),
+    )
 
 
 def values_to_settings(values: dict) -> AppSettings:

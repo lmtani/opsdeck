@@ -4,6 +4,7 @@ A personal devops dashboard that runs on your machine:
 
 - **GitHub**: activity feeds for an organization or some of its repositories, with contributors and network views.
 - **Logs**: saved Google Cloud Logging queries, with click-to-refine, trace drill-down and filters watched in the background.
+- **Shield**: what each Google Cloud project exposes to the internet (Cloud Armor, load balancers, Cloud Run, App Engine, Cloud SQL), its traffic against what is usual and, for what stands out, since when, what was asked for, by whom and what changed just before, the changes to access and defenses, who is being refused, how each service lets requests in (open, IAM, sign-in), which networks reach each database, which Cloud Storage buckets anyone may read and who reads their files, which Cloud Armor policy and sign-in stand on each way in through the load balancers (also drawn as a map of the ways in), what reaches the services around the protection, everything one address did across the projects, and a warning when a door, a route or a database starts letting more in than what you last accepted, or a new account reads the files.
 - **Links**: cards for the consoles, dashboards and tools you open every day.
 
 What each tab does is described in [docs/features.md](docs/features.md).
@@ -56,6 +57,8 @@ opsdeck service uninstall    # stop it and remove it; your data stays
 ```bash
 gcloud auth application-default login
 ```
+
+**Shield**: the same credentials, with `roles/monitoring.viewer` on those projects as well (the tab reads Cloud Monitoring metrics; the Cloud Monitoring API must be enabled in the projects and in the quota project of the credentials). To say how each service lets requests in it also reads their configuration, which takes `roles/run.viewer` for Cloud Run, `roles/appengine.appViewer` for App Engine, `roles/cloudsql.viewer` for Cloud SQL `roles/compute.viewer` for the load balancers in front of them (where Cloud Armor policies are attached and Identity-Aware Proxy is usually switched on) and `roles/iam.securityReviewer` to list the Cloud Storage buckets and read who may read them (it reads permissions, no data). Who reads the files comes from the Cloud Storage Data Access audit log, which a project must turn on (Data Read for Cloud Storage) and which takes `roles/logging.privateLogViewer` to read; without them the rest of the tab works and those services show a `?` or say what could not be read.
 
 ## Docker Compose
 

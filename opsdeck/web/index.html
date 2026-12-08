@@ -32,6 +32,7 @@
       <span class="tab-indicator" id="tab-indicator"></span>
       <button type="button" class="tab" data-view="github">GitHub<span class="tab-badge" id="gh-tab-badge" hidden></span></button>
       <button type="button" class="tab" data-view="logs">Logs<span class="tab-badge" id="logs-tab-badge" hidden></span></button>
+      <button type="button" class="tab" data-view="shield">Shield<span class="tab-badge" id="shield-tab-badge" hidden></span></button>
       <button type="button" class="tab is-active" data-view="links">Links</button>
     </nav>
 
@@ -96,6 +97,35 @@
         <h2>No shortcuts yet</h2>
         <p>Add links to the GCP projects, dashboards and tools you use every day.</p>
         <button type="button" class="btn btn-primary" id="link-empty-btn">Create the first one</button>
+      </div>
+    </section>
+
+    <!-- ======================= SHIELD ======================= -->
+    <section class="view" id="view-shield" hidden>
+      <div class="view-head">
+        <div>
+          <h1 class="view-title">Shield</h1>
+          <p class="view-sub" id="shield-sub"></p>
+        </div>
+        <div class="view-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="shield-trace-btn" data-hint="Follow an address" data-hint-sub="Every request one IP address sent to your projects: what was answered, what was refused and how to block it.">⌖ Follow an address</button>
+          <button type="button" class="btn btn-ghost btn-sm sh-bell" id="shield-bell-btn" aria-pressed="false"></button>
+          <div class="gh-seg" role="group" aria-label="View" id="shield-mode"></div>
+          <div class="gh-seg" role="group" aria-label="Window" id="shield-window"></div>
+          <button type="button" class="btn btn-ghost btn-sm" id="shield-refresh-btn">↻ Refresh</button>
+        </div>
+      </div>
+      <div class="poll-line sh-poll" id="shield-poll-line" hidden><i></i></div>
+
+      <section class="sh-signals" id="shield-signals" aria-live="polite" aria-label="What stands out"></section>
+      <div class="sh-legend" id="shield-legend" hidden></div>
+      <div class="sh-projects" id="shield-projects"></div>
+
+      <div class="empty" id="shield-empty" hidden>
+        <div class="empty-mark">⛨</div>
+        <h2>Nothing to watch yet</h2>
+        <p>The shield watches the projects of your log sources. Add one in the Logs tab and it shows up here.</p>
+        <button type="button" class="btn btn-primary" id="shield-empty-btn">Go to Logs</button>
       </div>
     </section>
 
@@ -466,6 +496,23 @@
     <h2 class="ctx-title" id="gh-drawer-title"></h2>
     <div class="ctx-meta" id="gh-drawer-meta"></div>
     <div class="ctx-body" id="gh-drawer-body"></div>
+  </aside>
+
+  <aside class="ctx-drawer sh-drawer" id="shield-drawer" aria-label="Address trail" hidden>
+    <header class="ctx-head">
+      <form class="sh-trace-form" id="shield-trace-form">
+        <input type="text" id="shield-trace-input" placeholder="IP address" autocomplete="off" spellcheck="false" aria-label="IP address to follow">
+        <button type="submit" class="btn btn-ghost btn-sm">Follow</button>
+      </form>
+      <div class="ctx-head-actions">
+        <span class="ctx-keys" title="Close">esc</span>
+        <button type="button" class="icon-btn" id="shield-drawer-close" aria-label="Close" title="Close (Esc)">✕</button>
+      </div>
+    </header>
+    <!-- biome-ignore lint/a11y/useHeadingContent: shield-address.js fills it with the address -->
+    <h2 class="ctx-title sh-drawer-title" id="shield-drawer-title"></h2>
+    <div class="ctx-meta" id="shield-drawer-meta"></div>
+    <div class="ctx-body" id="shield-drawer-body"></div>
   </aside>
 
   <div class="toasts" id="toasts" aria-live="polite"></div>

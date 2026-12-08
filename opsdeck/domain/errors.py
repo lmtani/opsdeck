@@ -27,6 +27,10 @@ class LogProviderError(ExternalServiceError):
     """The log backend (the Cloud Logging API) failed."""
 
 
+class ShieldError(ExternalServiceError):
+    """A backend the shield reads (metrics, logs, service settings) failed."""
+
+
 class GithubError(ExternalServiceError):
     """The GitHub API failed, rejected the token or is rate limited."""
 
