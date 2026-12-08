@@ -32,6 +32,7 @@ const MODES = [
 ];
 const STALE_MS = 60_000; // the backend keeps a reading this long
 const CHANGES_SHOWN = 8;
+const STORES_SHOWN = 8; // buckets listed before "show all": the open ones and the largest come first
 
 const WINDOWS = [
   { key: "1h", label: "1 h", words: "the last hour", same: "the same hour", explorer: "PT1H" },
@@ -58,6 +59,7 @@ const PLATFORMS = {
   cloud_run: "Cloud Run",
   app_engine: "App Engine",
   cloud_sql: "Cloud SQL",
+  cloud_storage: "Cloud Storage",
 };
 // measures in stacking order, the bottom one first
 const REQUEST_STACK = ["ok", "client_error", "server_error", "blocked"];
@@ -711,6 +713,9 @@ function driftWords(change, drift) {
   const { fact, shift, before, after, items } = drift;
   const database = change.entrance.surface?.role === "database";
   const listed = items.join(", ");
+  if (fact === "access" && change.entrance.surface?.role === "storage") {
+    return shift === "opened" ? "now readable by anyone" : "no longer readable by anyone";
+  }
   if (fact === "access") {
     if (shift === "opened") return `now lets anyone in (it asked for ${ASKS[before] || before})`;
     if (shift === "closed") return `now asks for ${ASKS[after] || after} (it let anyone in)`;
@@ -751,7 +756,14 @@ function driftWords(change, drift) {
 
 // A change in sentences, the openings first.
 function changeWords(change) {
-  if (change.gone) return ["this way in is gone"];
+  const { entrance, facts } = change;
+  const storage = entrance.surface?.role === "storage";
+  if (change.gone) return [storage ? "this bucket is gone" : "this way in is gone"];
+  if (change.appeared && entrance.kind === "door") {
+    const open = facts.access === "open";
+    if (storage) return [open ? "a new bucket, readable by anyone" : "a new bucket"];
+    return [open ? "a new way in, open to anyone" : "a new way in"];
+  }
   if (change.appeared) {
     const { policy, sign_in: signIn, service } = change.facts;
     let guard = "no policy judges it and it asks for no sign-in";
@@ -770,6 +782,10 @@ function changeWords(change) {
 // a door's own surface, a route's load balancer.
 function changeRow(state, change) {
   const { entrance } = change;
+  if (entrance.surface?.role === "storage") {
+    const key = surfaceKey(entrance.surface);
+    return storesOf(state).some((item) => surfaceKey(item.door.surface) === key) ? key : "";
+  }
   const surfaces = (state.overview?.surfaces || []).map((traffic) => traffic.surface);
   const found = entrance.surface
     ? surfaces.find((surface) => surfaceKey(surface) === surfaceKey(entrance.surface))
@@ -1353,23 +1369,196 @@ function layersHtml(state) {
   const hasFront = overview.surfaces.some((traffic) =>
     ["service", "gateway"].includes(traffic.surface.role)
   );
-  return ROLES.map(({ role, label }) => {
-    const rows = overview.surfaces
-      .map((traffic, index) => ({ traffic, index }))
-      .filter(({ traffic }) => traffic.surface.role === role)
-      .sort((a, b) => weight(b.traffic) - weight(a.traffic));
-    if (!rows.length && !(role === "protection" && hasFront)) return "";
-    let body = rows.length
-      ? rows.map(({ traffic, index }) => rowHtml(traffic, index, state, overview.signals)).join("")
-      : '<p class="sh-gap">No protection policy reported traffic for this project: nothing here ' +
-        "blocks a request before it reaches the services.</p>";
-    if (role === "protection" && rows.length) body += aroundHtml(state);
-    if (role === "database" && rows.length) body += databasesHtml(state);
+  return (
+    ROLES.map(({ role, label }) => {
+      const rows = overview.surfaces
+        .map((traffic, index) => ({ traffic, index }))
+        .filter(({ traffic }) => traffic.surface.role === role)
+        .sort((a, b) => weight(b.traffic) - weight(a.traffic));
+      if (!rows.length && !(role === "protection" && hasFront)) return "";
+      let body = rows.length
+        ? rows
+            .map(({ traffic, index }) => rowHtml(traffic, index, state, overview.signals))
+            .join("")
+        : '<p class="sh-gap">No protection policy reported traffic for this project: nothing here ' +
+          "blocks a request before it reaches the services.</p>";
+      if (role === "protection" && rows.length) body += aroundHtml(state);
+      if (role === "database" && rows.length) body += databasesHtml(state);
+      return (
+        `<div class="sh-layer" data-role="${role}"><h3 class="sh-layer-name">${label}` +
+        `${rows.length ? `<span>${rows.length}</span>` : ""}</h3><div class="sh-rows">${body}</div></div>`
+      );
+    }).join("") + storageHtml(state)
+  );
+}
+
+// ----- where files are kept (state.stores) ---------------------------------------------
+
+const storesOf = (state) => state.stores?.stores || [];
+
+function bytesText(bytes) {
+  const units = ["B", "kB", "MB", "GB", "TB", "PB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit += 1;
+  }
+  const digits = value < 10 && unit > 0 ? 1 : 0;
+  return `${value.toLocaleString(LOCALE, { maximumFractionDigits: digits, minimumFractionDigits: digits })} ${units[unit]}`;
+}
+
+// A bucket's door in one icon and one word. Plain text: its callers escape it.
+function storeFace(door) {
+  const said = door.detail ? `${door.detail[0].toUpperCase()}${door.detail.slice(1)}.` : "";
+  if (door.access === "open") {
+    return {
+      icon: globeIcon,
+      word: "public",
+      title: "Readable by anyone",
+      text: `${said} Anyone on the internet who knows or guesses a name may read the files.`,
+      exposed: true,
+      watch: true,
+    };
+  }
+  if (door.access) {
+    return {
+      icon: keyIcon,
+      word: "private",
+      title: "Members only",
+      text:
+        `${said} The files are reached through the Storage API from anywhere, ` +
+        "by whoever holds one of those accounts or a key of it.",
+    };
+  }
+  return null;
+}
+
+function storeChip(door) {
+  const face = storeFace(door);
+  if (!face) {
     return (
-      `<div class="sh-layer" data-role="${role}"><h3 class="sh-layer-name">${label}` +
-      `${rows.length ? `<span>${rows.length}</span>` : ""}</h3><div class="sh-rows">${body}</div></div>`
+      '<span class="sh-door is-unknown" data-hint="Could not read who may read it" ' +
+      `data-hint-sub="${escapeHtml(door.detail)}">?</span>`
     );
-  }).join("");
+  }
+  return (
+    `<span class="sh-door${face.exposed ? " is-exposed" : ""}${face.watch ? " is-watch" : ""}" data-hint="${face.title}" ` +
+    `data-hint-sub="${escapeHtml(face.text)}">${face.icon(12)}${escapeHtml(face.word)}</span>`
+  );
+}
+
+// The buckets listed before "show all": the first ones, plus any that changed or is open.
+function storesShown(state) {
+  const all = storesOf(state);
+  if (state.storesAll) return all;
+  return all.filter(
+    (item, index) =>
+      index < STORES_SHOWN ||
+      shiftsOf(state, item.door.surface).length ||
+      state.storeOpen?.has(surfaceKey(item.door.surface))
+  );
+}
+
+function storeHtml(state, item) {
+  const { door } = item;
+  const key = surfaceKey(door.surface);
+  const open = Boolean(state.storeOpen?.has(key));
+  const face = storeFace(door);
+  const level = shiftLevel(state, door.surface) || (door.access === "open" ? "watch" : "");
+  const place = sources.find((source) => projects.get(source.id) === state)?.config?.project || "";
+  const link = `https://console.cloud.google.com/storage/browser/${encodeURIComponent(door.surface.name)};tab=permissions?project=${encodeURIComponent(place)}`;
+  const cautions = door.cautions.map((caution) => `<li>${escapeHtml(caution)}</li>`).join("");
+  const detail = open
+    ? '<div class="sh-store-detail">' +
+      (face
+        ? `<p class="sh-door-line${face.exposed ? " is-exposed" : ""}">${face.icon(14)}<b>${face.title}</b></p>` +
+          `<p class="sh-note">${escapeHtml(face.text)}</p>`
+        : `<p class="sh-note">Could not read who may read it: ${messageHtml(door.detail)}</p>`) +
+      `${cautions ? `<h5>Worth a look</h5><ul class="sh-cautions">${cautions}</ul>` : ""}` +
+      `<a class="sh-store-link" href="${escapeHtml(link)}" target="_blank" rel="noopener">permissions in the console ↗</a>` +
+      shiftHtml(state, door.surface) +
+      "</div>"
+    : "";
+  return (
+    `<div class="sh-store${open ? " is-open" : ""}${level ? ` is-${level}` : ""}" data-key="${escapeHtml(key)}">` +
+    `<button type="button" class="sh-store-main" data-act="store" aria-expanded="${open}">` +
+    `<span class="sh-store-name" data-tip="${escapeHtml(door.surface.name)}">${escapeHtml(door.surface.name)}</span>` +
+    `<span class="sh-store-where">${escapeHtml(item.location)}</span>` +
+    `<span class="sh-store-size">${item.size === null ? "" : escapeHtml(bytesText(item.size))}</span>` +
+    `<span class="sh-store-chips">${storeChip(door)}${cautionChip(door)}${shiftChip(state, door.surface)}</span>` +
+    "</button>" +
+    detail +
+    "</div>"
+  );
+}
+
+// What the buckets come to, the public ones named.
+function storesSaid(state) {
+  const all = storesOf(state);
+  const lines = [];
+  const open = all.filter((item) => item.door.access === "open");
+  if (open.length) {
+    const names = open.map((item) => escapeHtml(item.door.surface.name)).join(", ");
+    lines.push(
+      `<p class="sh-gap is-watch"><b>${plural(open.length, "bucket is", "buckets are")} readable by anyone</b>: ${names}. ` +
+        "Whoever knows or guesses a file's name may download it, and the downloads are billed to the project.</p>"
+    );
+  }
+  const unread = all.filter((item) => !item.door.access).length;
+  if (unread) {
+    lines.push(
+      `<p class="sh-gap">Who may read ${plural(unread, "bucket", "buckets")} could not be read; open one to see why.</p>`
+    );
+  }
+  const counted = new Map();
+  for (const item of all) {
+    for (const caution of item.door.cautions) counted.set(caution, (counted.get(caution) || 0) + 1);
+  }
+  if (counted.size) {
+    const rows = [...counted]
+      .sort((a, b) => b[1] - a[1])
+      .map(([caution, times]) => `<li><b>${count(times)}</b>${escapeHtml(caution)}</li>`)
+      .join("");
+    lines.push(
+      `<div class="sh-gap"><span>Worth a look across the buckets</span><ul class="sh-store-cautions">${rows}</ul></div>`
+    );
+  }
+  return lines.join("");
+}
+
+// Under the databases: every bucket of the project, whatever its traffic.
+function storageHtml(state) {
+  let body;
+  if (state.stores?.problem || (!state.stores && state.storesProblem)) {
+    body = `<p class="sh-problem">${messageHtml(state.stores?.problem || state.storesProblem)}</p>`;
+  } else if (!state.stores) {
+    return "";
+  } else if (!storesOf(state).length) {
+    return "";
+  } else {
+    const all = storesOf(state);
+    const shown = storesShown(state);
+    const open = all.filter((item) => item.door.access === "open").length;
+    const sized = all.filter((item) => item.size !== null);
+    const total = sized.reduce((sum, item) => sum + item.size, 0);
+    const head =
+      `<p class="sh-store-sum">${plural(all.length, "bucket", "buckets")}` +
+      `${sized.length ? ` · ${escapeHtml(bytesText(total))}` : ""}` +
+      `${open ? "" : " · none readable by anyone"}</p>`;
+    body =
+      head +
+      storesSaid(state) +
+      `<div class="sh-store-list">${shown.map((item) => storeHtml(state, item)).join("")}</div>` +
+      (all.length > STORES_SHOWN
+        ? `<button type="button" class="sh-more" data-act="stores-all">${state.storesAll ? "Show fewer" : `Show all ${all.length}`}</button>`
+        : "");
+  }
+  const total = storesOf(state).length;
+  return (
+    '<div class="sh-layer" data-role="storage"><h3 class="sh-layer-name">Storage' +
+    `${total ? `<span>${total}</span>` : ""}</h3><div class="sh-rows">${body}</div></div>`
+  );
 }
 
 // The room a project's body gives a map; 0 while the view is not on screen.
@@ -1397,9 +1586,11 @@ function mapViewHtml(state) {
     .filter(({ traffic }) => state.open.has(surfaceKey(traffic.surface)))
     .map(({ traffic, index }) => rowHtml(traffic, index, state, overview.signals))
     .join("");
+  const storage = storageHtml(state);
   return (
     shieldMap.html(state, mapWidth) +
     notes +
+    `${storage ? `<div class="sh-layers is-storage">${storage}</div>` : ""}` +
     `${opened ? `<div class="sh-rows sh-map-rows">${opened}</div>` : ""}`
   );
 }
@@ -1714,7 +1905,10 @@ function projectHtml(source) {
       (state.problem ? `<p class="sh-problem">${messageHtml(state.problem)}</p>` : "") +
       exposureHtml(state) +
       (empty
-        ? '<p class="sh-quiet">Nothing in this project reported traffic lately: no service, load balancer, protection policy or database was found.</p>'
+        ? '<p class="sh-quiet">Nothing in this project reported traffic lately: no service, load balancer, protection policy or database was found.</p>' +
+          (storageHtml(state)
+            ? `<div class="sh-layers is-storage">${storageHtml(state)}</div>`
+            : "")
         : mapShown()
           ? mapViewHtml(state)
           : `<div class="sh-layers">${layersHtml(state)}</div>`) +
@@ -2050,6 +2244,20 @@ async function acceptChanges(source, keys) {
   refreshStanding();
 }
 
+async function loadStores(source, round) {
+  const state = project(source.id);
+  try {
+    const stores = await api.shieldStores(source.id);
+    if (round !== rounds) return;
+    state.stores = stores;
+    state.storesProblem = "";
+  } catch (error) {
+    if (round !== rounds) return;
+    state.storesProblem = error.message; // a list already on screen stays under it
+  }
+  renderProject(source);
+}
+
 async function loadRefused(source) {
   const state = project(source.id);
   const asked = windowKey;
@@ -2080,6 +2288,7 @@ async function refresh() {
       loadChanges(source, round),
       loadDirect(source, round),
       loadDoors(source, round),
+      loadStores(source, round),
     ])
   );
   if (round === rounds) setBusy(false);
@@ -2196,6 +2405,10 @@ function focusSurface(sourceId, key) {
   if (!source) return;
   const folded = stored(FOLDED_KEY, []).filter((id) => id !== sourceId);
   store(FOLDED_KEY, folded);
+  if (key.startsWith("storage|")) {
+    focusStore(source, key);
+    return;
+  }
   project(sourceId).open.add(key);
   renderProject(source);
   lookIntoOpened(source, key);
@@ -2207,6 +2420,22 @@ function focusSurface(sourceId, key) {
   row.scrollIntoView({ block: "center", behavior: calm ? "auto" : "smooth" });
   row.classList.add("is-flash");
   row.querySelector(".sh-row-main").focus({ preventScroll: true });
+}
+
+// A bucket has no row: its line in the storage layer opens instead.
+function focusStore(source, key) {
+  const state = project(source.id);
+  state.storeOpen ??= new Set();
+  state.storeOpen.add(key);
+  renderProject(source);
+  const line = document.querySelector(
+    `.sh-project[data-source="${CSS.escape(source.id)}"] .sh-store[data-key="${CSS.escape(key)}"]`
+  );
+  if (!line) return;
+  const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  line.scrollIntoView({ block: "center", behavior: calm ? "auto" : "smooth" });
+  line.classList.add("is-flash");
+  line.querySelector(".sh-store-main").focus({ preventScroll: true });
 }
 
 // A change whose row this window does not show: its line at the top of the project.
@@ -2265,6 +2494,26 @@ function onProjectsClick(event) {
   }
   if (act === "refused") {
     loadRefused(source);
+    return;
+  }
+  if (act === "store") {
+    const state = project(source.id);
+    const { key } = event.target.closest("[data-key]").dataset;
+    state.storeOpen ??= new Set();
+    if (state.storeOpen.has(key)) state.storeOpen.delete(key);
+    else state.storeOpen.add(key);
+    renderProject(source);
+    document
+      .querySelector(
+        `.sh-project[data-source="${CSS.escape(source.id)}"] .sh-store[data-key="${CSS.escape(key)}"] .sh-store-main`
+      )
+      ?.focus({ preventScroll: true });
+    return;
+  }
+  if (act === "stores-all") {
+    const state = project(source.id);
+    state.storesAll = !state.storesAll;
+    renderProject(source);
     return;
   }
   if (act === "accept") {

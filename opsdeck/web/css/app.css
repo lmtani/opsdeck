@@ -2950,6 +2950,29 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .sh-skel-row { height: 42px; }
 .sh-skel-line { height: 20px; }
 
+/* the buckets: every one of them, whatever its traffic */
+.sh-layers.is-storage { margin-top: 10px; }
+.sh-store-sum { margin: 9px 10px 4px; font: 12px var(--font-mono); color: var(--text-dim); }
+.sh-store-list { display: grid; }
+.sh-store { --k: initial; border-radius: var(--radius-sm); }
+.sh-store-main { display: grid; grid-template-columns: minmax(140px, 1fr) 96px 76px minmax(0, 1.4fr); gap: 16px; align-items: center; width: 100%; padding: 6px 10px; border: 0; border-left: 3px solid var(--k, transparent); border-radius: var(--radius-sm); background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: background var(--speed) ease; }
+.sh-store-main:hover { background: color-mix(in srgb, var(--text-dim) 8%, transparent); }
+.sh-store-main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sh-store.is-open > .sh-store-main { background: var(--bg-elev); }
+.sh-store.is-flash > .sh-store-main { animation: entry-flash 1.6s var(--ease); }
+.sh-store-name { overflow: hidden; font: 500 13px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.sh-store-where, .sh-store-size { font: 11.5px var(--font-mono); color: var(--text-dim); white-space: nowrap; }
+.sh-store-size { text-align: right; font-variant-numeric: tabular-nums; }
+.sh-store-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; min-width: 0; font-size: 11px; color: var(--text-dim); }
+.sh-store-detail { margin: 2px 0 10px 13px; padding: 10px 14px; border-left: 1px solid var(--border-strong); max-width: 90ch; }
+.sh-store-detail .sh-note { margin-top: 4px; }
+.sh-store-detail h5 { margin: 12px 0 2px; font: 500 11.5px var(--font-body); color: var(--text-dim); }
+.sh-store-detail .sh-expo { margin-top: 12px; }
+.sh-store-link { display: inline-block; margin-top: 10px; font: 11.5px var(--font-mono); color: var(--accent); }
+.sh-store-cautions { margin: 4px 0 0; padding: 0; list-style: none; }
+.sh-store-cautions li { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 8px; padding: 2px 0; }
+.sh-store-cautions b { font: 500 12px var(--font-mono); color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
+
 /* a door or a route that lets more in than the user accepted */
 .sh-expo { --k: initial; margin: 4px 0 14px; padding: 12px 14px 8px; border: 1px solid var(--border); border-left: 3px solid var(--k, var(--border-strong)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--k, var(--text-dim)) 5%, transparent); }
 .sh-expo-title { display: flex; align-items: baseline; gap: 8px; margin: 0; font: 600 13px var(--font-body); }
@@ -2987,6 +3010,9 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
   .sh-signal { grid-template-columns: 14px 60px minmax(0, 1fr); }
   .sh-signal-where { grid-column: 3; text-align: left; }
   .sh-shift, .sh-shift.is-bare { grid-template-columns: 12px minmax(0, 1fr) auto; }
+  .sh-store-main { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
+  .sh-store-where { display: none; }
+  .sh-store-chips { grid-column: 1 / -1; }
   .sh-shift-what { grid-column: 2 / -1; grid-row: 2; }
   .sh-shift.is-bare .sh-shift-what { grid-column: 2; grid-row: 1; }
   .sh-shift time { display: none; }
