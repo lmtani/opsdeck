@@ -89,6 +89,38 @@ def test_signals_come_from_every_surface_the_most_urgent_first(world):
     assert len(overview.surfaces) == 3
 
 
+def test_a_signal_links_to_what_its_surface_logged_over_its_stretch(world):
+    provider, _, service = world
+    usual = {"ok": [5000] * 7, "server_error": [5] * 7}
+    ended = [0] * 40 + [100] * 10 + [0] * 10  # buckets 40 to 49 of the hour
+    going = [0] * 50 + [100] * 10  # from bucket 50 to the end of the window
+    provider.surfaces = [
+        traffic_of("api", ok=[80] * 60, server_error=ended, usual=usual),
+        traffic_of("jobs", ok=[80] * 60, server_error=going, usual=usual),
+        traffic_of("unnamed", ok=[80] * 60, server_error=ended, usual=usual, role=SurfaceRole.GATEWAY),
+    ]
+    provider.untold = {"unnamed"}
+    overview = service.overview("s1", "1h")  # 10:58 to 11:58, read at 12:00:30
+    assert {signal.surface.name: signal.logs_url for signal in overview.signals} == {
+        "api": "https://console.example/proj-x/api/server_error",
+        "jobs": "https://console.example/proj-x/jobs/server_error",
+        "unnamed": "",  # its logs cannot be told apart
+    }
+    assert provider.asked_urls == [
+        ("api", Measure.SERVER_ERROR, ts("2026-10-31T11:38:00Z"), ts("2026-10-31T11:48:00Z")),
+        ("jobs", Measure.SERVER_ERROR, ts("2026-10-31T11:48:00Z"), ts("2026-10-31T12:00:30Z")),  # up to now
+        ("unnamed", Measure.SERVER_ERROR, ts("2026-10-31T11:38:00Z"), ts("2026-10-31T11:48:00Z")),
+    ]
+
+
+def test_a_traffic_signal_links_to_every_request(world):
+    provider, _, service = world
+    provider.surfaces = [traffic_of("api", ok=[3000] * 60, usual={"ok": [5000] * 7})]
+    (signal,) = service.overview("s1", "1h").signals
+    assert signal.logs_url == "https://console.example/proj-x/api/all"
+    assert provider.asked_urls[0][1] is None
+
+
 def test_a_reading_is_kept_for_a_minute_per_source_and_window(world):
     provider, clock, service = world
     first = service.overview("s1", "1h")

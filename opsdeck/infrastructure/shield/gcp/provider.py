@@ -32,6 +32,7 @@ from opsdeck.domain.shield import (
     ShieldWindow,
     Stores,
     Surface,
+    SurfaceRole,
     SurfaceTraffic,
 )
 from opsdeck.infrastructure.logs.gcp.expression import logs_explorer_url
@@ -43,6 +44,7 @@ from opsdeck.infrastructure.shield.gcp.reads import parse_reads, read_log, reads
 from opsdeck.infrastructure.shield.gcp.refused import (
     address_filter,
     block_command,
+    database_clause,
     direct_filter,
     logins_filter,
     parse_logins,
@@ -212,8 +214,11 @@ class GcpShieldProvider(ShieldProvider):
     def requests_url(
         self, source: LogSource, surface: Surface, measure: Measure | None, start: datetime, end: datetime
     ) -> str:
-        project = source.config["project"]
-        clause = surface_clause(project, self._logged(surface), measure)
+        project = surface.scope or source.config["project"]  # a surface writes its logs where it lives
+        if surface.role is SurfaceRole.DATABASE:
+            clause = database_clause(project, surface)
+        else:
+            clause = surface_clause(project, self._logged(surface), measure)
         return logs_explorer_url(project, LogQuery(expression=clause, time_range=TimeRange(start, end)))
 
     def _logged(self, surface: Surface) -> Surface:

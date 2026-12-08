@@ -128,6 +128,18 @@ def surface_clause(project: str, surface: Surface, measure: Measure | None) -> s
     return f"{clause} AND {ended}"
 
 
+def database_clause(project: str, surface: Surface) -> str:
+    """Everything a database instance logged. Its connections leave no
+    request in a log, so what it wrote about them (refused logins, aborted
+    connections, errors) is the evidence there is."""
+    if surface.platform != "cloud_sql":
+        raise ValidationError(f"The shield reads no logs of '{surface.platform}' databases")
+    return (
+        'resource.type="cloudsql_database"'
+        f" AND resource.labels.database_id={string_literal(f'{project}:{surface.name}')}"
+    )
+
+
 def surface_filter(
     project: str, surface: Surface, measure: Measure | None, start: datetime, end: datetime
 ) -> str:

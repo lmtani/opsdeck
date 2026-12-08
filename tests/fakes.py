@@ -6,7 +6,7 @@ HTTP. Each fake records what it was asked, so tests can assert on it.
 
 from opsdeck.domain.common import parse_timestamp
 from opsdeck.domain.deploys import Deploy, DeployFeed, DeployTarget
-from opsdeck.domain.errors import ExternalServiceError, GithubNotFoundError
+from opsdeck.domain.errors import ExternalServiceError, GithubNotFoundError, ValidationError
 from opsdeck.domain.github import (
     ActivitySnapshot,
     CodeCommentDetails,
@@ -184,6 +184,8 @@ class FakeShieldProvider(ShieldProvider):
         self.error: Exception | None = None
         self.frames: list = []
         self.intervals: list = []
+        self.untold: set[str] = set()  # names of surfaces whose logs cannot be told apart
+        self.asked_urls: list = []  # (surface name, measure, start, end)
 
     def traffic(self, source, frame):
         self.frames.append((source.id, frame))
@@ -221,6 +223,9 @@ class FakeShieldProvider(ShieldProvider):
         return RequestSample(tuple(found), self.capped)
 
     def requests_url(self, source, surface, measure, start, end):
+        self.asked_urls.append((surface.name, measure, start, end))
+        if surface.name in self.untold:
+            raise ValidationError(f"'{surface.name}' cannot be told apart in the logs")
         return f"https://console.example/{source.config['project']}/{surface.name}/{measure or 'all'}"
 
     def doors(self, source, surfaces):

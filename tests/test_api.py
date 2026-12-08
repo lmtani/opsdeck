@@ -727,6 +727,7 @@ def test_shield_overview_draws_the_surfaces_and_flags_what_stands_out(world):
     assert [(item["kind"], item["level"], item["observed"]) for item in body["signals"]] == [
         ("client_errors", "alert", 720)
     ]
+    assert body["signals"][0]["logs_url"] == "https://console.example/p/api/client_error"
 
 
 def test_shield_rejects_an_unknown_window_and_an_unknown_source(world):

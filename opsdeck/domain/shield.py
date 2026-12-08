@@ -92,6 +92,10 @@ class ShieldFrame:
     def start(self) -> datetime:
         return self.end - self.window.span
 
+    def at(self, bucket: int) -> datetime:
+        """When one of the frame's buckets begins; the bucket after the last one begins at its end."""
+        return self.start + bucket * self.window.bucket
+
 
 class SurfaceRole(StrEnum):
     """What a surface is to the project, outermost first."""
@@ -378,7 +382,9 @@ class Signal:
     are the first and the last bucket of the frame in the stretch that stands
     out (a `since` of 0 = when the window started, or before it; None =
     unknown) and `ongoing` says it reaches the window's end
-    (`shield_rules.stretch`)."""
+    (`shield_rules.stretch`). `logs_url` is where the provider's console
+    shows what the surface logged over that stretch, the evidence; the use
+    case sets it, and "" means there is no such place."""
 
     surface: Surface
     kind: SignalKind
@@ -389,6 +395,18 @@ class Signal:
     since: int | None = None
     until: int | None = None
     ongoing: bool = False
+    logs_url: str = ""
+
+    def span(self, frame: ShieldFrame, now: datetime) -> tuple[datetime, datetime]:
+        """The stretch in time: from the start of its first bucket to the end
+        of its last one or, while it is still going, to `now`; the whole frame
+        when the stretch is unknown."""
+        end = now if self.ongoing else frame.end
+        if self.since is None:
+            return frame.start, end
+        if not self.ongoing and self.until is not None:
+            end = frame.at(self.until + 1)
+        return frame.at(self.since), end
 
 
 @dataclass(frozen=True)
@@ -545,8 +563,12 @@ class ShieldProvider(ABC):
     def requests_url(
         self, source: LogSource, surface: Surface, measure: Measure | None, start: datetime, end: datetime
     ) -> str:
-        """Where the user can read those same requests in the provider's own
-        console; empty when there is no such place."""
+        """Where the user can read in the provider's own console what the
+        surface logged over [start, end): the requests that ended as `measure`
+        (None = all of them) or, for a database, which logs no requests,
+        everything it logged. A surface living in another place is read
+        there. Empty when there is no such place; a surface whose logs cannot
+        be told apart is a ValidationError."""
 
     @abstractmethod
     def doors(self, source: LogSource, surfaces: Sequence[Surface]) -> list[Door]:
