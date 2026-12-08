@@ -9,11 +9,27 @@ import { bellIcon, gateIcon, globeIcon, keyIcon, personIcon } from "./icons.js";
 import { createNotifier, notificationsBlocked, notificationsSupported } from "./notifications.js";
 import { createPoller } from "./poller.js";
 import { createAddressPanel } from "./shield-address.js";
+import { createShieldMap } from "./shield-map.js";
 import { setupTooltips, tooltipContent } from "./tooltip.js";
 import { escapeHtml, LOCALE, messageHtml, toast } from "./ui.js";
 
 const WINDOW_KEY = "opsdeck.shield.window";
 const FOLDED_KEY = "opsdeck.shield.folded";
+const MODE_KEY = "opsdeck.shield.mode";
+const MODES = [
+  {
+    key: "list",
+    label: "list",
+    hint: "Each surface as a row",
+    sub: "Its traffic over the window, bucket by bucket.",
+  },
+  {
+    key: "map",
+    label: "map",
+    hint: "The ways in as a map",
+    sub: "From the internet through the load balancers and policies to each service, plus what skips them.",
+  },
+];
 const STALE_MS = 60_000; // the backend keeps a reading this long
 const CHANGES_SHOWN = 8;
 
@@ -90,6 +106,9 @@ const TAGS = {
 
 let sources = [];
 let windowKey = "6h";
+let mode = "list";
+let shieldMap = null;
+let mapWidth = 0; // what the maps on screen were drawn for
 let polling = true;
 let every = 300;
 let everyChoices = [300];
@@ -1171,6 +1190,38 @@ function layersHtml(state) {
   }).join("");
 }
 
+// The room a project's body gives a map; 0 while the view is not on screen.
+function mapRoom() {
+  const width = document.getElementById("shield-projects").clientWidth;
+  return width ? width - 38 : 0; // the project's border and padding
+}
+const mapShown = () => mode === "map" && shieldMap.fits(mapRoom());
+
+// The map, what the list says under its layers, and the rows opened from it.
+function mapViewHtml(state) {
+  const { overview } = state;
+  mapWidth = mapRoom();
+  const has = (role) => overview.surfaces.some((traffic) => traffic.surface.role === role);
+  let notes = "";
+  if (has("protection")) notes += aroundHtml(state);
+  else if (has("service") || has("gateway")) {
+    notes +=
+      '<p class="sh-gap">No protection policy reported traffic for this project: nothing here ' +
+      "blocks a request before it reaches the services.</p>";
+  }
+  if (has("database")) notes += databasesHtml(state);
+  const opened = overview.surfaces
+    .map((traffic, index) => ({ traffic, index }))
+    .filter(({ traffic }) => state.open.has(surfaceKey(traffic.surface)))
+    .map(({ traffic, index }) => rowHtml(traffic, index, state, overview.signals))
+    .join("");
+  return (
+    shieldMap.html(state, mapWidth) +
+    notes +
+    `${opened ? `<div class="sh-rows sh-map-rows">${opened}</div>` : ""}`
+  );
+}
+
 // Under the databases: the ones any address may try, and how many have a
 // setting worth a look.
 function databasesHtml(state) {
@@ -1480,7 +1531,9 @@ function projectHtml(source) {
       (state.problem ? `<p class="sh-problem">${messageHtml(state.problem)}</p>` : "") +
       (empty
         ? '<p class="sh-quiet">Nothing in this project reported traffic lately: no service, load balancer, protection policy or database was found.</p>'
-        : `<div class="sh-layers">${layersHtml(state)}</div>`) +
+        : mapShown()
+          ? mapViewHtml(state)
+          : `<div class="sh-layers">${layersHtml(state)}</div>`) +
       `<div class="sh-extras">${changesHtml(state)}${refusedHtml(state, source)}</div>`;
   } else if (state.problem) {
     body = `<p class="sh-problem">${messageHtml(state.problem)}</p>`;
@@ -1575,6 +1628,22 @@ function renderHead() {
       .join("") +
     '<span class="sh-key"><b class="sh-mark is-key"></b>failed connections</span>' +
     '<span class="sh-key sh-dim">each row on its own scale</span>';
+}
+
+function renderMode() {
+  document.getElementById("shield-mode").innerHTML = MODES.map(
+    (item) =>
+      `<button type="button" data-mode="${item.key}" aria-pressed="${item.key === mode}" ` +
+      `data-hint="${item.hint}" data-hint-sub="${item.sub}">${item.label}</button>`
+  ).join("");
+}
+
+function chooseMode(key) {
+  if (key === mode || !MODES.some((item) => item.key === key)) return;
+  mode = key;
+  store(MODE_KEY, key);
+  renderMode();
+  for (const source of sources) renderProject(source);
 }
 
 function renderWindow() {
@@ -1957,6 +2026,18 @@ function onProjectsClick(event) {
     addressPanel.open(event.target.closest("[data-address]").dataset.address);
     return;
   }
+  if (act === "node") {
+    // a node of the map opens its row under the map, or closes it
+    const state = project(source.id);
+    const { key } = event.target.closest("[data-key]").dataset;
+    if (state.open.has(key)) {
+      state.open.delete(key);
+      renderProject(source);
+    } else {
+      focusSurface(source.id, key);
+    }
+    return;
+  }
   if (act === "behind") {
     const row = event.target.closest(".sh-row");
     const traffic = project(source.id).overview.surfaces[Number(row.dataset.surface)];
@@ -2037,8 +2118,35 @@ export async function initShield() {
   const saved = stored(WINDOW_KEY, windowKey);
   if (WINDOWS.some((item) => item.key === saved)) windowKey = saved;
   renderWindow();
+  if (MODES.some((item) => item.key === stored(MODE_KEY, mode))) mode = stored(MODE_KEY, mode);
+  shieldMap = createShieldMap({
+    surfaceKey,
+    platformLabel,
+    count,
+    doorOf,
+    doorChip,
+    flagHtml,
+    guarded,
+    directOf,
+    routesRead,
+    hasProtection,
+  });
+  renderMode();
   renderBell();
   setupTooltips(view);
+  shieldMap.wire(document.getElementById("shield-projects"));
+  document.getElementById("shield-mode").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-mode]");
+    if (button) chooseMode(button.dataset.mode);
+  });
+  // a map is drawn for one width: draw it again when the room changes
+  let resized = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(resized);
+    resized = setTimeout(() => {
+      if (visible && mode === "map" && mapRoom() !== mapWidth) renderAll();
+    }, 150);
+  });
 
   document.getElementById("shield-window").addEventListener("click", (event) => {
     const button = event.target.closest("[data-window]");
@@ -2084,6 +2192,8 @@ export async function initShield() {
   document.addEventListener("view:change", (event) => {
     visible = event.detail === "shield";
     if (!visible) addressPanel.close();
+    // drawn while the view was hidden, the maps had no room to measure
+    if (visible && mode === "map" && mapRoom() !== mapWidth) renderAll();
     if (visible && sources.length && Date.now() - lastRefresh > STALE_MS) refresh();
   });
   // a source added, renamed or removed in the Logs tab
