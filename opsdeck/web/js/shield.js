@@ -1357,6 +1357,163 @@ function behindHtml(traffic, state) {
   );
 }
 
+// ----- how each measure was judged ---------------------------------------------------
+
+// What a judgement came to, as the head of its line; a flagged one shows its level.
+const VERDICT_WORD = {
+  new: "no history yet",
+  few: "too few to tell",
+  usual: "within the usual",
+  seen: "reached before",
+};
+const JUDGED_ORDER = [
+  "client_errors",
+  "server_errors",
+  "blocked",
+  "traffic",
+  "refused",
+  "connections",
+];
+const KIND_MEASURE = {
+  client_errors: "client_error",
+  server_errors: "server_error",
+  blocked: "blocked",
+  traffic: "ok",
+  refused: "refused",
+  connections: "connections",
+};
+
+// The earlier season `ago` seasons back: its day, with the weekday when the
+// seasons are a day apart (a weekly pattern shows), or its week.
+function seasonLabel(overview, ago) {
+  const back = ago * overview.season_seconds * 1000;
+  const start = new Date(new Date(overview.start).getTime() - back);
+  if (Math.round(overview.season_seconds / 86_400) === 7) {
+    const end = new Date(new Date(overview.end).getTime() - back);
+    return start.getMonth() === end.getMonth()
+      ? `${day(start)}–${end.getDate()}`
+      : `${day(start)}–${day(end)}`;
+  }
+  return start.toLocaleDateString(LOCALE, { weekday: "short", month: "short", day: "numeric" });
+}
+
+const judgedKey = (surface, kind) => `${surfaceKey(surface)}|${kind}`;
+
+// Open by default when it stands out or was held back by an earlier season:
+// those are the ones that raise the question.
+function judgedOpen(state, surface, judgement) {
+  const shown = judgement.verdict === "flagged" || judgement.verdict === "seen";
+  return shown !== Boolean(state.judgedFlip?.has(judgedKey(surface, judgement.kind)));
+}
+
+// Why the measure stands out or stays quiet, in one or two sentences.
+function judgedWhy(judgement, overview) {
+  const { verdict, history, ages } = judgement;
+  if (verdict === "new") {
+    return history.length
+      ? `Not judged: only ${history.length} earlier ${history.length === 1 ? "season" : "seasons"} to compare with.`
+      : "Not judged: nothing earlier to compare with.";
+  }
+  const label = (ago) => (ago ? seasonLabel(overview, ago) : "an earlier season");
+  let why;
+  if (verdict === "flagged") {
+    why =
+      judgement.level === "alert"
+        ? `Past ${count(judgement.alert_at)}, where an alert starts.`
+        : `Past ${count(judgement.watch_at)}, where watching starts; an alert takes ${count(judgement.alert_at)}.`;
+  } else if (verdict === "few") {
+    why = `Too few to be news: it takes ${count(judgement.watch_at)} in this window.`;
+  } else if (verdict === "usual") {
+    why = `Within what these hours usually see (${count(judgement.usual)}): it would take ${count(judgement.watch_at)}.`;
+  } else {
+    why =
+      `${label(judgement.reference_ago)} reached ${count(judgement.reference)} at these hours, ` +
+      `so this is not new: it would take ${count(judgement.watch_at)}.`;
+  }
+  // a season higher than now that was set aside is what the old reading
+  // would have stopped at: say why it does not count
+  const aside =
+    verdict === "flagged" || verdict === "seen"
+      ? judgement.set_aside
+          .map((ago) => [ago, history[ages.indexOf(ago)]])
+          .filter(([, value]) => value !== undefined && value >= judgement.observed)
+          .map(([ago, value]) => `${label(ago)} (${count(value)})`)
+      : [];
+  if (aside.length) {
+    why +=
+      ` ${aside.join(", ")} went higher once: read as ${aside.length === 1 ? "an incident" : "incidents"}, ` +
+      "not as the usual.";
+  }
+  return why;
+}
+
+// This window and each earlier season on one scale, with a dashed line where
+// watching starts.
+function judgedBars(judgement, overview) {
+  const { history, ages } = judgement;
+  const top = Math.max(judgement.observed, ...history, judgement.watch_at || 0) || 1;
+  const width = (value) => `${((value / top) * 100).toFixed(2)}%`;
+  const bar = (label, value, classes, tag) =>
+    `<li class="${classes}"><span class="sh-judge-when">${escapeHtml(label)}</span>` +
+    `<span class="sh-judge-track"><i style="width:${width(value)}"></i></span>` +
+    `<b>${count(value)}</b><small>${tag}</small></li>`;
+  const now = bar(
+    "this window",
+    judgement.observed,
+    `is-now${judgement.level ? ` is-${judgement.level}` : ""}`,
+    judgement.level ? LEVEL_MARK[judgement.level] : ""
+  );
+  const seasons = history
+    .map((value, index) => {
+      const ago = ages.length === history.length ? ages[index] : null;
+      const reference = ago !== null && ago === judgement.reference_ago;
+      const aside = ago !== null && judgement.set_aside.includes(ago);
+      const classes = reference ? "is-reference" : aside ? "is-aside" : "";
+      const tag = reference ? "reference" : aside ? "once only" : "";
+      return bar(ago !== null ? seasonLabel(overview, ago) : "earlier", value, classes, tag);
+    })
+    .join("");
+  const watch = judgement.watch_at;
+  if (watch === null || watch === undefined) {
+    return `<div class="sh-judge-chart"><ul class="sh-judge-bars">${now}${seasons}</ul></div>`;
+  }
+  return (
+    `<div class="sh-judge-chart"><ul class="sh-judge-bars">${now}${seasons}</ul>` +
+    `<span class="sh-judge-mark" style="--at-share:${(watch / top).toFixed(4)}" aria-hidden="true"></span></div>` +
+    `<p class="sh-judge-legend">dashed line: watch from ${count(watch)}, alert from ${count(judgement.alert_at)}</p>`
+  );
+}
+
+// How every kind of signal the surface has was judged: the open ones show
+// their seasons against this window.
+function judgedHtml(traffic, state) {
+  const judged = [...(traffic.judged || [])].sort(
+    (a, b) => JUDGED_ORDER.indexOf(a.kind) - JUDGED_ORDER.indexOf(b.kind)
+  );
+  if (!judged.length) return "";
+  const { overview } = state;
+  const lines = judged
+    .map((judgement) => {
+      const open = judgedOpen(state, traffic.surface, judgement);
+      const verdict =
+        judgement.verdict === "flagged"
+          ? `<span class="sh-level is-${judgement.level}">${LEVEL_MARK[judgement.level]} ${escapeHtml(judgement.level)}</span>`
+          : `<span class="sh-dim">${VERDICT_WORD[judgement.verdict] || escapeHtml(judgement.verdict)}</span>`;
+      const body = open
+        ? `<div class="sh-judge-body"><p class="sh-note">${escapeHtml(judgedWhy(judgement, overview))}</p>` +
+          `${judgement.history.length ? judgedBars(judgement, overview) : ""}</div>`
+        : "";
+      return (
+        `<li class="sh-judge sh-${KIND_MEASURE[judgement.kind] || "ok"}${open ? " is-open" : ""}">` +
+        `<button type="button" class="sh-judge-head" data-act="judge" data-kind="${escapeHtml(judgement.kind)}" ` +
+        `aria-expanded="${open}"><span>${escapeHtml(SIGNALS[judgement.kind] || judgement.kind)}</span>${verdict}</button>` +
+        `${body}</li>`
+      );
+    })
+    .join("");
+  return `<div class="sh-door-card sh-judged"><h4>How it was judged</h4><ul class="sh-judge-list">${lines}</ul></div>`;
+}
+
 function detailHtml(traffic, state) {
   const { overview } = state;
   const database = traffic.surface.role === "database";
@@ -1376,7 +1533,8 @@ function detailHtml(traffic, state) {
     `<div class="sh-charts">${charts}</div>` +
     `<div class="sh-detail-side">${measuresHtml(traffic)}` +
     `<p class="sh-note">Usually is the median of ${escapeHtml(window.same)} over the previous ${seasons}. ` +
-    `Each chart has its own scale.</p>${doorHtml(state, traffic.surface)}${routesHtml(state, traffic.surface)}</div>` +
+    `Each chart has its own scale.</p>${judgedHtml(traffic, state)}` +
+    `${doorHtml(state, traffic.surface)}${routesHtml(state, traffic.surface)}</div>` +
     directHtml(state, traffic.surface) +
     "</div>"
   );
@@ -2271,7 +2429,7 @@ function renderSignals() {
             `<span class="sh-level" aria-label="${signal.level}">${LEVEL_MARK[signal.level]}</span>` +
             `<span class="sh-signal-times">${escapeHtml(times(signal.observed, signal.usual))}</span>` +
             `<span class="sh-signal-what">${escapeHtml(signalText(signal))}` +
-            `<span class="sh-signal-peak">${escapeHtml(sinceText(signal, project(source.id).overview) || `highest lately ${count(signal.peak)}`)}</span></span>` +
+            `<span class="sh-signal-peak">${escapeHtml(sinceText(signal, project(source.id).overview) || `usually ${count(signal.usual)}`)}</span></span>` +
             `<span class="sh-signal-where">${escapeHtml(source.name)} › ${escapeHtml(surfaceWords(signal.surface))}</span>` +
             `</button>${evidenceLink(signal, project(source.id).overview)}</li>`
       )
@@ -2894,6 +3052,23 @@ function onProjectsClick(event) {
     } else {
       focusSurface(source.id, key);
     }
+    return;
+  }
+  if (act === "judge") {
+    const state = project(source.id);
+    const row = event.target.closest(".sh-row");
+    const traffic = state.overview.surfaces[Number(row.dataset.surface)];
+    const { kind } = event.target.closest("[data-kind]").dataset;
+    const key = judgedKey(traffic.surface, kind);
+    state.judgedFlip ??= new Set();
+    if (state.judgedFlip.has(key)) state.judgedFlip.delete(key);
+    else state.judgedFlip.add(key);
+    renderProject(source);
+    document
+      .querySelector(
+        `.sh-project[data-source="${CSS.escape(source.id)}"] .sh-row[data-key="${CSS.escape(row.dataset.key)}"] [data-act="judge"][data-kind="${CSS.escape(kind)}"]`
+      )
+      ?.focus({ preventScroll: true });
     return;
   }
   if (act === "behind") {

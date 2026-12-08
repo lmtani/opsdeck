@@ -29,6 +29,7 @@ from opsdeck.domain.shield import (
     SignalKind,
     Surface,
     SurfaceRole,
+    Verdict,
     client_address,
     shield_window,
 )
@@ -40,9 +41,11 @@ from opsdeck.domain.shield_rules import (
     direct_digest,
     floor,
     fronted,
+    judge,
     outermost,
     plain_path,
     readers_digest,
+    reference,
     request_tags,
     signals,
     stretch,
@@ -112,16 +115,94 @@ def test_three_times_the_usual_is_a_watch_and_ten_times_an_alert():
     alert = signals(traffic_of(ok=[1000], client_error=[500], usual=usual), ShieldWindow.H1)
     assert kinds(watch) == [(SignalKind.CLIENT_ERRORS, Level.WATCH)]
     assert kinds(alert) == [(SignalKind.CLIENT_ERRORS, Level.ALERT)]
-    assert (alert[0].observed, alert[0].usual, alert[0].peak) == (500, 44, 50)
+    # the reference is the second highest season: the highest may be an incident
+    assert (alert[0].observed, alert[0].usual, alert[0].reference) == (500, 44, 48)
 
 
-def test_a_level_reached_lately_anyway_is_not_news():
-    # 4x the median, but one earlier season was nearly as high
-    usual = {"client_error": [40, 40, 150, 40, 40, 40, 40]}
+def test_a_level_reached_in_two_seasons_is_a_pattern_and_not_news():
+    # 4x the median, but two earlier seasons were nearly as high
+    usual = {"client_error": [40, 150, 40, 40, 150, 40, 40]}
     assert signals(traffic_of(client_error=[160], usual=usual), ShieldWindow.H1) == []
     assert kinds(signals(traffic_of(client_error=[230], usual=usual), ShieldWindow.H1)) == [
         (SignalKind.CLIENT_ERRORS, Level.WATCH)
     ]
+
+
+def test_one_season_far_above_the_others_is_an_incident_and_hides_nothing():
+    # yesterday's burst was even bigger: it must not silence today's
+    usual = {"ok": [800, 600, 200, 1400, 200], "client_error": [4200, 0, 0, 0, 0]}
+    found = signals(traffic_of(ok=[100], client_error=[3100], usual=usual), ShieldWindow.H6)
+    assert kinds(found)[0] == (SignalKind.CLIENT_ERRORS, Level.ALERT)
+    assert (found[0].usual, found[0].reference) == (0, 0)
+
+
+def test_the_same_weekday_counts_as_a_pattern_for_seasons_a_day_apart():
+    # a weekly job: high a week ago only, which is the same weekday
+    usual = {"client_error": [40, 40, 40, 40, 40, 40, 300]}
+    assert signals(traffic_of(client_error=[320], usual=usual), ShieldWindow.H6) == []
+    # the same high on another day is an incident
+    other = {"client_error": [40, 40, 300, 40, 40, 40, 40]}
+    assert kinds(signals(traffic_of(client_error=[320], usual=other), ShieldWindow.H6)) == [
+        (SignalKind.CLIENT_ERRORS, Level.WATCH)
+    ]
+    # a week apart, seasons have no weekday: the 7d window compares 4 weeks
+    weeks = {"client_error": [400, 400, 400, 3000]}
+    assert kinds(signals(traffic_of(client_error=[3200], usual=weeks), ShieldWindow.D7)) == [
+        (SignalKind.CLIENT_ERRORS, Level.WATCH)
+    ]
+
+
+def judged_as(traffic, window=ShieldWindow.H6):
+    return {judgement.kind: judgement for judgement in judge(traffic, window)}
+
+
+def test_every_kind_a_surface_has_is_judged_with_the_reason_it_is_quiet():
+    seen = {"ok": [900] * 5, "client_error": [3000, 2800, 0, 0, 0], "server_error": [0] * 5}
+    judged = judged_as(traffic_of(ok=[1000], client_error=[3100], server_error=[20], usual=seen))
+    assert set(judged) == {SignalKind.CLIENT_ERRORS, SignalKind.SERVER_ERRORS, SignalKind.TRAFFIC}
+    four = judged[SignalKind.CLIENT_ERRORS]
+    # two seasons reached it: a pattern, and the next level asks for 1.5x the second
+    assert (four.verdict, four.usual, four.reference, four.reference_ago) == (Verdict.SEEN, 0, 2800, 2)
+    assert (four.set_aside, four.watch_at, four.alert_at, four.level) == ((1,), 4200, 8400, None)
+    assert four.history == (3000, 2800, 0, 0, 0) and four.ages == (1, 2, 3, 4, 5)
+    assert judged[SignalKind.SERVER_ERRORS].verdict is Verdict.FEW  # 20 is under the 6 h floor of ~37
+    assert judged[SignalKind.TRAFFIC].verdict is Verdict.SEEN  # the same two seasons carry it
+    calm = judged_as(traffic_of(ok=[1000], usual={"ok": [900] * 5}))
+    assert calm[SignalKind.TRAFFIC].verdict is Verdict.USUAL  # within 3x its median
+
+
+def test_a_flagged_judgement_names_its_level_and_too_few_seasons_are_new():
+    usual = {"client_error": [10] * 7}
+    flagged_ = judged_as(traffic_of(client_error=[400], usual=usual))[SignalKind.CLIENT_ERRORS]
+    assert (flagged_.verdict, flagged_.level, flagged_.watch_at, flagged_.alert_at) == (
+        Verdict.FLAGGED,
+        Level.ALERT,
+        pytest.approx(73.48, abs=0.01),  # the floor is the highest mark
+        100,
+    )
+    young = judged_as(traffic_of(client_error=[400], usual={"client_error": [1, 2]}))[
+        SignalKind.CLIENT_ERRORS
+    ]
+    assert (young.verdict, young.usual, young.reference, young.watch_at) == (Verdict.NEW, None, None, None)
+    assert young.history == (1, 2)
+    nothing = judged_as(traffic_of(client_error=[400]))[SignalKind.CLIENT_ERRORS]
+    assert (nothing.verdict, nothing.history, nothing.ages) == (Verdict.NEW, (), ())
+
+
+def test_ages_that_do_not_match_the_history_are_not_used():
+    traffic = traffic_of(client_error=[50], usual={"client_error": [10, 10, 10]}, ages=(1, 2))
+    assert judged_as(traffic)[SignalKind.CLIENT_ERRORS].ages == ()
+
+
+def test_the_reference_follows_the_seasons_ages_when_some_are_missing():
+    history = (40.0, 400.0, 40.0)
+    # the second season was 7 days ago (the surface did not exist in between)
+    assert reference(history, (1, 7, 8), ShieldWindow.H6) == (400, 7, ())
+    assert reference(history, (1, 2, 3), ShieldWindow.H6) == (40, 1, (2,))
+    # ages not told: no weekday is known, and nothing is named as set aside
+    assert reference(history, (), ShieldWindow.H6) == (40, None, ())
+    assert reference((), (), ShieldWindow.H6) == (0, None, ())
+    assert reference((90.0,), (1,), ShieldWindow.H6) == (0, None, (1,))
 
 
 def test_small_numbers_are_never_a_signal_and_longer_windows_ask_for_more():
@@ -150,7 +231,13 @@ def test_traffic_adds_every_request_measure_season_by_season():
     )
     found = signals(surge, ShieldWindow.H1)
     traffic = next(signal for signal in found if signal.kind is SignalKind.TRAFFIC)
-    assert (traffic.observed, traffic.usual, traffic.peak, traffic.level) == (3500, 1000, 1700, Level.WATCH)
+    # the season of 1,700 was a week ago, the same weekday: a pattern
+    assert (traffic.observed, traffic.usual, traffic.reference, traffic.level) == (
+        3500,
+        1000,
+        1700,
+        Level.WATCH,
+    )
 
 
 def test_blocked_requests_and_database_measures_signal_too():

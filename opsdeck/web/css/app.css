@@ -2910,6 +2910,33 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .sh-door-line.is-exposed { color: var(--text); }
 .sh-door-card .sh-note { margin-top: 4px; }
 .sh-door-card h5 { margin: 12px 0 2px; font: 500 11.5px var(--font-body); color: var(--text-dim); }
+/* how each measure was judged: this window and the earlier seasons on one scale, a dashed line where watching starts */
+.sh-judge-list { margin: 0; padding: 0; list-style: none; }
+.sh-judge + .sh-judge { border-top: 1px solid var(--border); }
+.sh-judge-head { display: flex; width: 100%; justify-content: space-between; gap: 10px; padding: 5px 0; border: 0; background: none; color: var(--text); font: 12px var(--font-body); text-align: left; cursor: pointer; }
+.sh-judge-head > span:first-child::before { content: "▸"; display: inline-block; width: 12px; color: var(--text-dim); transition: transform 120ms var(--ease); }
+.sh-judge.is-open .sh-judge-head > span:first-child::before { transform: rotate(90deg); }
+.sh-judge-head .sh-dim, .sh-judge-head .sh-level { font: 11px var(--font-mono); }
+.sh-judge-head:hover > span:first-child, .sh-judge-head:focus-visible > span:first-child { color: var(--accent); }
+.sh-judge-body { padding: 0 0 8px 12px; }
+.sh-judge-body > .sh-note { margin: 0 0 6px; }
+.sh-judge-chart { position: relative; --label: 90px; --value: 56px; --tag: 62px; }
+.sh-judge-bars { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; font: 11px/16px var(--font-mono); font-variant-numeric: tabular-nums; }
+.sh-judge-bars li { display: grid; grid-template-columns: var(--label) minmax(0, 1fr) var(--value) var(--tag); align-items: center; gap: 6px; color: var(--text-dim); }
+.sh-judge-when { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh-judge-track { height: 8px; }
+.sh-judge-track i { display: block; height: 100%; min-width: 1px; border-radius: 2px; background: color-mix(in srgb, var(--k) 45%, transparent); }
+.sh-judge-bars b { font-weight: 400; text-align: right; }
+.sh-judge-bars small { font-size: 10px; }
+.sh-judge-bars li.is-now { color: var(--text); }
+.sh-judge-bars li.is-now .sh-judge-track i { background: var(--k); }
+.sh-judge-bars li.is-now small { color: var(--k); font-size: 11px; }
+.sh-judge-bars li.is-reference { color: var(--text); }
+.sh-judge-bars li.is-reference .sh-judge-track i { background: color-mix(in srgb, var(--k) 75%, transparent); }
+.sh-judge-bars li.is-aside .sh-judge-track i { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--k) 45%, transparent) 0 3px, transparent 3px 5px); }
+/* the track spans the grid's second column: place the line from its left edge */
+.sh-judge-legend { margin: 4px 0 0; font: 10.5px var(--font-mono); color: var(--text-dim); }
+.sh-judge-mark { position: absolute; top: -2px; bottom: -2px; left: calc(var(--label) + 6px + (100% - var(--label) - var(--value) - var(--tag) - 18px) * var(--at-share, 0)); width: 0; border-left: 1px dashed var(--text-dim); }
 .sh-ways { margin: 4px 0 0; padding: 0; list-style: none; }
 .sh-way { display: flex; flex-direction: column; gap: 1px; padding: 5px 0; }
 .sh-way + .sh-way { border-top: 1px solid var(--border); }

@@ -57,11 +57,12 @@ from opsdeck.domain.shield_rules import (
     by_urgency,
     digest,
     direct_digest,
+    flagged,
     fronted,
+    judge,
     merged_reads,
     readers_digest,
     signal_measure,
-    signals,
     trail,
 )
 
@@ -250,12 +251,13 @@ class ShieldService:
             elsewhere = self._watched_elsewhere(source)
             reported = provider.traffic(source, frame)
             surfaces = tuple(traffic for traffic in reported if traffic.surface.scope not in elsewhere)
+            judged = {traffic.surface: tuple(judge(traffic, chosen)) for traffic in surfaces}
             found = [
                 _with_evidence(provider, source, frame, now, signal)
                 for traffic in surfaces
-                for signal in signals(traffic, chosen)
+                for signal in flagged(traffic, judged[traffic.surface])
             ]
-            return ShieldOverview(source, frame, surfaces, tuple(by_urgency(found)), read_at=now)
+            return ShieldOverview(source, frame, surfaces, tuple(by_urgency(found)), now, judged)
 
         return self._kept_or_read(("overview", source.id, chosen), read)
 

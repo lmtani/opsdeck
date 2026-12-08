@@ -148,16 +148,22 @@ class FakeDeployFeed(DeployFeed):
         return sorted(inside, key=lambda d: d.at, reverse=True)
 
 
-def traffic_of(name="api", usual=None, role=SurfaceRole.SERVICE, platform="cloud_run", scope="", **series):
+def traffic_of(
+    name="api", usual=None, role=SurfaceRole.SERVICE, platform="cloud_run", scope="", ages=None, **series
+):
     """A surface's traffic from keyword measures: traffic_of(ok=[5, 5],
-    client_error=[0, 40], usual={"client_error": [2, 3, 1]})."""
+    client_error=[0, 40], usual={"client_error": [2, 3, 1]}). The seasons are
+    1, 2, 3… seasons ago unless `ages` says otherwise."""
+    history = {
+        Measure(measure): tuple(float(value) for value in values) for measure, values in (usual or {}).items()
+    }
+    if ages is None:
+        ages = range(1, max((len(values) for values in history.values()), default=0) + 1)
     return SurfaceTraffic(
         Surface(role, platform, name, scope),
         {Measure(measure): tuple(float(value) for value in values) for measure, values in series.items()},
-        {
-            Measure(measure): tuple(float(value) for value in values)
-            for measure, values in (usual or {}).items()
-        },
+        history,
+        tuple(ages),
     )
 
 

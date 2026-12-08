@@ -261,6 +261,7 @@ def test_traffic_puts_each_series_in_its_surfaces_measures_and_buckets():
     # the same hour 1, 2 and 3 days ago; hours in between and the window itself are not seasons
     assert traffic.usual[Measure.OK] == (100, 120, 90)
     assert traffic.usual[Measure.CLIENT_ERROR] == (3, 0, 0)  # none refused that day: zero, not unknown
+    assert traffic.ages == (1, 2, 3)
     seasons = next(call for call in metrics.calls if call[0] == RUN and call[1] == HOUR)
     assert (seasons[2], seasons[3]) == (END - timedelta(days=7, hours=1), END)
 
@@ -287,6 +288,13 @@ def test_a_surface_seen_in_earlier_seasons_but_quiet_now_is_still_listed():
     shield, _, _ = provider({(RUN, HOUR): [run("old", "2xx", {24: 50, 48: 60}, HOUR)]})
     (traffic,) = shield.traffic(SOURCE, ShieldFrame(H1, END))
     assert (traffic.surface.name, traffic.requests, traffic.usual[Measure.OK]) == ("old", 0, (50, 60))
+
+
+def test_each_season_says_how_many_seasons_ago_it_was():
+    # a service that did not exist 2 and 3 days ago: the second season it has is a week back
+    shield, _, _ = provider({(RUN, HOUR): [run("api", "2xx", {24: 50, 168: 70}, HOUR)]})
+    (traffic,) = shield.traffic(SOURCE, ShieldFrame(H1, END))
+    assert (traffic.usual[Measure.OK], traffic.ages) == ((50, 70), (1, 7))
 
 
 def test_a_database_gathers_two_metrics_and_drops_the_project_from_its_name():
