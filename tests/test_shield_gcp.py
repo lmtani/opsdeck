@@ -1146,6 +1146,10 @@ def test_a_database_door_is_the_networks_that_may_connect():
     many = [{"value": f"203.0.113.{host}"} for host in range(11)]
     assert sql_door(ORDERS_SQL, sql_instance(networks=many)).detail.endswith("203.0.113.7 and 3 more")
     assert all(door.cautions == () for door in (private, connectors, listed, everyone))
+    # the networks as written, for a later reading to tell which one was added
+    assert (private.networks, connectors.networks) == ((), ())
+    assert listed.networks == ("203.0.113.7/32", "198.51.100.0/24")
+    assert everyone.networks == ("203.0.113.7/32", "0.0.0.0/0")
 
 
 def test_a_database_door_says_what_weakens_it():

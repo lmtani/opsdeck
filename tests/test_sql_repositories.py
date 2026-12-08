@@ -18,7 +18,10 @@ from opsdeck.domain.github import EventKind, GithubFeed
 from opsdeck.domain.links import Link
 from opsdeck.domain.logs import Freshness, LogFilter, LogSource
 from opsdeck.domain.settings import AppSettings
+from opsdeck.domain.shield import Surface, SurfaceRole
+from opsdeck.domain.shield_exposure import Baseline, Entrance
 from opsdeck.infrastructure.persistence.sql import (
+    SqlBaselineRepository,
     SqlGithubFeedRepository,
     SqlLinkRepository,
     SqlLogFilterRepository,
@@ -32,6 +35,7 @@ from opsdeck.infrastructure.persistence.sql.tables import metadata
 from tests.fakes import ts
 
 MYSQL_URL = os.environ.get("OPSDECK_TEST_MYSQL_URL", "")
+LEGACY = {"links", "log_sources", "log_filters", "github_feeds", "settings"}
 
 
 def _drop_mysql_database(url: str) -> None:
@@ -52,7 +56,7 @@ def engine(request, tmp_path):
     else:
         url = f"sqlite:///{tmp_path / 'nested' / 'opsdeck.db'}"
     engine = create_database_engine(url)
-    assert run_migrations(engine) == ["0001", "0002"]
+    assert run_migrations(engine) == ["0001", "0002", "0003"]
     yield engine
     engine.dispose()
     if request.param == "mysql":
@@ -63,14 +67,15 @@ def test_migrations_build_exactly_the_declared_schema(engine):
     assert run_migrations(engine) == []  # nothing pending the second time
     with engine.connect() as connection:
         assert compare_metadata(MigrationContext.configure(connection), metadata) == []
-        assert MigrationContext.configure(connection).get_current_revision() == "0002"
+        assert MigrationContext.configure(connection).get_current_revision() == "0003"
 
 
 def test_a_database_of_the_plain_sql_migrations_is_adopted(tmp_path):
     """Built by 0001-0008: stamped at the baseline, nothing recreated, then
     brought to the head."""
     engine = create_database_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
-    metadata.create_all(engine)
+    # the tables those migrations built; the later ones are for the migrations to add
+    metadata.create_all(engine, tables=[table for table in metadata.sorted_tables if table.name in LEGACY])
     with engine.begin() as connection:
         # the baseline links table still had the command card columns
         connection.execute(text("ALTER TABLE links ADD COLUMN kind VARCHAR(16) NOT NULL DEFAULT 'url'"))
@@ -85,7 +90,7 @@ def test_a_database_of_the_plain_sql_migrations_is_adopted(tmp_path):
             {"id": "k" * 32},
         )
 
-    assert run_migrations(engine) == ["0002"]
+    assert run_migrations(engine) == ["0002", "0003"]
     assert [link.title for link in SqlLinkRepository(engine).list_all()] == ["kept"]
     assert "schema_migrations" not in inspect(engine).get_table_names()
 
@@ -104,7 +109,7 @@ def test_command_cards_are_deleted_with_their_columns(tmp_path, caplog):
                 {"id": id_ * 32, "title": title, "kind": kind},
             )
     with caplog.at_level("WARNING", logger="opsdeck.migrations"):
-        assert run_migrations(engine) == ["0002"]
+        assert run_migrations(engine) == ["0002", "0003"]
     assert "IGV" in caplog.text
     assert [link.title for link in SqlLinkRepository(engine).list_all()] == ["Console"]
     assert {"kind", "command"}.isdisjoint(c["name"] for c in inspect(engine).get_columns("links"))
@@ -177,3 +182,33 @@ def test_settings_default_until_saved_then_read_back(engine):
     repository.save(AppSettings(theme="paper", polling=False, logs_every=600))
     repository.save(AppSettings(theme="ember", polling=False, logs_every=600))  # upsert by name
     assert repository.load() == AppSettings(theme="ember", polling=False, logs_every=600)
+
+
+def test_baselines_are_kept_per_source_and_entrance(engine):
+    repository = SqlBaselineRepository(engine)
+    api = Entrance.door(Surface(SurfaceRole.SERVICE, "cloud_run", "api", "proj-é"))
+    way = Entrance.route("edge", "api-backend")
+    facts = {"access": "open", "reach": "anywhere", "cautions": ("Deletion protection is off.",)}
+    door = Baseline("a" * 32, api, facts, ts("2026-10-31T10:00:00Z"), facts)
+    appeared = Baseline(
+        "a" * 32, way, None, ts("2026-10-31T10:00:00Z"), {"policy": ""}, ts("2026-10-31T11:00:00Z")
+    )
+    other = Baseline(
+        "b" * 32, way, {"policy": "waf"}, ts("2026-10-31T10:00:00Z"), None, ts("2026-10-31T11:00:00Z")
+    )
+    repository.save([door, appeared, other])
+    assert sorted(repository.of_source("a" * 32), key=lambda item: item.key) == [door, appeared]
+    assert repository.of_source("b" * 32) == [other]
+
+    opened = Baseline(
+        "a" * 32, api, facts, door.accepted_at, {**facts, "cautions": ()}, ts("2026-10-31T12:00:00Z")
+    )
+    repository.save([opened])  # written over the one kept for that source and entrance
+    assert sorted(repository.of_source("a" * 32), key=lambda item: item.key) == [opened, appeared]
+    repository.delete("a" * 32, [way.key, "nope"])
+    repository.delete("a" * 32, [])
+    assert repository.of_source("a" * 32) == [opened] and repository.of_source("b" * 32) == [other]
+    repository.keep_sources(["b" * 32])
+    assert repository.of_source("a" * 32) == [] and repository.of_source("b" * 32) == [other]
+    repository.keep_sources([])
+    assert repository.of_source("b" * 32) == []

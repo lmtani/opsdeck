@@ -268,7 +268,8 @@ def sql_door(surface: Surface, instance: dict) -> Door:
         cautions.append("Automated backups are off.")
     if settings.get("deletionProtectionEnabled") is not True:
         cautions.append("Deletion protection is off.")
-    return Door(surface, Access.IDENTITY, reach, detail, cautions=tuple(cautions))
+    listed = tuple(value for value in values if value) if ip.get("ipv4Enabled") is True else ()
+    return Door(surface, Access.IDENTITY, reach, detail, cautions=tuple(cautions), networks=listed)
 
 
 def _widest(doors: Sequence[Door]) -> Door:

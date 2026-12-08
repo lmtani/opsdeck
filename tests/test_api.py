@@ -55,6 +55,7 @@ from tests.fakes import (
     FakeLogProvider,
     FakeReleaseFeed,
     FakeShieldProvider,
+    InMemoryBaselineRepository,
     InMemoryFeedRepository,
     InMemoryFilterRepository,
     InMemoryLinkRepository,
@@ -106,7 +107,12 @@ def world(tmp_path):
         ),
         updates=UpdateService(fakes.releases, current="0.2.0"),
         deploys=DeployService({LogSourceKind.GCP: fakes.deploys}, fakes.sources),
-        shield=ShieldService({LogSourceKind.GCP: fakes.shield}, fakes.sources, clock=lambda: fakes.now),
+        shield=ShieldService(
+            {LogSourceKind.GCP: fakes.shield},
+            fakes.sources,
+            InMemoryBaselineRepository(),
+            clock=lambda: fakes.now,
+        ),
     )
     web = tmp_path / "web"
     web.mkdir()
@@ -735,7 +741,14 @@ def test_a_shield_backend_failure_is_a_502_and_standing_reports_it_per_source(wo
     assert "roles" not in response.json()["detail"] and "No permission" in response.json()["detail"]
     standing = world.client.get("/api/shield/standing").json()
     assert standing == [
-        {"source_id": source, "alerts": 0, "watches": 0, "signals": [], "problem": world.shield.error.args[0]}
+        {
+            "source_id": source,
+            "alerts": 0,
+            "watches": 0,
+            "signals": [],
+            "exposure": [],
+            "problem": world.shield.error.args[0],
+        }
     ]
 
 
@@ -974,7 +987,69 @@ def test_shield_tells_how_each_service_lets_requests_in_and_the_routes_to_it(wor
             },
         ],
         "unread": {"other": "No permission to read the load balancers of project 'other'."},
+        "changes": [],
     }
+
+
+def test_shield_tells_what_lets_more_in_than_accepted_until_it_is_accepted(world):
+    source = add_source(world)["id"]
+    orders = Surface(SurfaceRole.DATABASE, "cloud_sql", "orders")
+    world.shield.surfaces = [
+        traffic_of("orders", role=SurfaceRole.DATABASE, platform="cloud_sql", connections=[3])
+    ]
+    world.shield.door_of = {
+        "orders": Door(
+            orders, Access.IDENTITY, Reach.LISTED, "1 authorized network", networks=("203.0.113.0/24",)
+        )
+    }
+    doors = f"/api/shield/sources/{source}/doors"
+    assert world.client.get(doors, params={"window": "1h"}).json()["changes"] == []
+    world.shield.door_of = {
+        "orders": Door(
+            orders,
+            Access.IDENTITY,
+            Reach.ANYWHERE,
+            "2 authorized networks",
+            networks=("0.0.0.0/0", "203.0.113.0/24"),
+        )
+    }
+    world.now += timedelta(minutes=11)
+    (opened,) = world.client.get(doors, params={"window": "1h"}).json()["changes"]
+    assert opened == {
+        "key": "door||database|cloud_sql|orders",
+        "entrance": {
+            "kind": "door",
+            "surface": {"role": "database", "platform": "cloud_sql", "name": "orders", "scope": ""},
+            "gateway": "",
+            "name": "",
+            "scope": "",
+        },
+        "shift": "opened",
+        "level": "alert",
+        "noticed_at": "2026-10-31T12:11:00Z",
+        "drifts": [
+            {"fact": "networks", "shift": "opened", "before": "", "after": "", "items": ["0.0.0.0/0"]},
+            {"fact": "reach", "shift": "opened", "before": "listed", "after": "anywhere", "items": []},
+        ],
+        "appeared": False,
+        "gone": False,
+        "facts": {
+            "access": "identity",
+            "reach": "anywhere",
+            "networks": ["0.0.0.0/0", "203.0.113.0/24"],
+            "cautions": [],
+        },
+    }
+    (standing,) = world.client.get("/api/shield/standing").json()
+    assert (standing["alerts"], standing["exposure"]) == (1, [opened])
+    accept = f"/api/shield/sources/{source}/exposure/accept"
+    assert world.client.post(accept, json={"keys": []}).status_code == 422
+    assert (
+        world.client.post("/api/shield/sources/nope/exposure/accept", json={"keys": ["x"]}).status_code == 404
+    )
+    assert world.client.post(accept, json={"keys": [opened["key"]]}).json() == {"changes": []}
+    assert world.client.get(doors, params={"window": "1h"}).json()["changes"] == []
+    assert world.client.get("/api/shield/standing").json()[0]["alerts"] == 0
     assert world.client.get("/api/shield/sources/nope/doors").status_code == 404
 
 

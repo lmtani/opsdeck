@@ -207,7 +207,9 @@ class Door:
     through them, which `reach` decides. A database has a door too: its
     `reach` is which networks may connect and `detail` says it in the
     provider's words. `cautions` are the settings that weaken a door or what
-    is behind it, in the provider's words, each one a sentence."""
+    is behind it, in the provider's words, each one a sentence, and `networks`
+    the ones on a database's list, as the provider writes them, so that a
+    later reading can tell which one was added."""
 
     surface: Surface
     access: Access | None = None
@@ -216,6 +218,7 @@ class Door:
     gateway: Access | None = None
     gateway_detail: str = ""
     cautions: tuple[str, ...] = ()
+    networks: tuple[str, ...] = ()
 
     @property
     def guarded(self) -> bool:

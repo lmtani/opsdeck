@@ -1,12 +1,13 @@
 """Use cases of the shield context: each source's surfaces and what stands
 out on them, the changes to its access and defenses, who is refused, what
-reaches its services past the gateways, what is behind one surface's requests
-and what one address did across every source."""
+reaches its services past the gateways, what is behind one surface's requests,
+what one address did across every source and whether a source lets more in
+than it did when its doors and routes were last accepted."""
 
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 from opsdeck.domain.common import utc_now
@@ -29,6 +30,15 @@ from opsdeck.domain.shield import (
     SurfaceRole,
     client_address,
     shield_window,
+)
+from opsdeck.domain.shield_exposure import (
+    BaselineRepository,
+    Exposure,
+    ExposureChange,
+    accept,
+    exposures,
+    observe,
+    pending,
 )
 from opsdeck.domain.shield_rules import (
     AddressTrail,
@@ -58,31 +68,40 @@ class ChangeLog:
 
 @dataclass(frozen=True)
 class Standing:
-    """How a source stands over the last hour: its signals by level, or why
-    it could not be read."""
+    """How a source stands over the last hour: its signals by level and the
+    doors and routes that let more in than what was accepted (`exposure`),
+    or why it could not be read."""
 
     source_id: str
     signals: tuple[Signal, ...] = ()  # the most urgent first
+    exposure: tuple[ExposureChange, ...] = ()  # the openings, the most urgent first
     problem: str = ""
 
     @property
     def alerts(self) -> int:
-        return sum(1 for signal in self.signals if signal.level is Level.ALERT)
+        return self._at(Level.ALERT)
 
     @property
     def watches(self) -> int:
-        return sum(1 for signal in self.signals if signal.level is Level.WATCH)
+        return self._at(Level.WATCH)
+
+    def _at(self, level: Level) -> int:
+        levels = [item.level for item in self.signals] + [item.level for item in self.exposure]
+        return levels.count(level)
 
 
 @dataclass(frozen=True)
 class Entrances:
     """How requests get into a source's services: each service's door, with
     what its gateways ask, and the routes through the gateways. `unread` says
-    why the routes of a place could not be read ("" is the source's own)."""
+    why the routes of a place could not be read ("" is the source's own).
+    `changes` are the doors and routes that differ from what was accepted,
+    whichever window found them."""
 
     doors: tuple[Door, ...] = ()
     routes: tuple[Route, ...] = ()
     unread: Mapping[str, str] = field(default_factory=dict)
+    changes: tuple[ExposureChange, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -151,6 +170,7 @@ class ShieldService:
         self,
         providers: Mapping[LogSourceKind, ShieldProvider],
         sources: LogSourceRepository,
+        baselines: BaselineRepository,
         clock: Callable[[], datetime] = utc_now,
         min_interval: timedelta = timedelta(seconds=60),
         lag: timedelta = timedelta(minutes=2),
@@ -164,6 +184,7 @@ class ShieldService:
     ):
         self._providers = providers
         self._sources = sources
+        self._baselines = baselines
         self._clock = clock
         self._min_interval = min_interval
         self._lag = lag
@@ -177,6 +198,7 @@ class ShieldService:
         self._kept: dict[tuple, tuple[datetime, object]] = {}
         self._reading: dict[tuple, threading.Lock] = {}
         self._lock = threading.Lock()
+        self._observing = threading.Lock()
 
     def overview(self, source_id: str, window: ShieldWindow | str) -> ShieldOverview:
         source, provider = self._source(source_id)
@@ -220,7 +242,8 @@ class ShieldService:
         each service and database and the routes through the gateways, which also say what
         the gateways in front of a service ask. They change rarely, so one
         reading is kept for `doors_interval` and shared by every window
-        showing the same surfaces."""
+        showing the same surfaces. Each new reading is compared with the
+        source's baselines, and what differs from them comes along."""
         source, provider = self._source(source_id)
         surfaces = tuple(traffic.surface for traffic in self.overview(source.id, window).surfaces)
         doored = tuple(
@@ -228,9 +251,9 @@ class ShieldService:
         )
         fronts = tuple(surface for surface in surfaces if surface.role is not SurfaceRole.DATABASE)
         if not doored and not fronts:
-            return Entrances()
+            return Entrances(changes=self._changes(source))
 
-        def read(_: datetime) -> Entrances:
+        def read(now: datetime) -> Entrances:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 asked = pool.submit(provider.routes, source, fronts) if fronts else None
                 doors = provider.doors(source, doored) if doored else []
@@ -239,9 +262,35 @@ class ShieldService:
             doors = [
                 fronted(door, routes) if door.surface.role is SurfaceRole.SERVICE else door for door in doors
             ]
+            places = {""} | {surface.scope for surface in fronts} if fronts else set()
+            self._observe(source, exposures(doors, routes, places), now)
             return Entrances(tuple(doors), tuple(routes.routes), dict(routes.unread))
 
-        return self._kept_or_read(("doors", source.id, frozenset(surfaces)), read, self._doors_interval)
+        key = ("doors", source.id, frozenset(surfaces))
+        return replace(self._kept_or_read(key, read, self._doors_interval), changes=self._changes(source))
+
+    def accept(self, source_id: str, keys: Sequence[str]) -> tuple[ExposureChange, ...]:
+        """Takes what the named doors and routes let in now as what the user
+        accepts, so they stop standing out; answers the changes still waiting."""
+        source, _ = self._source(source_id)
+        chosen = set(keys)
+        with self._observing:
+            now = self._clock()
+            waiting = [item for item in self._baselines.of_source(source.id) if item.pending]
+            accepted = {item.key: accept(item, now) for item in waiting if item.key in chosen}
+            self._baselines.save([item for item in accepted.values() if item is not None])
+            self._baselines.delete(source.id, [key for key, item in accepted.items() if item is None])
+        return self._changes(source)
+
+    def _observe(self, source: LogSource, seen: Sequence[Exposure], now: datetime) -> None:
+        # one reading at a time: two windows of a source may be read at once
+        with self._observing:
+            found = observe(source.id, self._baselines.of_source(source.id), seen, now)
+            self._baselines.save(found.saved)
+            self._baselines.delete(source.id, found.deleted)
+
+    def _changes(self, source: LogSource) -> tuple[ExposureChange, ...]:
+        return tuple(pending(self._baselines.of_source(source.id)))
 
     def direct(self, source_id: str, window: ShieldWindow | str) -> DirectDigest:
         """What reached the source's services by their own address over the
@@ -318,7 +367,9 @@ class ShieldService:
     def standing(self) -> list[Standing]:
         """Every source over the last hour, for the badge and the notifications.
         A source that cannot be read says why instead of failing the others."""
-        sources = [source for source in self._sources.list_all() if source.kind in self._providers]
+        everyone = self._sources.list_all()
+        self._baselines.keep_sources([source.id for source in everyone])
+        sources = [source for source in everyone if source.kind in self._providers]
         if not sources:
             return []
         with ThreadPoolExecutor(max_workers=min(self._workers, len(sources))) as pool:
@@ -329,7 +380,12 @@ class ShieldService:
             overview = self.overview(source.id, ShieldWindow.H1)
         except ExternalServiceError as error:
             return Standing(source.id, problem=str(error))
-        return Standing(source.id, signals=overview.signals)
+        try:
+            changes = self.doors(source.id, ShieldWindow.H1).changes
+        except ExternalServiceError:
+            changes = self._changes(source)  # what earlier readings found still stands
+        openings = tuple(item for item in changes if item.level is not Level.INFO)
+        return Standing(source.id, signals=overview.signals, exposure=openings)
 
     def _watched_elsewhere(self, source: LogSource) -> set[str]:
         """The places the other sources of this kind watch. A provider may

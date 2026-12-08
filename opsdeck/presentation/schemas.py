@@ -41,6 +41,7 @@ from opsdeck.domain.shield import (
     SurfaceRole,
     SurfaceTraffic,
 )
+from opsdeck.domain.shield_exposure import EntranceKind, Shift
 from opsdeck.domain.shield_rules import AddressTrail, Pattern
 
 
@@ -881,16 +882,75 @@ class RouteOut(BaseModel):
     scope: str = ""
 
 
+class DriftOut(BaseModel):
+    """One fact of a door or route that is no longer what was accepted: a
+    list fact (`networks`, `cautions`) names the `items` added or removed,
+    any other its value `before` and `after`, "" being none."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    fact: str
+    shift: Shift
+    before: str = ""
+    after: str = ""
+    items: list[str] = []
+
+
+class EntranceOut(BaseModel):
+    """What changed: a door (`surface`) or a route (`gateway` and `name`)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    kind: EntranceKind
+    surface: SurfaceOut | None = None
+    gateway: str = ""
+    name: str = ""
+    scope: str = ""
+
+
+class ExposureChangeOut(BaseModel):
+    """A door or a route that differs from what the user last accepted,
+    named by `key` when accepting it. `level`: an alert when it now stands
+    open to anyone and did not, a watch for any other opening, info for the
+    rest. A route may have `appeared` or be `gone`; `facts` are what it lets
+    in now (what it did, when gone)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    key: str
+    entrance: EntranceOut
+    shift: Shift
+    level: Level
+    noticed_at: datetime
+    drifts: list[DriftOut] = []
+    appeared: bool = False
+    gone: bool = False
+    facts: dict[str, str | list[str]] = {}
+
+
+class AcceptIn(BaseModel):
+    """The keys of the exposure changes to accept."""
+
+    keys: list[str] = Field(min_length=1, max_length=500)
+
+
+class ExposureOut(BaseModel):
+    changes: list[ExposureChangeOut]
+
+
 class EntrancesOut(BaseModel):
     """How requests get into a source: the doors of its services and the
     routes through its gateways; `unread` says why the routes of a place
-    could not be read ("" is the source's own place)."""
+    could not be read ("" is the source's own place). `changes` are the
+    doors and routes that differ from what was accepted, the most urgent
+    first."""
 
     model_config = ConfigDict(from_attributes=True)
 
     doors: list[DoorOut]
     routes: list[RouteOut]
     unread: dict[str, str] = {}
+    changes: list[ExposureChangeOut] = []
 
 
 class DirectServiceOut(BaseModel):
@@ -1048,4 +1108,5 @@ class StandingOut(BaseModel):
     alerts: int = 0
     watches: int = 0
     signals: list[SignalOut] = []  # the most urgent first
+    exposure: list[ExposureChangeOut] = []  # the doors and routes that let more in than accepted
     problem: str = ""

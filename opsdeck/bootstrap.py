@@ -44,10 +44,12 @@ from opsdeck.domain.links import LinkRepository
 from opsdeck.domain.logs import LogFilterRepository, LogProvider, LogSourceKind, LogSourceRepository
 from opsdeck.domain.settings import SettingsRepository
 from opsdeck.domain.shield import ShieldProvider
+from opsdeck.domain.shield_exposure import BaselineRepository
 from opsdeck.infrastructure.github import GithubApiProvider, GithubReleaseFeed, resolve_github_token
 from opsdeck.infrastructure.host import LocalImageStore
 from opsdeck.infrastructure.logs.gcp import CloudLoggingApiProvider
 from opsdeck.infrastructure.persistence.sql import (
+    SqlBaselineRepository,
     SqlGithubFeedRepository,
     SqlLinkRepository,
     SqlLogFilterRepository,
@@ -100,6 +102,7 @@ class _Repositories:
     sources: LogSourceRepository
     settings: SettingsRepository
     feeds: GithubFeedRepository
+    baselines: BaselineRepository
 
 
 def database_url(data_dir: Path, settings: Settings) -> str:
@@ -115,6 +118,7 @@ def _build_repositories(data_dir: Path, settings: Settings) -> _Repositories:
         sources=SqlLogSourceRepository(engine),
         settings=SqlSettingsRepository(engine),
         feeds=SqlGithubFeedRepository(engine),
+        baselines=SqlBaselineRepository(engine),
     )
 
 
@@ -154,7 +158,7 @@ def build_services(data_dir: Path, settings: Settings) -> Services:
         logs=LogQueryService(providers, repositories.sources, repositories.filters, deploy_feeds),
         watch=LogWatchService(providers, repositories.sources, repositories.filters),
         deploys=DeployService(deploy_feeds, repositories.sources),
-        shield=ShieldService(shields, repositories.sources),
+        shield=ShieldService(shields, repositories.sources, repositories.baselines),
         settings=SettingsService(repositories.settings),
         images=images,
         github_feeds=GithubFeedService(repositories.feeds),

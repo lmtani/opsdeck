@@ -52,6 +52,7 @@ from opsdeck.domain.shield import (
     SurfaceRole,
     SurfaceTraffic,
 )
+from opsdeck.domain.shield_exposure import Baseline, BaselineRepository
 from opsdeck.domain.shield_rules import outcome
 from opsdeck.domain.updates import Release, ReleaseFeed
 
@@ -290,6 +291,25 @@ class FakeLogProvider(LogProvider):
 
     def console_url(self, source, query):
         return f"https://console.example/{source.config['project']}"
+
+
+class InMemoryBaselineRepository(BaselineRepository):
+    def __init__(self):
+        self.items: dict[tuple[str, str], Baseline] = {}
+
+    def of_source(self, source_id):
+        return [item for (owner, _), item in self.items.items() if owner == source_id]
+
+    def save(self, baselines):
+        for baseline in baselines:
+            self.items[(baseline.source_id, baseline.key)] = baseline
+
+    def delete(self, source_id, keys):
+        for key in keys:
+            self.items.pop((source_id, key), None)
+
+    def keep_sources(self, source_ids):
+        self.items = {key: item for key, item in self.items.items() if key[0] in source_ids}
 
 
 class InMemorySettingsRepository(SettingsRepository):

@@ -1,8 +1,9 @@
 """SQL repositories (SQLite or MySQL through SQLAlchemy Core): one short
 transaction per call, rows mapped to entities by rows.py."""
 
+import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from typing import Any
 
@@ -14,10 +15,13 @@ from opsdeck.domain.github import GithubFeed, GithubFeedRepository
 from opsdeck.domain.links import Link, LinkRepository
 from opsdeck.domain.logs import LogFilter, LogFilterRepository, LogSource, LogSourceRepository
 from opsdeck.domain.settings import AppSettings, SettingsRepository
+from opsdeck.domain.shield_exposure import Baseline, BaselineRepository
 from opsdeck.infrastructure.persistence.rows import (
+    baseline_to_row,
     feed_to_row,
     filter_to_row,
     link_to_row,
+    row_to_baseline,
     row_to_feed,
     row_to_filter,
     row_to_link,
@@ -148,3 +152,50 @@ class SqlSettingsRepository(SettingsRepository):
         with self._engine.begin() as connection:
             for name, value in asdict(settings).items():
                 _upsert(connection, tables.settings, {"name": name, "value": str(value)}, "name")
+
+
+def _baseline_id(source_id: str, key: str) -> str:
+    """Entrance keys are long free text, so the row is keyed by their digest."""
+    return hashlib.sha256(f"{source_id}\n{key}".encode()).hexdigest()[:32]
+
+
+def _baseline_to_sql(baseline: Baseline) -> dict:
+    row = baseline_to_row(baseline)
+    for name in ("entrance", "accepted", "current"):
+        row[name] = json.dumps(row[name], ensure_ascii=False, sort_keys=True)
+    return {"id": _baseline_id(baseline.source_id, baseline.key), **row}
+
+
+def _baseline_from_sql(row: dict) -> Baseline:
+    return row_to_baseline(
+        {**row, **{name: json.loads(row[name]) for name in ("entrance", "accepted", "current")}}
+    )
+
+
+class SqlBaselineRepository(BaselineRepository):
+    """The shield's baselines; the entrance and the facts are JSON in text columns."""
+
+    def __init__(self, engine: Engine):
+        self._engine = engine
+        self._table = tables.shield_baselines
+
+    def of_source(self, source_id: str) -> list[Baseline]:
+        query = select(self._table).where(self._table.c.source_id == source_id)
+        with self._engine.connect() as connection:
+            return [_baseline_from_sql(dict(row._mapping)) for row in connection.execute(query)]
+
+    def save(self, baselines: Sequence[Baseline]) -> None:
+        with self._engine.begin() as connection:
+            for baseline in baselines:
+                _upsert(connection, self._table, _baseline_to_sql(baseline), "id")
+
+    def delete(self, source_id: str, keys: Sequence[str]) -> None:
+        ids = [_baseline_id(source_id, key) for key in keys]
+        if not ids:
+            return
+        with self._engine.begin() as connection:
+            connection.execute(delete(self._table).where(self._table.c.id.in_(ids)))
+
+    def keep_sources(self, source_ids: Sequence[str]) -> None:
+        with self._engine.begin() as connection:
+            connection.execute(delete(self._table).where(self._table.c.source_id.not_in(list(source_ids))))

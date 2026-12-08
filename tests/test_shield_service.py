@@ -21,7 +21,14 @@ from opsdeck.domain.shield import (
     Surface,
     SurfaceRole,
 )
-from tests.fakes import FakeShieldProvider, InMemorySourceRepository, gcp_source, traffic_of, ts
+from tests.fakes import (
+    FakeShieldProvider,
+    InMemoryBaselineRepository,
+    InMemorySourceRepository,
+    gcp_source,
+    traffic_of,
+    ts,
+)
 
 SOURCE = gcp_source("proj-x", id_="s1")
 OTHER = gcp_source("proj-y", id_="s2")
@@ -42,7 +49,10 @@ class Clock:
 def world():
     provider, clock = FakeShieldProvider(), Clock()
     service = ShieldService(
-        {LogSourceKind.GCP: provider}, InMemorySourceRepository([SOURCE, OTHER]), clock=clock
+        {LogSourceKind.GCP: provider},
+        InMemorySourceRepository([SOURCE, OTHER]),
+        InMemoryBaselineRepository(),
+        clock=clock,
     )
     return provider, clock, service
 
@@ -316,6 +326,79 @@ def test_a_source_without_services_has_no_doors_to_ask_for(world):
         service.doors("nope", "6h")
 
 
+def test_a_door_that_opens_stands_out_until_it_is_accepted(world):
+    provider, clock, service = world
+    api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    provider.surfaces = [traffic_of(ok=[5])]
+    provider.door_of = {"api": Door(api, Access.IDENTITY, Reach.ANYWHERE, "IAM")}
+    assert service.doors("s1", "1h").changes == ()  # the first reading is the baseline
+    provider.door_of = {"api": Door(api, Access.OPEN, Reach.ANYWHERE, "allUsers may invoke it")}
+    assert service.doors("s1", "1h").changes == ()  # the reading is kept: nothing was compared yet
+    clock.tick(minutes=11)
+    (opened,) = service.doors("s1", "1h").changes
+    assert (opened.entrance.surface, opened.level, opened.noticed_at) == (api, Level.ALERT, clock.now)
+    assert [(drift.fact, drift.before, drift.after) for drift in opened.drifts] == [
+        ("access", "identity", "open")
+    ]
+    # whichever window is on screen, and for the badge
+    assert service.doors("s1", "7d").changes == (opened,)
+    standing = {item.source_id: item for item in service.standing()}
+    assert (standing["s1"].alerts, standing["s1"].exposure) == (1, (opened,))
+    assert standing["s2"].exposure == ()  # the other source has its own baseline
+    assert service.accept("s1", ["nope"]) == (opened,)
+    assert service.accept("s1", [opened.key]) == ()
+    assert service.doors("s1", "1h").changes == ()  # the kept reading does not bring it back
+    clock.tick(minutes=11)
+    assert service.doors("s1", "1h").changes == ()
+    with pytest.raises(NotFoundError):
+        service.accept("nope", ["x"])
+
+
+def test_a_route_that_loses_its_policy_stands_out_and_closing_is_only_told(world):
+    provider, clock, service = world
+    api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    provider.surfaces = [traffic_of(ok=[5])]
+    provider.door_of = {"api": Door(api, Access.OPEN, Reach.GATEWAY, "allUsers may invoke it")}
+    provider.route_map = RouteMap((Route("edge", "api-backend", "waf", "", api),))
+    assert service.doors("s1", "1h").changes == ()
+    provider.route_map = RouteMap((Route("edge", "api-backend", "", "Identity-Aware Proxy", api),))
+    clock.tick(minutes=11)
+    changes = service.doors("s1", "1h").changes
+    # the route lost its policy; the door behind it now has a sign-in in front
+    assert [(item.entrance.kind, item.shift, item.level) for item in changes] == [
+        ("route", "opened", Level.WATCH),
+        ("door", "closed", Level.INFO),
+    ]
+    (standing,) = [item for item in service.standing() if item.source_id == "s1"]
+    assert (standing.watches, [item.entrance.name for item in standing.exposure]) == (1, ["api-backend"])
+
+
+def test_routes_that_could_not_be_read_say_nothing_about_what_changed(world):
+    provider, clock, service = world
+    api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    provider.surfaces = [traffic_of(ok=[5])]
+    provider.door_of = {"api": Door(api, Access.OPEN, Reach.GATEWAY, "allUsers may invoke it")}
+    provider.route_map = RouteMap((Route("edge", "api-backend", "waf", "Identity-Aware Proxy", api),))
+    service.doors("s1", "1h")
+    provider.route_map = RouteMap(
+        unread={"": "No permission to read the load balancers of project 'proj-x'."}
+    )
+    clock.tick(minutes=11)
+    assert service.doors("s1", "1h").changes == ()
+
+
+def test_the_baselines_of_a_deleted_source_are_dropped(world):
+    provider, _, service = world
+    provider.surfaces = [traffic_of(ok=[5])]
+    provider.door_of = {"api": Door(Surface(SurfaceRole.SERVICE, "cloud_run", "api"), Access.OPEN)}
+    service.doors("s1", "1h")
+    service.doors("s2", "1h")
+    assert {item.source_id for item in service._baselines.items.values()} == {"s1", "s2"}
+    service._sources.items.pop("s2")
+    service.standing()
+    assert {item.source_id for item in service._baselines.items.values()} == {"s1"}
+
+
 def test_expired_readings_are_dropped_once_many_addresses_were_looked_up(world):
     _, clock, service = world
     for index in range(200):
@@ -359,7 +442,7 @@ def test_unknown_sources_and_windows_are_refused(world):
 
 
 def test_a_kind_without_a_shield_is_refused_and_left_out_of_standing():
-    service = ShieldService({}, InMemorySourceRepository([SOURCE]))
+    service = ShieldService({}, InMemorySourceRepository([SOURCE]), InMemoryBaselineRepository())
     with pytest.raises(ValidationError, match="cannot read"):
         service.overview("s1", "1h")
     assert service.standing() == []

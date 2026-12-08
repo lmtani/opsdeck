@@ -97,3 +97,18 @@ settings = Table(
     Column("value", Text, nullable=False),
     **_MYSQL,
 )
+
+# what each door and route of a source let in when the user last accepted it,
+# and what it lets in now (the facts as JSON objects, "null" = not there)
+shield_baselines = Table(
+    "shield_baselines",
+    metadata,
+    _id(),  # a digest of the source and the entrance's key
+    Column("source_id", CHAR(32), nullable=False),
+    Column("entrance", Text, nullable=False),
+    Column("accepted", Text, nullable=False),
+    _text("accepted_at", 48),
+    Column("current", Text, nullable=False),
+    _text("noticed_at", 48),
+    **_MYSQL,
+)

@@ -282,6 +282,15 @@ def create_app(services: Services, web_dir: Path, images_dir: Path) -> FastAPI:
         service's door and the routes through the gateways."""
         return schemas.EntrancesOut.model_validate(services.shield.doors(source_id, window))
 
+    @app.post("/api/shield/sources/{source_id}/exposure/accept", response_model=schemas.ExposureOut)
+    def shield_accept(source_id: str, body: schemas.AcceptIn):
+        """Takes what the named doors and routes let in now as accepted;
+        answers the changes still waiting."""
+        changes = services.shield.accept(source_id, body.keys)
+        return schemas.ExposureOut(
+            changes=[schemas.ExposureChangeOut.model_validate(item) for item in changes]
+        )
+
     @app.get("/api/shield/sources/{source_id}/direct", response_model=schemas.DirectDigestOut)
     def shield_direct(source_id: str, window: ShieldWindow = ShieldWindow.H6):
         """What reached the source's services by their own address, past the gateways."""
