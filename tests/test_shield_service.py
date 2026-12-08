@@ -21,10 +21,12 @@ from opsdeck.domain.shield import (
     Route,
     RouteMap,
     ShieldWindow,
+    SignalKind,
     Store,
     Stores,
     Surface,
     SurfaceRole,
+    Verdict,
 )
 from tests.fakes import (
     FakeShieldProvider,
@@ -87,6 +89,23 @@ def test_signals_come_from_every_surface_the_most_urgent_first(world):
         ("probed", Level.WATCH),
     ]
     assert len(overview.surfaces) == 3
+
+
+def test_the_overview_says_how_every_surface_was_judged_quiet_ones_included(world):
+    provider, _, service = world
+    usual = {"ok": [5000] * 7, "client_error": [20] * 7}
+    provider.surfaces = [
+        traffic_of("quiet", ok=[5000], client_error=[25], usual=usual),
+        traffic_of("hammered", ok=[5000], client_error=[900], usual=usual),
+    ]
+    overview = service.overview("s1", ShieldWindow.H1)
+    verdicts = {
+        surface.name: {judgement.kind: judgement.verdict for judgement in judged}
+        for surface, judged in overview.judged.items()
+    }
+    assert verdicts["quiet"][SignalKind.CLIENT_ERRORS] is Verdict.FEW
+    assert verdicts["hammered"][SignalKind.CLIENT_ERRORS] is Verdict.FLAGGED
+    assert set(verdicts["hammered"]) == {SignalKind.CLIENT_ERRORS, SignalKind.TRAFFIC}
 
 
 def test_a_signal_links_to_what_its_surface_logged_over_its_stretch(world):

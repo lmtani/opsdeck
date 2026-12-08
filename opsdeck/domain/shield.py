@@ -158,11 +158,14 @@ class SurfaceTraffic:
     """A surface over a frame. `series` holds one value per bucket, oldest
     first, for each measure the surface has; `usual` holds, per measure, what
     the whole window came to in each earlier season, the latest first (empty
-    when the provider has no history)."""
+    when the provider has no history), and `ages` how many seasons ago each of
+    them was, the same for every measure (empty = not told): a season the
+    surface did not exist in is left out, so the n-th is not always n ago."""
 
     surface: Surface
     series: Mapping[Measure, tuple[float, ...]]
     usual: Mapping[Measure, tuple[float, ...]]
+    ages: tuple[int, ...] = ()
 
     def total(self, measure: Measure) -> float:
         return summed(measure, self.series.get(measure, ()))
@@ -391,7 +394,7 @@ class Signal:
     level: Level
     observed: float
     usual: float  # the median of the earlier seasons
-    peak: float  # the highest of the earlier seasons
+    reference: float  # the high the earlier seasons reach as a pattern (`shield_rules.reference`)
     since: int | None = None
     until: int | None = None
     ongoing: bool = False
@@ -409,15 +412,52 @@ class Signal:
         return frame.at(self.since), end
 
 
+class Verdict(StrEnum):
+    """Why a measure stands out, or why not."""
+
+    FLAGGED = "flagged"  # past the marks: a signal
+    NEW = "new"  # too few earlier seasons to tell what is usual
+    FEW = "few"  # under the floor: too little to be news
+    USUAL = "usual"  # within a few times its median
+    SEEN = "seen"  # the earlier seasons reached this high as a pattern
+
+
+@dataclass(frozen=True)
+class Judgement:
+    """How one kind of signal was judged on one surface, so that a quiet
+    measure can say why it is quiet. `history` holds what the earlier seasons
+    came to and `ages` how many seasons ago each was, the latest first, as in
+    SurfaceTraffic. `reference` is the high they reach as a pattern, set by
+    the season `reference_ago` (None = no season, or unknown ages), and
+    `set_aside` names the seasons that went past it once, read as incidents
+    rather than as usual. `watch_at` and `alert_at` are what the window has to
+    come to for each level; all three are None while the seasons are too few."""
+
+    kind: SignalKind
+    verdict: Verdict
+    observed: float
+    history: tuple[float, ...] = ()
+    ages: tuple[int, ...] = ()
+    usual: float | None = None
+    reference: float | None = None
+    reference_ago: int | None = None
+    set_aside: tuple[int, ...] = ()
+    watch_at: float | None = None
+    alert_at: float | None = None
+    level: Level | None = None
+
+
 @dataclass(frozen=True)
 class ShieldOverview:
-    """A source's surfaces over a frame and what stands out on them."""
+    """A source's surfaces over a frame, what stands out on them and, per
+    surface, how each of its measures was judged."""
 
     source: LogSource
     frame: ShieldFrame
     surfaces: tuple[SurfaceTraffic, ...]
     signals: tuple[Signal, ...]
     read_at: datetime
+    judged: Mapping[Surface, tuple[Judgement, ...]] = field(default_factory=dict)
 
 
 class ChangeKind(StrEnum):

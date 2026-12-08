@@ -6,6 +6,7 @@ declared here, and the models with a shape of their own (events, activity,
 contributions) are built explicitly.
 """
 
+from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import date, datetime
 from typing import Any
@@ -32,6 +33,7 @@ from opsdeck.domain.settings import EVERY_CHOICES
 from opsdeck.domain.shield import (
     Access,
     ChangeKind,
+    Judgement,
     Level,
     Measure,
     Reach,
@@ -41,6 +43,7 @@ from opsdeck.domain.shield import (
     SignalKind,
     SurfaceRole,
     SurfaceTraffic,
+    Verdict,
 )
 from opsdeck.domain.shield_exposure import EntranceKind, Shift
 from opsdeck.domain.shield_rules import AddressTrail, Pattern
@@ -664,21 +667,43 @@ class SurfaceOut(BaseModel):
     scope: str = ""  # where it lives, when not in the source's own place (another project)
 
 
+class JudgementOut(BaseModel):
+    """How one kind of signal was judged on a surface: why it stands out or
+    stays quiet, and against what."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    kind: SignalKind
+    verdict: Verdict
+    observed: float
+    history: list[float]  # what each earlier season came to, the latest first
+    ages: list[int]  # how many seasons ago each was; empty = not told
+    usual: float | None  # the median of the history; null = too few seasons
+    reference: float | None  # the high the seasons reach as a pattern
+    reference_ago: int | None  # the season that set it
+    set_aside: list[int]  # the seasons above it, read as incidents
+    watch_at: float | None  # what the window has to come to for each level
+    alert_at: float | None
+    level: Level | None
+
+
 class SurfaceTrafficOut(BaseModel):
     surface: SurfaceOut
     series: dict[Measure, list[float]]  # one value per bucket, oldest first
     totals: dict[Measure, float]  # the window's total, or the peak of a level
     usual: dict[Measure, float | None]  # the median of the earlier seasons; null = too few to tell
     requests: float
+    judged: list[JudgementOut] = []
 
     @classmethod
-    def from_entity(cls, traffic: SurfaceTraffic) -> "SurfaceTrafficOut":
+    def from_entity(cls, traffic: SurfaceTraffic, judged: Sequence[Judgement] = ()) -> "SurfaceTrafficOut":
         return cls(
             surface=SurfaceOut.model_validate(traffic.surface),
             series={measure: list(values) for measure, values in traffic.series.items()},
             totals={measure: traffic.total(measure) for measure in traffic.series},
             usual={measure: traffic.usually(measure) for measure in traffic.series},
             requests=traffic.requests,
+            judged=[JudgementOut.model_validate(judgement) for judgement in judged],
         )
 
 
@@ -692,7 +717,7 @@ class SignalOut(BaseModel):
     level: Level
     observed: float
     usual: float  # the median of the earlier seasons
-    peak: float  # the highest of them
+    reference: float  # the high they reach as a pattern
     since: int | None = None  # the bucket of the window the stretch that stands out began in
     until: int | None = None  # the last bucket of that stretch
     ongoing: bool = False  # it reaches the end of the window
@@ -720,7 +745,10 @@ class ShieldOverviewOut(BaseModel):
             end=overview.frame.end,
             bucket_seconds=int(window.bucket.total_seconds()),
             season_seconds=int(window.season.total_seconds()),
-            surfaces=[SurfaceTrafficOut.from_entity(traffic) for traffic in overview.surfaces],
+            surfaces=[
+                SurfaceTrafficOut.from_entity(traffic, overview.judged.get(traffic.surface, ()))
+                for traffic in overview.surfaces
+            ],
             signals=[SignalOut.model_validate(signal) for signal in overview.signals],
             read_at=overview.read_at,
         )

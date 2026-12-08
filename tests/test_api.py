@@ -728,6 +728,24 @@ def test_shield_overview_draws_the_surfaces_and_flags_what_stands_out(world):
         ("client_errors", "alert", 720)
     ]
     assert body["signals"][0]["logs_url"] == "https://console.example/p/api/client_error"
+    assert (body["signals"][0]["usual"], body["signals"][0]["reference"]) == (20, 20)
+    judged = {item["kind"]: item for item in surface["judged"]}
+    assert set(judged) == {"client_errors", "traffic"}  # one per kind the surface has
+    assert judged["client_errors"] == {
+        "kind": "client_errors",
+        "verdict": "flagged",
+        "observed": 720,
+        "history": [20] * 7,
+        "ages": [1, 2, 3, 4, 5, 6, 7],
+        "usual": 20,
+        "reference": 20,
+        "reference_ago": 2,  # the second highest of seven equal seasons
+        "set_aside": [],
+        "watch_at": pytest.approx(73.48, abs=0.01),
+        "alert_at": 200,
+        "level": "alert",
+    }
+    assert judged["traffic"]["verdict"] == "usual"
 
 
 def test_shield_rejects_an_unknown_window_and_an_unknown_source(world):

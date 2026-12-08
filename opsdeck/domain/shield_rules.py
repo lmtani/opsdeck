@@ -3,7 +3,7 @@ like, which layer's record of a request counts, who is being refused the
 most, what one address did, what reaches the services past the gateways,
 what is behind one surface's requests and who reads the stores.
 No I/O; every threshold is a constant below, so a signal can always be
-explained ("4xx: 1,204 against a usual 190, the week's highest 310").
+explained ("4xx: 1,204 against a usual 190, and the week reaches 310 now and then").
 """
 
 import re
@@ -22,6 +22,7 @@ from opsdeck.domain.shield import (
     DirectSample,
     Door,
     FailedLogin,
+    Judgement,
     Level,
     LoggedRequest,
     Measure,
@@ -37,15 +38,21 @@ from opsdeck.domain.shield import (
     Surface,
     SurfaceRole,
     SurfaceTraffic,
+    Verdict,
 )
 
 # ----- signals -----------------------------------------------------------------
 
 # A measure stands out when it is this many times its median AND this many
-# times the highest it reached in the earlier seasons: the first asks "is it
-# a lot more than usual", the second "has it been this high lately anyway".
+# times the high the earlier seasons reach as a pattern (`reference`): the
+# first asks "is it a lot more than usual", the second "does it get this high
+# now and then anyway".
 WATCH = (3.0, 1.5)
 ALERT = (10.0, 3.0)
+
+# With seasons a day apart, the one this many seasons ago is the same weekday:
+# a weekly job comes once in seven seasons and is a pattern all the same.
+WEEKLY = 7
 
 # Below these, per hour of window, nothing is reported: three 404s against a
 # usual one is not news. Longer windows scale by the square root of their
@@ -80,6 +87,29 @@ def floor(kind: SignalKind, window: ShieldWindow) -> float:
     return FLOOR_PER_HOUR[kind] * hours**0.5
 
 
+def reference(
+    history: Sequence[float], ages: Sequence[int], window: ShieldWindow
+) -> tuple[float, int | None, tuple[int, ...]]:
+    """The high the earlier seasons reach as a pattern, the season that set it
+    and the seasons set aside above it. A level reached in one season only is
+    an incident, often the very one still going, and must not hide the next:
+    the second highest season counts, or, with seasons a day apart, the one a
+    week ago when it is higher, since a weekly job comes once in seven days.
+    `ages` (seasons ago, as in SurfaceTraffic) may be empty: the ages of the
+    seasons are then not told and no weekday is known."""
+    if not history:
+        return 0.0, None, ()
+    known = len(ages) == len(history)
+    seasons = list(zip(ages if known else [None] * len(history), history, strict=True))
+    ranked = sorted(seasons, key=lambda season: -season[1])  # stable: the latest first among equals
+    candidates = [ranked[1] if len(ranked) > 1 else (None, 0.0)]
+    if known and window.season == timedelta(days=1):
+        candidates += [season for season in seasons if season[0] == WEEKLY]
+    ago, value = max(candidates, key=lambda season: season[1])
+    set_aside = tuple(age for age, high in seasons if high > value and age is not None)
+    return value, ago, set_aside
+
+
 def _reading(traffic: SurfaceTraffic, kind: SignalKind) -> tuple[float, tuple[float, ...]] | None:
     """What was observed and what the earlier seasons came to, for a kind the
     surface has; TRAFFIC adds up every request measure, season by season."""
@@ -97,30 +127,76 @@ def _reading(traffic: SurfaceTraffic, kind: SignalKind) -> tuple[float, tuple[fl
     return traffic.total(measure), tuple(traffic.usual.get(measure, ()))
 
 
-def _level(observed: float, usual: float, peak: float) -> Level | None:
-    for level, (over_usual, over_peak) in ((Level.ALERT, ALERT), (Level.WATCH, WATCH)):
-        if observed >= max(usual, 1.0) * over_usual and observed >= peak * over_peak:
-            return level
-    return None
+def _mark(
+    kind: SignalKind, window: ShieldWindow, usual: float, high: float, over: tuple[float, float]
+) -> float:
+    """What the window has to come to for one level: past the floor, the
+    usual and the reference, each times the level's factor."""
+    over_usual, over_reference = over
+    return max(floor(kind, window), max(usual, 1.0) * over_usual, high * over_reference)
 
 
-def signals(traffic: SurfaceTraffic, window: ShieldWindow) -> list[Signal]:
-    """What stands out on one surface, the most serious first. Without enough
-    earlier seasons there is nothing to compare with, so nothing is said."""
-    found = []
+def judge(traffic: SurfaceTraffic, window: ShieldWindow) -> list[Judgement]:
+    """How each kind of signal the surface has was judged: what it came to,
+    against what, and why it stands out or stays quiet."""
+    judged = []
     for kind in SignalKind:
         reading = _reading(traffic, kind)
         if reading is None:
             continue
         observed, history = reading
-        if len(history) < MIN_SEASONS or observed < floor(kind, window):
+        ages = traffic.ages if len(traffic.ages) == len(history) else ()
+        if len(history) < MIN_SEASONS:
+            judged.append(Judgement(kind, Verdict.NEW, observed, history, ages))
             continue
-        usual, peak = median(history), max(history)
-        level = _level(observed, usual, peak)
+        usual = median(history)
+        high, ago, set_aside = reference(history, ages, window)
+        watch_at = _mark(kind, window, usual, high, WATCH)
+        alert_at = _mark(kind, window, usual, high, ALERT)
+        level = Level.ALERT if observed >= alert_at else Level.WATCH if observed >= watch_at else None
         if level is not None:
-            hot = stretch(_buckets(traffic, kind), usual, kind is SignalKind.CONNECTIONS)
-            found.append(Signal(traffic.surface, kind, level, observed, usual, peak, *(hot or ())))
+            verdict = Verdict.FLAGGED
+        elif observed < floor(kind, window):
+            verdict = Verdict.FEW
+        elif observed < max(usual, 1.0) * WATCH[0]:
+            verdict = Verdict.USUAL
+        else:
+            verdict = Verdict.SEEN
+        judged.append(
+            Judgement(
+                kind, verdict, observed, history, ages, usual, high, ago, set_aside, watch_at, alert_at, level
+            )
+        )
+    return judged
+
+
+def flagged(traffic: SurfaceTraffic, judged: Iterable[Judgement]) -> list[Signal]:
+    """The signals among a surface's judgements, the most serious first, each
+    with the stretch it stands out in."""
+    found = []
+    for judgement in judged:
+        if judgement.level is None or judgement.usual is None or judgement.reference is None:
+            continue
+        kind = judgement.kind
+        hot = stretch(_buckets(traffic, kind), judgement.usual, kind is SignalKind.CONNECTIONS)
+        found.append(
+            Signal(
+                traffic.surface,
+                kind,
+                judgement.level,
+                judgement.observed,
+                judgement.usual,
+                judgement.reference,
+                *(hot or ()),
+            )
+        )
     return sorted(found, key=lambda signal: -signal.level.rank)
+
+
+def signals(traffic: SurfaceTraffic, window: ShieldWindow) -> list[Signal]:
+    """What stands out on one surface, the most serious first. Without enough
+    earlier seasons there is nothing to compare with, so nothing is said."""
+    return flagged(traffic, judge(traffic, window))
 
 
 # A bucket belongs to the stretch that stands out when it holds this many

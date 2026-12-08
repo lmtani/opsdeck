@@ -129,7 +129,7 @@ class GcpShieldProvider(ShieldProvider):
             SurfaceTraffic(
                 surface,
                 {measure: tuple(values) for measure, values in measures.items()},
-                _history(usual.seasons.get(surface, {}), measures),
+                *_history(usual.seasons.get(surface, {}), measures),
             )
             for surface, measures in sorted(series.items(), key=lambda pair: _order(pair[0]))
         ]
@@ -373,13 +373,19 @@ def _scope(series: dict, project: str) -> str:
     return owner if owner and owner != project and not project.isdigit() else ""
 
 
-def _history(seasons: dict[Measure, dict[int, float]], measures) -> dict[Measure, tuple[float, ...]]:
+def _history(
+    seasons: dict[Measure, dict[int, float]], measures
+) -> tuple[dict[Measure, tuple[float, ...]], tuple[int, ...]]:
     """Per measure, the earlier seasons the surface existed in, the latest
-    first. A season counts when any measure reported in it: a service that
-    answered requests but refused none had zero refused, while one that did
-    not exist yet says nothing about what is usual."""
-    present = sorted({ago for values in seasons.values() for ago in values})
-    return {measure: tuple(seasons.get(measure, {}).get(ago, 0.0) for ago in present) for measure in measures}
+    first, and how many seasons ago each was. A season counts when any
+    measure reported in it: a service that answered requests but refused none
+    had zero refused, while one that did not exist yet says nothing about what
+    is usual."""
+    present = tuple(sorted({ago for values in seasons.values() for ago in values}))
+    history = {
+        measure: tuple(seasons.get(measure, {}).get(ago, 0.0) for ago in present) for measure in measures
+    }
+    return history, present
 
 
 _ROLE_ORDER = {role: index for index, role in enumerate(("protection", "gateway", "service", "database"))}
