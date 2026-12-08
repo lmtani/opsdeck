@@ -37,3 +37,11 @@ export const personIcon = (size = 13) =>
 
 export const gateIcon = (size = 13) =>
   svg(size, '<path d="M3 12h11"/><path d="m10.5 8 4 4-4 4"/><path d="M19.5 4v16"/>');
+
+// A workload's own account (who reads the Shield's buckets).
+export const serviceIcon = (size = 13) =>
+  svg(
+    size,
+    '<rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="13" width="16" height="7" rx="1.5"/>' +
+      '<path d="M8 7.5h.01"/><path d="M8 16.5h.01"/>'
+  );

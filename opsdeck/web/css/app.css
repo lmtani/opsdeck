@@ -2972,6 +2972,16 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .sh-store-cautions { margin: 4px 0 0; padding: 0; list-style: none; }
 .sh-store-cautions li { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 8px; padding: 2px 0; }
 .sh-store-cautions b { font: 500 12px var(--font-mono); color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
+/* who reads the buckets: one line per account, drawn like a bucket's */
+.sh-store-sum.is-reading { animation: skel-breathe 1.6s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .sh-store-sum.is-reading { animation: none; } }
+.sh-reader .sh-store-name.is-nobody { font-family: var(--font-body); font-style: italic; color: var(--text-dim); }
+.sh-reader .sh-store-name.is-nobody.is-exposed { color: var(--warn); }
+.sh-reader .sh-store-main > .sh-door { color: var(--text-dim); }
+.sh-reader .sh-store-main > .sh-door.is-watch { color: var(--warn); }
+.sh-reader-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 14px; margin: 10px 0 0; font-size: 12px; }
+.sh-reader-facts dt { color: var(--text-dim); }
+.sh-reader-facts dd { margin: 0; font: 11.5px/1.5 var(--font-mono); overflow-wrap: anywhere; }
 
 /* a door or a route that lets more in than the user accepted */
 .sh-expo { --k: initial; margin: 4px 0 14px; padding: 12px 14px 8px; border: 1px solid var(--border); border-left: 3px solid var(--k, var(--border-strong)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--k, var(--text-dim)) 5%, transparent); }
@@ -3011,7 +3021,7 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
   .sh-signal-where { grid-column: 3; text-align: left; }
   .sh-shift, .sh-shift.is-bare { grid-template-columns: 12px minmax(0, 1fr) auto; }
   .sh-store-main { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
-  .sh-store-where { display: none; }
+  .sh-store-where, .sh-reader .sh-store-size { display: none; }
   .sh-store-chips { grid-column: 1 / -1; }
   .sh-shift-what { grid-column: 2 / -1; grid-row: 2; }
   .sh-shift.is-bare .sh-shift-what { grid-column: 2; grid-row: 1; }

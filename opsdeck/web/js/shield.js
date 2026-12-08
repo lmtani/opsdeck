@@ -1,11 +1,12 @@
 // Shield view: what faces the internet in each log source's project, drawn
 // outside-in (protection, gateways, services, databases), with what stands
-// out against the usual, the changes to access and defenses, and who is
-// being refused. The backend decides what a signal is; this module draws.
+// out against the usual, the changes to access and defenses, who is being
+// refused and who reads the files of its buckets. The backend decides what a
+// signal is; this module draws.
 
 import { api } from "./api.js";
 import { setBadgeCount } from "./badge.js";
-import { bellIcon, gateIcon, globeIcon, keyIcon, personIcon } from "./icons.js";
+import { bellIcon, gateIcon, globeIcon, keyIcon, personIcon, serviceIcon } from "./icons.js";
 import { createNotifier, notificationsBlocked, notificationsSupported } from "./notifications.js";
 import { createPoller } from "./poller.js";
 import { createAddressPanel } from "./shield-address.js";
@@ -33,6 +34,7 @@ const MODES = [
 const STALE_MS = 60_000; // the backend keeps a reading this long
 const CHANGES_SHOWN = 8;
 const STORES_SHOWN = 8; // buckets listed before "show all": the open ones and the largest come first
+const READERS_SHOWN = 8; // readers listed before "show all": the ones worth a look come first
 
 const WINDOWS = [
   { key: "1h", label: "1 h", words: "the last hour", same: "the same hour", explorer: "PT1H" },
@@ -705,8 +707,12 @@ const CONNECTS = {
   internal: "on the private network only",
 };
 
-const entranceWords = (entrance) =>
-  entrance.surface ? surfaceWords(entrance.surface) : `${entrance.gateway} › ${entrance.name}`;
+function entranceWords(entrance) {
+  if (entrance.kind === "reader") return readerName(entrance.name);
+  return entrance.surface
+    ? surfaceWords(entrance.surface)
+    : `${entrance.gateway} › ${entrance.name}`;
+}
 
 // One fact that changed, in words. Plain text: whoever puts it in the page escapes it.
 function driftWords(change, drift) {
@@ -738,6 +744,10 @@ function driftWords(change, drift) {
   if (fact === "cautions") {
     return shift === "opened" ? items.join(" ") : `no longer so: ${items.join(" ")}`;
   }
+  if (fact === "keys") {
+    return `now signs in with ${plural(items.length, "key", "keys")} it did not use before: ${listed}`;
+  }
+  if (fact === "kind") return `now reads as ${READER_KINDS[after]?.word || after}`;
   if (fact === "policy") {
     if (shift === "opened") return `no policy judges it anymore (it was ${before})`;
     if (shift === "closed") return `${after} now judges it`;
@@ -759,6 +769,11 @@ function changeWords(change) {
   const { entrance, facts } = change;
   const storage = entrance.surface?.role === "storage";
   if (change.gone) return [storage ? "this bucket is gone" : "this way in is gone"];
+  if (change.appeared && entrance.kind === "reader") {
+    if (facts.kind === "anonymous") return ["files were read by someone who did not sign in"];
+    const keys = facts.keys?.length ? `, with ${plural(facts.keys.length, "key", "keys")}` : "";
+    return [`a new reader of the files (${READER_KINDS[facts.kind]?.word || facts.kind}${keys})`];
+  }
   if (change.appeared && entrance.kind === "door") {
     const open = facts.access === "open";
     if (storage) return [open ? "a new bucket, readable by anyone" : "a new bucket"];
@@ -779,9 +794,12 @@ function changeWords(change) {
 }
 
 // The key of the row a change belongs to, "" when this window shows none:
-// a door's own surface, a route's load balancer.
+// a door's own surface, a route's load balancer, a reader's line.
 function changeRow(state, change) {
   const { entrance } = change;
+  if (entrance.kind === "reader") {
+    return readersOf(state).some((reader) => reader.name === entrance.name) ? change.key : "";
+  }
   if (entrance.surface?.role === "storage") {
     const key = surfaceKey(entrance.surface);
     return storesOf(state).some((item) => surfaceKey(item.door.surface) === key) ? key : "";
@@ -804,6 +822,11 @@ function shiftsOf(state, surface) {
   return (state.exposure || []).filter((change) => changeRow(state, change) === key);
 }
 const openings = (state) => (state.exposure || []).filter((change) => change.level !== "info");
+// What an opening is, in the word "Standing out" shows for it.
+function shiftWord(change) {
+  if (change.entrance.kind !== "reader") return "opened";
+  return change.appeared ? "new reader" : "new key";
+}
 const shiftLevel = (state, surface) =>
   shiftsOf(state, surface).find((change) => change.level !== "info")?.level || "";
 
@@ -1527,8 +1550,238 @@ function storesSaid(state) {
   return lines.join("");
 }
 
-// Under the databases: every bucket of the project, whatever its traffic.
+// ----- who reads the files (state.readers) ---------------------------------------------
+
+const readersOf = (state) => state.readers?.readers || [];
+const readerKey = (name) => `reader|||${name}`; // the backend's key of its baseline
+const readerName = (name) => name || "nobody signed in";
+const READER_KINDS = {
+  person: { icon: personIcon, word: "person", title: "Someone's own account" },
+  service: {
+    icon: serviceIcon,
+    word: "service",
+    title: "A workload's account",
+    text: "A service account: a job, a function or a machine reading as itself.",
+  },
+  federated: {
+    icon: keyIcon,
+    word: "federated",
+    title: "An identity from outside Google Cloud",
+    text: "Let in through workload or workforce identity federation.",
+  },
+  anonymous: {
+    icon: globeIcon,
+    word: "anyone",
+    title: "Nobody signed in",
+    text: "A file that answers someone who did not sign in can be read by anyone who knows its name.",
+  },
+};
+
+// The changes waiting on one reader, the most urgent first.
+const readerShifts = (state, name) =>
+  (state.exposure || []).filter(
+    (change) => change.entrance.kind === "reader" && change.entrance.name === name
+  );
+
+// The readers listed before "show all": the first ones, plus any that is new or open.
+function readersShown(state) {
+  const all = readersOf(state);
+  if (state.readersAll) return all;
+  return all.filter(
+    (reader, index) =>
+      index < READERS_SHOWN ||
+      readerShifts(state, reader.name).length ||
+      state.readerOpen?.has(readerKey(reader.name))
+  );
+}
+
+const STORES_NAMED = 2;
+function storesWords(reader) {
+  const names = reader.stores.slice(0, STORES_NAMED).map(([name]) => name);
+  const more = reader.stores.length - names.length;
+  return `${names.join(", ")}${more > 0 ? ` +${more}` : ""}`;
+}
+
+function readerChips(state, reader) {
+  const chips = [];
+  const place = sources.find((source) => projects.get(source.id) === state)?.config?.project || "";
+  if (reader.home && reader.home !== place) {
+    chips.push(
+      `<span class="sh-door is-exposed" data-hint="An account of another project" ` +
+        `data-hint-sub="${escapeHtml(`It belongs to ${reader.home}: a workload there reads these files, with whatever that project's people can make it do.`)}">from ${escapeHtml(reader.home)}</span>`
+    );
+  }
+  const reads = reader.answered
+    ? `${plural(reader.answered, "read", "reads")}${reader.stores.length ? ` in ${storesWords(reader)}` : ""}`
+    : "nothing read";
+  chips.push(`<span>${escapeHtml(reads)}</span>`);
+  if (reader.keys.length) {
+    chips.push(
+      '<span class="sh-door is-exposed" data-hint="Signs in with a key" ' +
+        `data-hint-sub="${escapeHtml(`A key is a password that does not expire: whoever holds a copy reads as this account, from anywhere. ${plural(reader.keys.length, "key", "keys")}: ${reader.keys.join(", ")}.`)}">` +
+        `${keyIcon(12)}${reader.keys.length > 1 ? `${reader.keys.length} keys` : "key"}</span>`
+    );
+  }
+  if (reader.refused) {
+    chips.push(
+      `<span class="sh-door" data-hint="Refused" data-hint-sub="Reads the bucket refused: no permission, or no such file.">${escapeHtml(plural(reader.refused, "refused", "refused"))}</span>`
+    );
+  }
+  const mine = readerShifts(state, reader.name).filter((change) => change.level !== "info");
+  if (mine.length) {
+    chips.push(
+      `<span class="sh-shift-chip is-${mine[0].level}" data-hint="Not among the readers you accepted" ` +
+        `data-hint-sub="${escapeHtml(mine.map((change) => changeWords(change).join("; ")).join(" · "))}">` +
+        `${LEVEL_MARK[mine[0].level]} ${shiftWord(mine[0])}</span>`
+    );
+  }
+  return chips.join("");
+}
+
+const pairsText = (items) => items.map(([name, times]) => `${name} ${count(times)}`).join(" · ");
+
+function readerDetail(state, reader) {
+  const kind = READER_KINDS[reader.kind] || {
+    icon: personIcon,
+    word: reader.kind,
+    title: reader.kind,
+  };
+  const span =
+    reader.first === reader.last
+      ? `at ${stamp(new Date(reader.last))}`
+      : `between ${stamp(new Date(reader.first))} and ${stamp(new Date(reader.last))}`;
+  const did = reader.answered
+    ? `Read ${plural(reader.items, "file", "files")} (${plural(reader.answered, "read", "reads")}) ${span}.`
+    : `Read nothing ${span}.`;
+  const refused = reader.refused
+    ? ` ${plural(reader.refused, "read was", "reads were")} refused.`
+    : "";
+  const lines = [];
+  if (reader.stores.length) lines.push(["Buckets", pairsText(reader.stores)]);
+  if (reader.folders.length) lines.push(["Folders read most", pairsText(reader.folders)]);
+  if (reader.addresses.length) {
+    const more = reader.distinct_addresses - reader.addresses.length;
+    lines.push([
+      "From",
+      `${pairsText(reader.addresses)}${more > 0 ? ` and ${plural(more, "more address", "more addresses")}` : ""}`,
+    ]);
+  }
+  if (reader.agents.length) lines.push(["With", pairsText(reader.agents)]);
+  if (reader.keys.length) lines.push(["Keys", reader.keys.join(", ")]);
+  const mine = readerShifts(state, reader.name);
+  return (
+    '<div class="sh-store-detail">' +
+    `<p class="sh-door-line${reader.kind === "anonymous" ? " is-exposed" : ""}">${kind.icon(14)}<b>${escapeHtml(kind.title)}</b></p>` +
+    `${kind.text ? `<p class="sh-note">${escapeHtml(kind.text)}</p>` : ""}` +
+    `<p class="sh-note">${escapeHtml(did + refused)}</p>` +
+    (lines.length
+      ? `<dl class="sh-reader-facts">${lines.map(([term, text]) => `<dt>${escapeHtml(term)}</dt><dd>${escapeHtml(text)}</dd>`).join("")}</dl>`
+      : "") +
+    (mine.length
+      ? `<div class="sh-expo is-inline${mine[0].level === "info" ? "" : ` is-${mine[0].level}`}"><h4>Not among the readers you accepted</h4>` +
+        `<ul class="sh-shift-list">${mine.map((change) => shiftLine(state, change, { named: false })).join("")}</ul></div>`
+      : "") +
+    "</div>"
+  );
+}
+
+function readerHtml(state, reader) {
+  const key = readerKey(reader.name);
+  const open = Boolean(state.readerOpen?.has(key));
+  const kind = READER_KINDS[reader.kind] || {
+    icon: personIcon,
+    word: reader.kind,
+    title: reader.kind,
+  };
+  const exposed = reader.kind === "anonymous" && reader.answered > 0;
+  const level =
+    readerShifts(state, reader.name).find((change) => change.level !== "info")?.level ||
+    (exposed ? "watch" : "");
+  return (
+    `<div class="sh-store sh-reader${open ? " is-open" : ""}${level ? ` is-${level}` : ""}" data-key="${escapeHtml(key)}">` +
+    `<button type="button" class="sh-store-main" data-act="reader" aria-expanded="${open}">` +
+    `<span class="sh-store-name${reader.name ? "" : ` is-nobody${exposed ? " is-exposed" : ""}`}" data-tip="${escapeHtml(readerName(reader.name))}">${escapeHtml(readerName(reader.name))}</span>` +
+    `<span class="sh-door${exposed ? " is-watch" : ""}" data-hint="${escapeHtml(kind.title)}"${kind.text ? ` data-hint-sub="${escapeHtml(kind.text)}"` : ""}>${kind.icon(12)}${escapeHtml(kind.word)}</span>` +
+    `<span class="sh-store-size" data-hint="Last read">${escapeHtml(stamp(new Date(reader.last)))}</span>` +
+    `<span class="sh-store-chips">${readerChips(state, reader)}</span>` +
+    "</button>" +
+    (open ? readerDetail(state, reader) : "") +
+    "</div>"
+  );
+}
+
+// Why the readers list is what it is: not logged, cut short, or some accounts left out.
+function readersSaid(found) {
+  const lines = [];
+  const anonymous = found.readers.find((reader) => reader.kind === "anonymous" && reader.answered);
+  if (anonymous) {
+    lines.push(
+      `<p class="sh-gap is-watch"><b>${plural(anonymous.answered, "file was", "files were")} read by someone who did not sign in</b>` +
+        `${anonymous.stores.length ? ` in ${escapeHtml(anonymous.stores.map(([name]) => name).join(", "))}` : ""}. ` +
+        "Whoever knows those names may read them again.</p>"
+    );
+  }
+  if (found.log.exempted.length) {
+    lines.push(
+      `<p class="sh-gap">Reads by ${escapeHtml(found.log.exempted.join(", "))} are never logged: ` +
+        "the project's audit settings exempt them, so they are not on this list.</p>"
+    );
+  }
+  return lines.join("");
+}
+
+// Under the buckets: who read their files over the window, and who is new.
+function readersHtml(state) {
+  const found = state.readers;
+  let body;
+  if (!found && state.readersProblem) {
+    body = `<p class="sh-problem">${messageHtml(state.readersProblem)}</p>`;
+  } else if (!found) {
+    body =
+      '<p class="sh-store-sum is-reading" data-hint="Reading who read the files" ' +
+      'data-hint-sub="The first reading of a project also meets everyone who read over the last week, so that they are not news: it can take a minute.">Reading who read the files…</p>';
+  } else if (found.problem) {
+    body = `<p class="sh-problem">${messageHtml(found.problem)}</p>`;
+  } else if (found.log.logged === false) {
+    body =
+      `<p class="sh-gap">${escapeHtml(found.log.detail)} ` +
+      `<a class="sh-store-link" href="${escapeHtml(found.log.url)}" target="_blank" rel="noopener">audit settings in the console ↗</a></p>`;
+  } else if (found.log.logged === null && !found.readers.length) {
+    body = `<p class="sh-gap">${messageHtml(found.log.detail)}</p>`;
+  } else if (!found.readers.length) {
+    body =
+      `<p class="sh-store-sum">Nobody read a file in ${escapeHtml(currentWindow().words)}.</p>` +
+      readersSaid(found);
+  } else {
+    const all = readersOf(state);
+    const shown = readersShown(state);
+    const accounts = all.filter((reader) => reader.answered).length;
+    const cut =
+      found.capped && found.since
+        ? ` · only the newest, back to ${stamp(new Date(found.since))}`
+        : "";
+    body =
+      `<p class="sh-store-sum" data-hint="Who read the buckets' files" data-hint-sub="Each read is one file read or one folder listed, as the Data Access audit log tells it. The accounts no one accepted yet are read apart, so a busy job does not hide them.">` +
+      `${plural(accounts, "reader", "readers")} · ${plural(found.answered, "read", "reads")} in ${escapeHtml(currentWindow().words)}${escapeHtml(cut)}</p>` +
+      readersSaid(found) +
+      `<div class="sh-store-list">${shown.map((reader) => readerHtml(state, reader)).join("")}</div>` +
+      (all.length > READERS_SHOWN
+        ? `<button type="button" class="sh-more" data-act="readers-all">${state.readersAll ? "Show fewer" : `Show all ${all.length}`}</button>`
+        : "");
+  }
+  const total = readersOf(state).filter((reader) => reader.answered).length;
+  return (
+    '<div class="sh-layer" data-role="readers"><h3 class="sh-layer-name">Readers' +
+    `${total ? `<span>${total}</span>` : ""}</h3><div class="sh-rows">${body}</div></div>`
+  );
+}
+
+// Under the databases: every bucket of the project, whatever its traffic, and who reads them.
 function storageHtml(state) {
+  return bucketsHtml(state) + readersHtml(state);
+}
+
+function bucketsHtml(state) {
   let body;
   if (state.stores?.problem || (!state.stores && state.storesProblem)) {
     body = `<p class="sh-problem">${messageHtml(state.stores?.problem || state.storesProblem)}</p>`;
@@ -1972,7 +2225,7 @@ function renderSignals() {
         change
           ? `<li><button type="button" class="sh-signal is-${change.level}" data-source="${escapeHtml(source.id)}" data-key="${escapeHtml(changeRow(project(source.id), change))}">` +
             `<span class="sh-level" aria-label="${change.level}">${LEVEL_MARK[change.level]}</span>` +
-            '<span class="sh-signal-times is-word">opened</span>' +
+            `<span class="sh-signal-times is-word">${shiftWord(change)}</span>` +
             `<span class="sh-signal-what">${escapeHtml(changeWords(change).join("; "))}` +
             `<span class="sh-signal-peak">noticed ${escapeHtml(stamp(new Date(change.noticed_at)))}</span></span>` +
             `<span class="sh-signal-where">${escapeHtml(source.name)} › ${escapeHtml(entranceWords(change.entrance))}</span>` +
@@ -2258,6 +2511,26 @@ async function loadStores(source, round) {
   renderProject(source);
 }
 
+// Who read the buckets over the window; the answer also carries the changes
+// still waiting, its new readers among them.
+async function loadReaders(source, round) {
+  const state = project(source.id);
+  const asked = windowKey;
+  try {
+    const found = await api.shieldReaders(source.id, asked);
+    if (round !== rounds || asked !== windowKey) return;
+    state.readers = found;
+    state.exposure = found.changes;
+    state.readersProblem = "";
+  } catch (error) {
+    if (round !== rounds) return;
+    state.readers = null;
+    state.readersProblem = error.message;
+  }
+  renderProject(source);
+  renderSignals();
+}
+
 async function loadRefused(source) {
   const state = project(source.id);
   const asked = windowKey;
@@ -2289,6 +2562,7 @@ async function refresh() {
       loadDirect(source, round),
       loadDoors(source, round),
       loadStores(source, round),
+      loadReaders(source, round),
     ])
   );
   if (round === rounds) setBusy(false);
@@ -2311,9 +2585,7 @@ function renderBadge() {
   badge.textContent = String(alerts || watches);
   badge.classList.toggle("is-warn", alerts === 0);
   const opened = standing.reduce((sum, item) => sum + item.exposure.length, 0);
-  const more = opened
-    ? `${plural(opened, "door or route", "doors or routes")} letting more in`
-    : "";
+  const more = opened ? `${plural(opened, "opening", "openings")} you have not accepted` : "";
   const above = total - opened;
   const traffic = above
     ? `${plural(above, "surface", "surfaces")} above the usual in the last hour`
@@ -2409,6 +2681,10 @@ function focusSurface(sourceId, key) {
     focusStore(source, key);
     return;
   }
+  if (key.startsWith("reader|")) {
+    focusReader(source, key);
+    return;
+  }
   project(sourceId).open.add(key);
   renderProject(source);
   lookIntoOpened(source, key);
@@ -2430,6 +2706,22 @@ function focusStore(source, key) {
   renderProject(source);
   const line = document.querySelector(
     `.sh-project[data-source="${CSS.escape(source.id)}"] .sh-store[data-key="${CSS.escape(key)}"]`
+  );
+  if (!line) return;
+  const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  line.scrollIntoView({ block: "center", behavior: calm ? "auto" : "smooth" });
+  line.classList.add("is-flash");
+  line.querySelector(".sh-store-main").focus({ preventScroll: true });
+}
+
+// A reader has no row either: its line among the readers opens.
+function focusReader(source, key) {
+  const state = project(source.id);
+  state.readerOpen ??= new Set();
+  state.readerOpen.add(key);
+  renderProject(source);
+  const line = document.querySelector(
+    `.sh-project[data-source="${CSS.escape(source.id)}"] .sh-reader[data-key="${CSS.escape(key)}"]`
   );
   if (!line) return;
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -2516,6 +2808,26 @@ function onProjectsClick(event) {
     renderProject(source);
     return;
   }
+  if (act === "reader") {
+    const state = project(source.id);
+    const { key } = event.target.closest("[data-key]").dataset;
+    state.readerOpen ??= new Set();
+    if (state.readerOpen.has(key)) state.readerOpen.delete(key);
+    else state.readerOpen.add(key);
+    renderProject(source);
+    document
+      .querySelector(
+        `.sh-project[data-source="${CSS.escape(source.id)}"] .sh-reader[data-key="${CSS.escape(key)}"] .sh-store-main`
+      )
+      ?.focus({ preventScroll: true });
+    return;
+  }
+  if (act === "readers-all") {
+    const state = project(source.id);
+    state.readersAll = !state.readersAll;
+    renderProject(source);
+    return;
+  }
   if (act === "accept") {
     acceptChanges(source, [event.target.closest("[data-change]").dataset.change]);
     return;
@@ -2573,6 +2885,7 @@ function chooseWindow(key) {
     const state = project(source.id);
     const again = Boolean(state.refused);
     state.direct = null;
+    state.readers = null;
     state.refused = null;
     state.refusedProblem = "";
     // the measures picked stay picked; their readings are of the other window
