@@ -122,6 +122,12 @@ def points(series: dict, end: datetime, period: timedelta) -> dict[int, float]:
     return found
 
 
+def values(series: dict) -> list[float]:
+    """Every value of a series, whenever it was written."""
+    found = (_number(point.get("value")) for point in series.get("points") or () if isinstance(point, dict))
+    return [value for value in found if value is not None]
+
+
 def _number(value) -> float | None:
     if not isinstance(value, dict):
         return None

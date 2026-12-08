@@ -100,6 +100,7 @@ class SurfaceRole(StrEnum):
     GATEWAY = "gateway"  # a load balancer in front of the services
     SERVICE = "service"  # something that answers requests
     DATABASE = "database"
+    STORAGE = "storage"  # where files are kept, read whole by name through the provider's API
 
 
 class Measure(StrEnum):
@@ -244,6 +245,36 @@ class Route:
     service: Surface | None = None  # None = it leads to something the shield draws no surface for
     hosts: tuple[str, ...] = ()  # the host names it answers for; () = any other
     scope: str = ""  # the place it lives in, like a surface's
+
+
+@dataclass(frozen=True)
+class Store:
+    """One place files are kept (a bucket), whatever its traffic: its door
+    (`access` open when anyone may read it, identity otherwise; it is reached
+    through the provider's API, so its `reach` is anywhere), where it is and
+    how much it holds (`size` in bytes, None = unknown)."""
+
+    door: Door
+    location: str = ""
+    size: float | None = None
+
+    @property
+    def surface(self) -> Surface:
+        return self.door.surface
+
+
+@dataclass(frozen=True)
+class Stores:
+    """Every store of a source's place, or why they could not be listed
+    (`problem`). The list is whole, unlike the surfaces, which only the ones
+    with traffic report: a store new in it is new, and one missing is gone."""
+
+    stores: tuple[Store, ...] = ()
+    problem: str = ""
+
+    @property
+    def listed(self) -> bool:
+        return not self.problem
 
 
 @dataclass(frozen=True)
@@ -461,6 +492,13 @@ class ShieldProvider(ABC):
         Door per surface, in the same order, with nothing set where it could
         not be read. What
         the gateways in front ask is not the provider's to say: the routes do."""
+
+    @abstractmethod
+    def stores(self, source: LogSource) -> Stores:
+        """Every store of the source's own place with its door, the ones that
+        stand open first. A store whose permissions cannot be read has a door
+        with no access, and `detail` says why; a list that cannot be read is
+        a `problem`, never an error."""
 
     @abstractmethod
     def routes(self, source: LogSource, surfaces: Sequence[Surface]) -> RouteMap:

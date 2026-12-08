@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from opsdeck.domain.common import utc_now
-from opsdeck.domain.errors import ValidationError
+from opsdeck.domain.errors import ShieldError, ValidationError
 from opsdeck.domain.logs import LogQuery, LogSource, TimeRange
 from opsdeck.domain.shield import (
     DirectSample,
@@ -28,13 +28,14 @@ from opsdeck.domain.shield import (
     ShieldFrame,
     ShieldProvider,
     ShieldWindow,
+    Stores,
     Surface,
     SurfaceTraffic,
 )
 from opsdeck.infrastructure.logs.gcp.expression import logs_explorer_url
 from opsdeck.infrastructure.shield.gcp.changes import changes_filter, parse_changes
-from opsdeck.infrastructure.shield.gcp.doors import ServiceAdminClient, read_doors
-from opsdeck.infrastructure.shield.gcp.metrics import MonitoringClient, label, points
+from opsdeck.infrastructure.shield.gcp.doors import ServiceAdminClient, read_doors, read_stores
+from opsdeck.infrastructure.shield.gcp.metrics import MonitoringClient, label, points, values
 from opsdeck.infrastructure.shield.gcp.platforms import PROBES, Probe
 from opsdeck.infrastructure.shield.gcp.refused import (
     address_filter,
@@ -50,6 +51,9 @@ from opsdeck.infrastructure.shield.gcp.refused import (
 from opsdeck.infrastructure.shield.gcp.routes import read_routes
 
 MAX_CHANGES = 300
+SIZE_METRIC = "storage.googleapis.com/storage/total_bytes"
+SIZE_GROUP = ("resource.label.bucket_name", "resource.label.project_id")
+SIZE_SPAN = timedelta(days=2)  # the metric is written about once a day
 MAX_LOGINS = 500
 
 type _Seasons = dict[Surface, dict[Measure, dict[int, float]]]  # value by how many seasons ago
@@ -225,6 +229,34 @@ class GcpShieldProvider(ShieldProvider):
         if self._admin is None:
             return [Door(surface) for surface in surfaces]
         return read_doors(self._admin, source.config["project"], surfaces, self._workers)
+
+    def stores(self, source: LogSource) -> Stores:
+        if self._admin is None:
+            return Stores()
+        project = source.config["project"]
+        return read_stores(self._admin, project, self._sizes(project))
+
+    def _sizes(self, project: str) -> dict[str, float]:
+        """What each bucket of the project holds, in bytes, by name: the
+        highest of the last two days, since the metric is written once a day.
+        Empty when the metrics cannot be read: the sizes only help to rank."""
+        end = utc_now().replace(second=0, microsecond=0)
+        try:
+            found = self._metrics.time_series(
+                project, SIZE_METRIC, SIZE_GROUP, end - SIZE_SPAN, end, SIZE_SPAN, peak=True
+            )
+        except ShieldError:
+            return {}
+        sizes: dict[str, float] = {}
+        for item in found:
+            name = label(item, "resource.label.bucket_name")
+            owner = label(item, "resource.label.project_id")
+            if not name or (owner and owner != project):
+                continue  # a metrics scope also answers for its other projects
+            written = values(item)
+            if written:
+                sizes[name] = sizes.get(name, 0.0) + max(written)
+        return sizes
 
     def routes(self, source: LogSource, surfaces: Sequence[Surface]) -> RouteMap:
         if self._admin is None:

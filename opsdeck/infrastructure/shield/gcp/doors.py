@@ -17,6 +17,14 @@ reached from the private network only; with one, the authorized networks say
 who may connect, and with none listed only the Cloud SQL connectors get
 through, which ask IAM first. Every connection still needs a database user.
 
+Cloud Storage (roles/iam.securityReviewer, which reads permissions and no
+data): every bucket of the project, whatever its traffic. One is open when its
+IAM policy grants anything to allUsers or allAuthenticatedUsers, or when its
+default object ACL makes new objects public, unless public access prevention
+is enforced on it, which keeps those grants from taking effect. Its settings
+say what else weakens it: no public access prevention on the bucket itself,
+access set object by object, nothing to bring a deleted object back.
+
 Nothing here knows what the application does with a request: an open service
 may well ask for a login of its own.
 """
@@ -25,13 +33,14 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 from opsdeck.domain.errors import ShieldError
-from opsdeck.domain.shield import Access, Door, Reach, Surface
+from opsdeck.domain.shield import Access, Door, Reach, Store, Stores, Surface, SurfaceRole
 from opsdeck.infrastructure.shield.gcp.rest import GoogleRestClient, error_message, json_object
 
 RUN = "https://run.googleapis.com"
 APP_ENGINE = "https://appengine.googleapis.com/v1"
 COMPUTE = "https://compute.googleapis.com/compute/v1"
 SQL = "https://sqladmin.googleapis.com/v1"
+STORAGE = "https://storage.googleapis.com/storage/v1"
 MAX_PAGES = 5
 IAP = "Identity-Aware Proxy"
 _PRODUCTS = {
@@ -39,7 +48,15 @@ _PRODUCTS = {
     "appengine": ("App Engine Admin API", "the App Engine services", "roles/appengine.appViewer"),
     "compute": ("Compute Engine API", "the load balancers", "roles/compute.viewer"),
     "sqladmin": ("Cloud SQL Admin API", "the Cloud SQL instances", "roles/cloudsql.viewer"),
+    "storage": ("Cloud Storage API", "the Cloud Storage buckets", "roles/iam.securityReviewer"),
 }
+MAX_POLICIES = 400  # bucket permissions read per project; the rest are left unread
+POLICY_WORKERS = 16  # one small read per bucket: many at once
+_BUCKET_FIELDS = (
+    "items(name,location,iamConfiguration,versioning/enabled,softDeletePolicy/retentionDurationSeconds,"
+    "defaultObjectAcl(entity)),nextPageToken"
+)
+PUBLIC = {"allUsers": "anyone", "allAuthenticatedUsers": "any Google account"}
 NETWORKS_NAMED = 8  # authorized networks spelled out in a door's detail
 EVERYONE = {"allUsers": "allUsers may invoke it", "allAuthenticatedUsers": "any Google account may invoke it"}
 _RUN_REACH = {
@@ -60,7 +77,7 @@ class ServiceAdminClient(GoogleRestClient):
     """The few reads of the Cloud Run, App Engine and Compute Engine APIs
     the doors and the routes need."""
 
-    name = "The Cloud Run, App Engine and Compute Engine APIs"
+    name = "The Google Cloud admin APIs"
     scopes = ("https://www.googleapis.com/auth/cloud-platform",)
 
     def run_services(self, project: str) -> list[dict]:
@@ -128,6 +145,34 @@ class ServiceAdminClient(GoogleRestClient):
             if not token:
                 break
         return found
+
+    def buckets(self, project: str) -> list[dict]:
+        """Every bucket of the project with the settings its door depends on.
+        The default object ACL is only sent to who may read permissions; an
+        account that may only list buckets gets them without it."""
+        url = f"{STORAGE}/b"
+        found: list[dict] = []
+        token = ""
+        projection = "full"
+        for _ in range(MAX_PAGES):
+            params = [("project", project), ("projection", projection), ("maxResults", 1000)]
+            params += [("fields", _BUCKET_FIELDS)] + ([("pageToken", token)] if token else [])
+            try:
+                page = self._read(url, params, project, "storage")
+            except ShieldError:
+                if projection != "full" or found:
+                    raise
+                projection = "noAcl"
+                continue
+            found += [item for item in page.get("items") or () if isinstance(item, dict)]
+            token = page.get("nextPageToken") or ""
+            if not token:
+                break
+        return found
+
+    def bucket_policy(self, project: str, bucket: str) -> dict:
+        url = f"{STORAGE}/b/{bucket}/iam"
+        return self._read(url, [("optionsRequestedPolicyVersion", 3)], project, "storage")
 
     def url_maps(self, project: str) -> list[dict]:
         """Every URL map of the project, global and regional: a load balancer
@@ -270,6 +315,105 @@ def sql_door(surface: Surface, instance: dict) -> Door:
         cautions.append("Deletion protection is off.")
     listed = tuple(value for value in values if value) if ip.get("ipv4Enabled") is True else ()
     return Door(surface, Access.IDENTITY, reach, detail, cautions=tuple(cautions), networks=listed)
+
+
+def _public_grants(policy: dict) -> list[str]:
+    """What a bucket's IAM policy grants to everyone, as "anyone: role"."""
+    bindings = [binding for binding in policy.get("bindings") or () if isinstance(binding, dict)]
+    return sorted(
+        {
+            f"{member} ({binding.get('role')})"
+            for binding in bindings
+            for member in binding.get("members") or ()
+            if member in PUBLIC
+        }
+    )
+
+
+def bucket_door(surface: Surface, bucket: dict, policy: dict | None, problem: str = "") -> Door:
+    """A Cloud Storage bucket's door. `policy` is its IAM policy; None with
+    `problem` when it could not be read, and then the settings still say what
+    weakens it. Buckets are reached through the Storage API, so from anywhere."""
+    iam = _get(bucket, "iamConfiguration") or {}
+    uniform = _get(iam, "uniformBucketLevelAccess", "enabled") is True
+    prevented = iam.get("publicAccessPrevention") == "enforced"
+    defaults = [] if uniform else [_get(entry, "entity") for entry in bucket.get("defaultObjectAcl") or ()]
+    public_default = sorted({entity for entity in defaults if entity in PUBLIC})
+    grants = _public_grants(policy) if policy is not None else []
+    cautions = []
+    if prevented and (grants or public_default):
+        given = ", ".join(grants + [f"{entity} (default object ACL)" for entity in public_default])
+        cautions.append(
+            f"Public access prevention keeps these grants to everyone from taking effect: {given}."
+        )
+    if policy is None:
+        access, detail = None, problem
+    elif not prevented and grants:
+        access = Access.OPEN
+        detail = "it is granted to everyone: " + ", ".join(grants)
+    elif not prevented and public_default:
+        access = Access.OPEN
+        detail = "new objects are readable by " + " and ".join(PUBLIC[entity] for entity in public_default)
+    else:
+        access, detail = Access.IDENTITY, "only the accounts granted on the bucket or its project"
+    if not prevented and access is not Access.OPEN:
+        cautions.append(
+            "Public access prevention is not enforced on the bucket: a grant to allUsers would make it"
+            " public, unless an organization policy prevents it."
+        )
+    if not uniform:
+        cautions.append(
+            "Access is also set object by object (fine-grained ACLs): an object made public on its own"
+            " shows nowhere here."
+        )
+    soft_delete = str(_get(bucket, "softDeletePolicy", "retentionDurationSeconds") or "0")
+    if soft_delete in ("0", "") and _get(bucket, "versioning", "enabled") is not True:
+        cautions.append(
+            "Neither soft delete nor versioning is on: a deleted or overwritten object cannot be"
+            " brought back."
+        )
+    return Door(surface, access, Reach.ANYWHERE, detail, cautions=tuple(cautions))
+
+
+def read_stores(
+    client: ServiceAdminClient,
+    project: str,
+    sizes: dict[str, float] | None = None,
+    workers: int = POLICY_WORKERS,
+) -> Stores:
+    """Every bucket of the project with its door, size (from `sizes`, by
+    name) and location: the open ones first, then the largest. A bucket
+    whose permissions cannot be read keeps its settings and says why; a list
+    that cannot be read is the problem."""
+    try:
+        buckets = [item for item in client.buckets(project) if isinstance(item.get("name"), str)]
+    except ShieldError as error:
+        return Stores(problem=str(error))
+    known = sizes or {}
+
+    def door(index_bucket: tuple[int, dict]) -> Door:
+        index, bucket = index_bucket
+        surface = Surface(SurfaceRole.STORAGE, "cloud_storage", bucket["name"])
+        if index >= MAX_POLICIES:
+            problem = f"Not read: the project has more than {MAX_POLICIES} buckets."
+            return bucket_door(surface, bucket, None, problem)
+        try:
+            return bucket_door(surface, bucket, client.bucket_policy(project, bucket["name"]))
+        except ShieldError as error:
+            return bucket_door(surface, bucket, None, str(error))
+
+    doors: list[Door] = []
+    if buckets:
+        with ThreadPoolExecutor(max_workers=min(workers, len(buckets))) as pool:
+            doors = list(pool.map(door, enumerate(buckets)))
+    stores = [
+        Store(door, str(bucket.get("location") or "").lower(), known.get(bucket["name"]))
+        for door, bucket in zip(doors, buckets, strict=True)
+    ]
+    stores.sort(
+        key=lambda store: (store.door.access is not Access.OPEN, -(store.size or 0), store.surface.name)
+    )
+    return Stores(tuple(stores))
 
 
 def _widest(doors: Sequence[Door]) -> Door:

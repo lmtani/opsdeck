@@ -6,6 +6,7 @@ from datetime import timedelta
 from opsdeck.domain.shield import Access, Door, Level, Reach, Route, RouteMap, Surface, SurfaceRole
 from opsdeck.domain.shield_exposure import (
     SETTLE,
+    STORES,
     Baseline,
     Drift,
     Entrance,
@@ -255,3 +256,63 @@ def test_informational_changes_settle_by_themselves_and_openings_never_do():
 def test_an_entrance_is_rebuilt_with_its_kind():
     assert Entrance("door", API).kind is EntranceKind.DOOR
     assert Entrance.door(Surface(SurfaceRole.SERVICE, "cloud_run", "api", "other")).scope == "other"
+
+
+# ----- stores: listed whole whatever their traffic -----------------------------------------------
+
+STORE = Entrance.door(Surface(SurfaceRole.STORAGE, "cloud_storage", "reports"))
+LIST = Entrance.place(of=STORES)
+PRIVATE_STORE = {"access": "identity", "reach": "anywhere", "cautions": ()}
+PUBLIC_STORE = {**PRIVATE_STORE, "access": "open"}
+
+
+def test_stores_are_read_as_a_whole_list():
+    private = Door(STORE.surface, Access.IDENTITY, Reach.ANYWHERE, "members only")
+    unread = Door(
+        Surface(SurfaceRole.STORAGE, "cloud_storage", "site"),
+        reach=Reach.ANYWHERE,
+        detail="No permission",
+        cautions=("Deletion is final.",),
+    )
+    assert exposures([private, unread], listed=[""]) == [
+        Exposure(STORE, PRIVATE_STORE),
+        # what could be read of it still counts, and it is still on the list
+        Exposure(Entrance.door(unread.surface), {"reach": "anywhere", "cautions": ("Deletion is final.",)}),
+        Exposure(LIST),
+    ]
+    assert exposures([unread]) == []  # not listed whole: an unread door says nothing
+    assert (STORE.listed_in, WAY.listed_in, DOOR.listed_in) == (LIST, Entrance.place(), None)
+    assert LIST.key != Entrance.place().key == "place|||"  # the routes' place keeps its key
+
+
+def test_a_store_that_turns_public_is_an_alert():
+    assert differing(STORE, PRIVATE_STORE, PUBLIC_STORE).level is Level.ALERT
+    assert differing(STORE, PUBLIC_STORE, PRIVATE_STORE).level is Level.INFO
+    caution = {**PRIVATE_STORE, "cautions": ("Public access prevention is not enforced.",)}
+    assert differing(STORE, PRIVATE_STORE, caution).level is Level.WATCH
+
+
+def test_a_new_store_is_news_once_the_list_was_read_and_an_alert_when_public():
+    first = after([], [Exposure(LIST), Exposure(STORE, PRIVATE_STORE)], NOW)
+    assert pending(first.values()) == []  # the first list is the baseline
+    fresh = Entrance.door(Surface(SurfaceRole.STORAGE, "cloud_storage", "dump"))
+    state = after(
+        first.values(), [Exposure(LIST), Exposure(STORE, PRIVATE_STORE), Exposure(fresh, PUBLIC_STORE)]
+    )
+    (told,) = pending(state.values())
+    assert (told.key, told.appeared, told.level) == (fresh.key, True, Level.ALERT)
+    quiet = after(
+        first.values(), [Exposure(LIST), Exposure(STORE, PRIVATE_STORE), Exposure(fresh, PRIVATE_STORE)]
+    )
+    assert [(item.appeared, item.level) for item in pending(quiet.values())] == [(True, Level.INFO)]
+
+
+def test_a_store_missing_from_the_list_is_gone_and_an_unread_one_keeps_its_facts():
+    baselines = [kept(LIST, {}), kept(STORE, PUBLIC_STORE)]
+    gone = after(baselines, [Exposure(LIST)])
+    assert [(item.gone, item.level) for item in pending(gone.values())] == [(True, Level.INFO)]
+    # a list that could not be read is not in the reading: it says nothing
+    assert after(baselines, [])[STORE.key] == kept(STORE, PUBLIC_STORE)
+    # permissions unread this time: the access stays what it was
+    unread = {"reach": "anywhere", "cautions": ()}
+    assert after(baselines, [Exposure(LIST), Exposure(STORE, unread)])[STORE.key] == kept(STORE, PUBLIC_STORE)

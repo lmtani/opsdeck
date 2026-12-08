@@ -21,6 +21,8 @@ from opsdeck.domain.shield import (
     RouteMap,
     ShieldFrame,
     ShieldWindow,
+    Store,
+    Stores,
     Surface,
     SurfaceRole,
 )
@@ -28,7 +30,9 @@ from opsdeck.infrastructure.shield.gcp.changes import changes_filter, parse_chan
 from opsdeck.infrastructure.shield.gcp.doors import (
     ServiceAdminClient,
     app_engine_door,
+    bucket_door,
     read_doors,
+    read_stores,
     run_door,
     sql_door,
 )
@@ -1194,6 +1198,177 @@ def test_database_doors_are_read_from_the_cloud_sql_admin_api():
 
     (unread,) = read_doors(admin(refused), "proj-x", [ORDERS_SQL])
     assert unread.reach is None and "roles/cloudsql.viewer" in unread.detail
+
+
+# ----- the doors of the buckets -------------------------------------------------------------------
+
+REPORTS = Surface(SurfaceRole.STORAGE, "cloud_storage", "reports")
+RAW = Surface(SurfaceRole.STORAGE, "cloud_storage", "raw")
+GUESS = "Public access prevention is not enforced on the bucket"
+PER_OBJECT = "Access is also set object by object"
+NO_UNDO = "Neither soft delete nor versioning is on"
+
+
+def bucket(name="reports", uniform=True, prevented=False, soft_delete="604800", versions=False, **extra):
+    iam = {"uniformBucketLevelAccess": {"enabled": uniform}}
+    iam["publicAccessPrevention"] = "enforced" if prevented else "inherited"
+    record = {
+        "name": name,
+        "location": "US-EAST1",
+        "iamConfiguration": iam,
+        "softDeletePolicy": {"retentionDurationSeconds": soft_delete},
+        "versioning": {"enabled": versions},
+    }
+    return record | extra
+
+
+def policy(*bindings):
+    return {"bindings": [{"role": role, "members": list(members)} for role, *members in bindings]}
+
+
+PRIVATE = policy(("roles/storage.objectAdmin", "serviceAccount:etl@proj-x.iam.gserviceaccount.com"))
+
+
+def warnings(door, *starts):
+    return [any(caution.startswith(start) for caution in door.cautions) for start in starts]
+
+
+def test_a_bucket_is_open_when_everyone_is_granted_something_on_it():
+    private = bucket_door(REPORTS, bucket(prevented=True), PRIVATE)
+    assert private == Door(
+        REPORTS, Access.IDENTITY, Reach.ANYWHERE, "only the accounts granted on the bucket or its project"
+    )
+    viewers = policy(("roles/storage.objectViewer", "allUsers", "group:team@example.com"))
+    public = bucket_door(REPORTS, bucket(), viewers)
+    assert (public.access, public.detail) == (
+        Access.OPEN,
+        "it is granted to everyone: allUsers (roles/storage.objectViewer)",
+    )
+    assert warnings(public, GUESS) == [False]  # it already is public
+    google = bucket_door(
+        REPORTS, bucket(), policy(("roles/storage.legacyBucketReader", "allAuthenticatedUsers"))
+    )
+    assert google.access is Access.OPEN and "allAuthenticatedUsers" in google.detail
+    # objects created from now on are public, whatever the bucket's own policy says
+    shared = bucket_door(REPORTS, bucket(uniform=False, defaultObjectAcl=[{"entity": "allUsers"}]), PRIVATE)
+    assert (shared.access, shared.detail) == (Access.OPEN, "new objects are readable by anyone")
+    # public access prevention keeps every one of those grants from taking effect
+    kept = bucket_door(
+        REPORTS, bucket(uniform=False, prevented=True, defaultObjectAcl=[{"entity": "allUsers"}]), viewers
+    )
+    assert kept.access is Access.IDENTITY
+    assert kept.cautions[0] == (
+        "Public access prevention keeps these grants to everyone from taking effect:"
+        " allUsers (roles/storage.objectViewer), allUsers (default object ACL)."
+    )
+
+
+def test_a_bucket_door_says_what_weakens_it():
+    sound = bucket_door(REPORTS, bucket(prevented=True), PRIVATE)
+    assert sound.cautions == ()
+    weak = bucket_door(REPORTS, bucket(uniform=False, soft_delete="0"), PRIVATE)
+    assert warnings(weak, GUESS, PER_OBJECT, NO_UNDO) == [True, True, True]
+    # versioning brings an object back as well as soft delete does
+    versioned = bucket_door(REPORTS, bucket(prevented=True, soft_delete="0", versions=True), PRIVATE)
+    assert versioned.cautions == ()
+    # a default ACL means nothing once access is uniform
+    uniform = bucket_door(REPORTS, bucket(prevented=True, defaultObjectAcl=[{"entity": "allUsers"}]), PRIVATE)
+    assert (uniform.access, uniform.cautions) == (Access.IDENTITY, ())
+    # unread permissions: the settings still speak
+    unread = bucket_door(REPORTS, bucket(soft_delete="0"), None, "No permission")
+    assert (unread.access, unread.reach, unread.detail) == (None, Reach.ANYWHERE, "No permission")
+    assert warnings(unread, GUESS, NO_UNDO) == [True, True]
+
+
+def test_buckets_are_listed_whole_with_their_permissions_and_sizes():
+    asked = []
+
+    def handler(request):
+        params = request.url.params
+        asked.append((request.url.path, params.get("projection"), params.get("pageToken")))
+        if request.url.path == "/storage/v1/b":
+            if params.get("projection") == "full":  # the ACLs need more than listing
+                return httpx.Response(
+                    403, json={"error": {"message": "does not have storage.buckets.getIamPolicy"}}
+                )
+            if "pageToken" not in params:
+                return httpx.Response(200, json={"items": [bucket("raw")], "nextPageToken": "p2"})
+            return httpx.Response(200, json={"items": [bucket("reports"), bucket("site", prevented=True)]})
+        name = request.url.path.split("/")[4]
+        if name == "site":
+            return httpx.Response(
+                403, json={"error": {"message": "does not have storage.buckets.getIamPolicy"}}
+            )
+        grants = policy(("roles/storage.objectViewer", "allUsers")) if name == "reports" else PRIVATE
+        return httpx.Response(200, json=grants)
+
+    found = read_stores(admin(handler), "proj-x", {"raw": 4e12, "site": 2e9, "elsewhere": 1.0}, workers=1)
+    assert [
+        (store.surface.name, store.door.access, store.size, store.location) for store in found.stores
+    ] == [
+        ("reports", Access.OPEN, None, "us-east1"),  # the open ones first
+        ("raw", Access.IDENTITY, 4e12, "us-east1"),  # then the largest
+        ("site", None, 2e9, "us-east1"),
+    ]
+    assert found.listed and "roles/iam.securityReviewer" in found.stores[2].door.detail
+    assert asked[:3] == [
+        ("/storage/v1/b", "full", None),
+        ("/storage/v1/b", "noAcl", None),
+        ("/storage/v1/b", "noAcl", "p2"),
+    ]
+    assert {path for path, *_ in asked[3:]} == {
+        f"/storage/v1/b/{name}/iam" for name in ("raw", "reports", "site")
+    }
+
+    def disabled(request):
+        message = "Cloud Storage API has not been used in project proj-x before or it is disabled"
+        return httpx.Response(403, json={"error": {"message": message}})
+
+    unlisted = read_stores(admin(disabled), "proj-x")
+    assert unlisted == Stores(problem=unlisted.problem) and not unlisted.listed
+    assert "gcloud services enable storage.googleapis.com --project proj-x" in unlisted.problem
+    assert read_stores(admin(lambda request: httpx.Response(200, json={})), "proj-x") == Stores()
+
+
+def test_the_provider_reads_the_buckets_of_its_own_project_with_their_sizes():
+    shield, _, _ = provider({})
+    assert shield.stores(SOURCE) == Stores()  # no admin client, nothing to read
+
+    def series(name, project, *values):
+        return {
+            "resource": {"labels": {"bucket_name": name, "project_id": project}},
+            "points": [{"value": {"doubleValue": value}} for value in values],
+        }
+
+    metrics = FakeMetrics(
+        {
+            ("storage.googleapis.com/storage/total_bytes", timedelta(days=2)): [
+                series("raw", "proj-x", 3e12, 4e12),
+                series("raw", "proj-x", 1e12),  # another storage class of the same bucket
+                series("raw", "proj-y", 9e15),  # the metrics scope's other project
+            ]
+        }
+    )
+
+    def handler(request):
+        if request.url.path == "/storage/v1/b":
+            return httpx.Response(200, json={"items": [bucket("raw", prevented=True)]})
+        return httpx.Response(200, json=PRIVATE)
+
+    with_admin = GcpShieldProvider(metrics, lambda *_: [], admin=admin(handler))
+    assert with_admin.stores(SOURCE).stores == (
+        Store(bucket_door(RAW, bucket("raw", prevented=True), PRIVATE), "us-east1", 5e12),
+    )
+    assert (
+        metrics.calls[0][0] == "storage.googleapis.com/storage/total_bytes" and metrics.calls[0][-1] is True
+    )
+
+    class Failing(FakeMetrics):
+        def time_series(self, *args, **kwargs):
+            raise ShieldError("No permission to read the metrics")
+
+    unsized = GcpShieldProvider(Failing({}), lambda *_: [], admin=admin(handler))
+    assert unsized.stores(SOURCE).stores[0].size is None  # the sizes only help to rank
 
 
 # ----- the ways in through the load balancers ---------------------------------------------------

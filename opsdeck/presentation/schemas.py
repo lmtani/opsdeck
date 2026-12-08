@@ -866,6 +866,28 @@ class DoorOut(BaseModel):
     cautions: list[str] = []
 
 
+class StoreOut(BaseModel):
+    """One place files are kept (a bucket): its door (`access` open = anyone
+    may read it), where it is and what it holds (`size` in bytes, null =
+    unknown)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    door: DoorOut
+    location: str = ""
+    size: float | None = None
+
+
+class StoresOut(BaseModel):
+    """Every store of a source's place, the open ones first, then the
+    largest; `problem` says why they could not be listed."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    stores: list[StoreOut] = []
+    problem: str = ""
+
+
 class RouteOut(BaseModel):
     """One way in through a gateway: the protection `policy` and the
     `sign_in` on it ("" = none), the `service` it leads to (null = not one

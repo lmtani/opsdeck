@@ -291,6 +291,12 @@ def create_app(services: Services, web_dir: Path, images_dir: Path) -> FastAPI:
             changes=[schemas.ExposureChangeOut.model_validate(item) for item in changes]
         )
 
+    @app.get("/api/shield/sources/{source_id}/stores", response_model=schemas.StoresOut)
+    def shield_stores(source_id: str):
+        """Every bucket of the source's project with its door, whatever the
+        window: read whole, kept 10 minutes."""
+        return schemas.StoresOut.model_validate(services.shield.stores(source_id))
+
     @app.get("/api/shield/sources/{source_id}/direct", response_model=schemas.DirectDigestOut)
     def shield_direct(source_id: str, window: ShieldWindow = ShieldWindow.H6):
         """What reached the source's services by their own address, past the gateways."""

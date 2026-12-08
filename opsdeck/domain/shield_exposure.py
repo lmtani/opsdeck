@@ -7,7 +7,9 @@ Pure: the facts come from the doors and routes a ShieldProvider read, and the
 baselines live behind the BaselineRepository port. The first reading of a
 door is its baseline and says nothing, since a provider only reports the
 surfaces with traffic and a quiet service is not a new one. Routes are read
-whole per place, so a route that appears in a place already known is news.
+whole per place, and so are the stores, which are listed whatever their
+traffic: one that appears in a list already known is news, and one missing
+from a list just read is gone.
 """
 
 from abc import ABC, abstractmethod
@@ -24,6 +26,8 @@ Facts = Mapping[str, str | tuple[str, ...]]
 # in) is accepted by itself after this long: it asked for nothing.
 SETTLE = timedelta(days=7)
 
+STORES = "stores"  # the place entrance of a list of stores, as opposed to routes
+
 # How much each value of a fact lets in: a higher one is an opening.
 _RANKED: dict[str, dict[str, int]] = {
     "access": {Access.IDENTITY: 0, Access.SIGN_IN: 0, Access.OPEN: 1},
@@ -37,7 +41,7 @@ _LISTS = ("networks", "cautions")  # every item lets more in, or weakens what is
 class EntranceKind(StrEnum):
     DOOR = "door"
     ROUTE = "route"
-    PLACE = "place"  # a place whose routes have been read, so a new one there is news
+    PLACE = "place"  # a place whose routes (or stores) were read whole, so a new one there is news
 
 
 class Shift(StrEnum):
@@ -49,7 +53,8 @@ class Shift(StrEnum):
 @dataclass(frozen=True)
 class Entrance:
     """What is watched for changes: a door (`surface`), a route (`gateway`,
-    its own `name`, the `scope` it lives in) or a place (`scope`)."""
+    its own `name`, the `scope` it lives in) or a place (`scope`), whose
+    `name` says what was read whole there: "" its routes, `STORES` its stores."""
 
     kind: EntranceKind
     surface: Surface | None = None
@@ -70,8 +75,18 @@ class Entrance:
         return cls(EntranceKind.ROUTE, gateway=gateway, name=name, scope=scope)
 
     @classmethod
-    def place(cls, scope: str = "") -> "Entrance":
-        return cls(EntranceKind.PLACE, scope=scope)
+    def place(cls, scope: str = "", of: str = "") -> "Entrance":
+        return cls(EntranceKind.PLACE, name=of, scope=scope)
+
+    @property
+    def listed_in(self) -> "Entrance | None":
+        """The place entrance of the whole list it belongs to: a route's
+        place, a store's list. None for what is only read when it has traffic."""
+        if self.kind is EntranceKind.ROUTE:
+            return Entrance.place(self.scope)
+        if self.surface is not None and self.surface.role is SurfaceRole.STORAGE:
+            return Entrance.place(self.scope, STORES)
+        return None
 
     @property
     def key(self) -> str:
@@ -188,10 +203,27 @@ def _door_facts(door: Door) -> dict[str, str | tuple[str, ...]]:
     return facts
 
 
-def exposures(doors: Iterable[Door], routes: RouteMap, places: Iterable[str]) -> list[Exposure]:
-    """What a reading of `places` found: every door that could be read and,
-    of each place whose routes could, the place itself and its routes."""
-    found = [Exposure(Entrance.door(door.surface), _door_facts(door)) for door in doors if door.access]
+_NO_ROUTES = RouteMap()
+
+
+def exposures(
+    doors: Iterable[Door],
+    routes: RouteMap = _NO_ROUTES,
+    places: Iterable[str] = (),
+    listed: Iterable[str] = (),
+) -> list[Exposure]:
+    """What a reading found: every door that could be read and, of each of
+    `places` whose routes could, the place itself and its routes. `listed`
+    are the places whose stores were all listed: each of them, and every
+    store there even when its permissions could not be read, since what
+    could be read still counts and a store missing from the list is gone."""
+    whole = set(listed)
+    found = [
+        Exposure(Entrance.door(door.surface), _door_facts(door))
+        for door in doors
+        if door.access or (door.surface.role is SurfaceRole.STORAGE and door.surface.scope in whole)
+    ]
+    found.extend(Exposure(Entrance.place(place, STORES)) for place in sorted(whole))
     read = {place for place in places if place not in routes.unread}
     found.extend(Exposure(Entrance.place(place)) for place in sorted(read))
     for route in routes.routes:
@@ -248,8 +280,8 @@ def _guarded(facts: Facts) -> bool:
 
 def stands_open(entrance: Entrance, facts: Facts | None) -> bool:
     """Whether anyone on the internet gets to it: a database any network may
-    connect to, a service that asks nobody anything and is not internal, a
-    route with neither a policy nor a sign-in."""
+    connect to, a service or a store that asks nobody anything and is not
+    internal, a route with neither a policy nor a sign-in."""
     if facts is None:
         return False
     if entrance.kind is EntranceKind.ROUTE:
@@ -271,11 +303,14 @@ def change(baseline: Baseline) -> ExposureChange | None:
         return None
     if accepted is None or current is None:
         opened = accepted is None
-        bare = opened and stands_open(entrance, current)
+        level = Level.INFO
+        if opened and stands_open(entrance, current):
+            # a new door standing open is as bad as one that opened
+            level = Level.ALERT if entrance.kind is EntranceKind.DOOR else Level.WATCH
         return ExposureChange(
             entrance,
             Shift.OPENED if opened else Shift.CLOSED,
-            Level.WATCH if bare else Level.INFO,
+            level,
             baseline.noticed_at,
             appeared=opened,
             gone=not opened,
@@ -323,22 +358,21 @@ def _known(kept: Facts | None, facts: Facts) -> dict[str, str | tuple[str, ...]]
 
 def observe(source_id: str, kept: Iterable[Baseline], seen: Iterable[Exposure], now: datetime) -> Observation:
     """Compares a reading with the baselines of its source. What is seen for
-    the first time becomes its own baseline, except a route in a place whose
-    routes were read before: that one appeared. A route missing from a place
-    just read is gone; a door missing says nothing, since only the surfaces
-    with traffic are read. Informational changes older than `SETTLE` are
-    accepted."""
+    the first time becomes its own baseline, except a route or a store in a
+    list read before (`Entrance.listed_in`): that one appeared. One missing
+    from a list just read is gone; any other door missing says nothing, since
+    only the surfaces with traffic are read. Informational changes older than
+    `SETTLE` are accepted."""
     before = {baseline.key: baseline for baseline in kept}
     after: dict[str, Baseline | None] = {}
     found = {exposure.entrance.key: exposure for exposure in seen}
-    places = {
-        exposure.entrance.scope for exposure in found.values() if exposure.entrance.kind is EntranceKind.PLACE
-    }
+    lists = {key for key, exposure in found.items() if exposure.entrance.kind is EntranceKind.PLACE}
     for key, exposure in found.items():
         entrance = exposure.entrance
         baseline = before.get(key)
         if baseline is None:
-            news = entrance.kind is EntranceKind.ROUTE and Entrance.place(entrance.scope).key in before
+            listed_in = entrance.listed_in
+            news = listed_in is not None and listed_in.key in before
             facts = dict(exposure.facts)
             after[key] = Baseline(
                 source_id, entrance, None if news else facts, now, facts, now if news else None
@@ -353,8 +387,8 @@ def observe(source_id: str, kept: Iterable[Baseline], seen: Iterable[Exposure], 
         else:
             after[key] = replace(baseline, current=facts, noticed_at=now)
     for key, baseline in before.items():
-        entrance = baseline.entrance
-        if entrance.kind is not EntranceKind.ROUTE or entrance.scope not in places or key in found:
+        listed_in = baseline.entrance.listed_in
+        if listed_in is None or listed_in.key not in lists or key in found:
             continue
         if baseline.accepted is None:
             after[key] = None  # it came and went before anyone accepted it

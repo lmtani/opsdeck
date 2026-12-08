@@ -7,6 +7,7 @@ than it did when its doors and routes were last accepted."""
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
@@ -26,6 +27,7 @@ from opsdeck.domain.shield import (
     ShieldProvider,
     ShieldWindow,
     Signal,
+    Stores,
     Surface,
     SurfaceRole,
     client_address,
@@ -245,6 +247,7 @@ class ShieldService:
         showing the same surfaces. Each new reading is compared with the
         source's baselines, and what differs from them comes along."""
         source, provider = self._source(source_id)
+        self.stores(source.id)  # so that the changes below include the stores'
         surfaces = tuple(traffic.surface for traffic in self.overview(source.id, window).surfaces)
         doored = tuple(
             surface for surface in surfaces if surface.role in (SurfaceRole.SERVICE, SurfaceRole.DATABASE)
@@ -268,6 +271,21 @@ class ShieldService:
 
         key = ("doors", source.id, frozenset(surfaces))
         return replace(self._kept_or_read(key, read, self._doors_interval), changes=self._changes(source))
+
+    def stores(self, source_id: str) -> Stores:
+        """Every store of the source's place, whatever its traffic and the
+        window: the list is whole, so a store new in it is news. Kept for
+        `doors_interval` like the doors, and compared with the baselines
+        each time it is read; a list that could not be read compares nothing."""
+        source, provider = self._source(source_id)
+
+        def read(now: datetime) -> Stores:
+            found = provider.stores(source)
+            if found.listed:
+                self._observe(source, exposures((store.door for store in found.stores), listed=[""]), now)
+            return found
+
+        return self._kept_or_read(("stores", source.id), read, self._doors_interval)
 
     def accept(self, source_id: str, keys: Sequence[str]) -> tuple[ExposureChange, ...]:
         """Takes what the named doors and routes let in now as what the user
@@ -376,16 +394,17 @@ class ShieldService:
             return list(pool.map(self._standing, sources))
 
     def _standing(self, source: LogSource) -> Standing:
+        self.stores(source.id)  # whole lists, read whatever the traffic says
         try:
             overview = self.overview(source.id, ShieldWindow.H1)
         except ExternalServiceError as error:
-            return Standing(source.id, problem=str(error))
-        try:
-            changes = self.doors(source.id, ShieldWindow.H1).changes
-        except ExternalServiceError:
-            changes = self._changes(source)  # what earlier readings found still stands
-        openings = tuple(item for item in changes if item.level is not Level.INFO)
-        return Standing(source.id, signals=overview.signals, exposure=openings)
+            return Standing(source.id, exposure=self._openings(source), problem=str(error))
+        with suppress(ExternalServiceError):  # what earlier readings found still stands
+            self.doors(source.id, ShieldWindow.H1)
+        return Standing(source.id, signals=overview.signals, exposure=self._openings(source))
+
+    def _openings(self, source: LogSource) -> tuple[ExposureChange, ...]:
+        return tuple(item for item in self._changes(source) if item.level is not Level.INFO)
 
     def _watched_elsewhere(self, source: LogSource) -> set[str]:
         """The places the other sources of this kind watch. A provider may

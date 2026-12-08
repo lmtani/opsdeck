@@ -18,6 +18,8 @@ from opsdeck.domain.shield import (
     Route,
     RouteMap,
     ShieldWindow,
+    Store,
+    Stores,
     Surface,
     SurfaceRole,
 )
@@ -385,6 +387,45 @@ def test_routes_that_could_not_be_read_say_nothing_about_what_changed(world):
     )
     clock.tick(minutes=11)
     assert service.doors("s1", "1h").changes == ()
+
+
+def store(name, access=Access.IDENTITY, size=None):
+    surface = Surface(SurfaceRole.STORAGE, "cloud_storage", name)
+    return Store(Door(surface, access, Reach.ANYWHERE, "IAM"), "us-east1", size)
+
+
+def test_stores_are_listed_whatever_the_traffic_and_a_new_public_one_is_an_alert(world):
+    provider, clock, service = world
+    provider.store_list = Stores((store("raw", size=4e12),))
+    assert service.stores("s1") == provider.store_list
+    assert service.doors("s1", "1h").changes == ()  # nothing has traffic, and the first list is the baseline
+    provider.store_list = Stores((store("dump", Access.OPEN), store("raw", size=4e12)))
+    service.stores("s1")
+    assert provider.asked_stores == ["s1"]  # kept as long as the doors
+    clock.tick(minutes=11)
+    (opened,) = service.doors("s1", "6h").changes
+    assert (opened.entrance.surface.name, opened.appeared, opened.level) == ("dump", True, Level.ALERT)
+    standing = {item.source_id: item for item in service.standing()}
+    assert (standing["s1"].alerts, standing["s1"].exposure) == (1, (opened,))
+    # a list that cannot be read compares nothing: the bucket is not gone
+    provider.store_list = Stores(
+        problem="No permission to read the Cloud Storage buckets of project 'proj-x'."
+    )
+    clock.tick(minutes=11)
+    assert service.stores("s1").problem and service.doors("s1", "1h").changes == (opened,)
+    with pytest.raises(NotFoundError):
+        service.stores("nope")
+
+
+def test_standing_keeps_the_openings_when_the_metrics_cannot_be_read(world):
+    provider, clock, service = world
+    provider.store_list = Stores((store("raw"),))
+    service.stores("s1")
+    provider.store_list = Stores((store("raw", Access.OPEN),))
+    provider.error = ShieldError("No permission to read the metrics of project 'proj-x'.")
+    clock.tick(minutes=11)
+    standing = {item.source_id: item for item in service.standing()}
+    assert (standing["s1"].alerts, standing["s1"].problem) == (1, str(provider.error))
 
 
 def test_the_baselines_of_a_deleted_source_are_dropped(world):

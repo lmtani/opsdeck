@@ -43,6 +43,8 @@ from opsdeck.domain.shield import (
     Route,
     RouteMap,
     SecurityChange,
+    Store,
+    Stores,
     Surface,
     SurfaceRole,
 )
@@ -989,6 +991,51 @@ def test_shield_tells_how_each_service_lets_requests_in_and_the_routes_to_it(wor
         "unread": {"other": "No permission to read the load balancers of project 'other'."},
         "changes": [],
     }
+
+
+def test_shield_lists_the_buckets_whatever_their_traffic(world):
+    source = add_source(world)["id"]
+    reports = Surface(SurfaceRole.STORAGE, "cloud_storage", "reports")
+    world.shield.store_list = Stores(
+        (
+            Store(
+                Door(
+                    reports,
+                    Access.OPEN,
+                    Reach.ANYWHERE,
+                    "it is granted to everyone: allUsers (roles/storage.objectViewer)",
+                ),
+                "us-east1",
+                4e12,
+            ),
+        )
+    )
+    answer = world.client.get(f"/api/shield/sources/{source}/stores").json()
+    assert answer == {
+        "stores": [
+            {
+                "door": {
+                    "surface": {
+                        "role": "storage",
+                        "platform": "cloud_storage",
+                        "name": "reports",
+                        "scope": "",
+                    },
+                    "access": "open",
+                    "reach": "anywhere",
+                    "detail": "it is granted to everyone: allUsers (roles/storage.objectViewer)",
+                    "gateway": None,
+                    "gateway_detail": "",
+                    "guarded": False,
+                    "cautions": [],
+                },
+                "location": "us-east1",
+                "size": 4e12,
+            }
+        ],
+        "problem": "",
+    }
+    assert world.client.get("/api/shield/sources/nope/stores").status_code == 404
 
 
 def test_shield_tells_what_lets_more_in_than_accepted_until_it_is_accepted(world):

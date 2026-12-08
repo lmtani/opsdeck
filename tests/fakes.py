@@ -48,6 +48,7 @@ from opsdeck.domain.shield import (
     RouteMap,
     SecurityChange,
     ShieldProvider,
+    Stores,
     Surface,
     SurfaceRole,
     SurfaceTraffic,
@@ -170,6 +171,8 @@ class FakeShieldProvider(ShieldProvider):
         self.asked_doors: list = []
         self.asked_routes: list = []
         self.route_map = RouteMap()
+        self.store_list = Stores()
+        self.asked_stores: list = []
         self.capped = False
         self.error: Exception | None = None
         self.frames: list = []
@@ -218,6 +221,10 @@ class FakeShieldProvider(ShieldProvider):
         if self.error:
             raise self.error
         return [self.door_of.get(surface.name, Door(surface)) for surface in surfaces]
+
+    def stores(self, source):
+        self.asked_stores.append(source.id)
+        return self.store_list
 
     def routes(self, source, surfaces):
         self.asked_routes.append((source.id, tuple(surfaces)))
