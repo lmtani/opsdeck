@@ -3,8 +3,20 @@ how urgent that is, and what a reading does to the baselines."""
 
 from datetime import timedelta
 
-from opsdeck.domain.shield import Access, Door, Level, Reach, Route, RouteMap, Surface, SurfaceRole
+from opsdeck.domain.shield import (
+    Access,
+    DataRead,
+    Door,
+    Level,
+    Reach,
+    ReaderKind,
+    Route,
+    RouteMap,
+    Surface,
+    SurfaceRole,
+)
 from opsdeck.domain.shield_exposure import (
+    READERS,
     SETTLE,
     STORES,
     Baseline,
@@ -17,8 +29,10 @@ from opsdeck.domain.shield_exposure import (
     change,
     drifts,
     exposures,
+    known_readers,
     observe,
     pending,
+    reader_exposures,
 )
 from tests.fakes import ts
 
@@ -316,3 +330,83 @@ def test_a_store_missing_from_the_list_is_gone_and_an_unread_one_keeps_its_facts
     # permissions unread this time: the access stays what it was
     unread = {"reach": "anywhere", "cautions": ()}
     assert after(baselines, [Exposure(LIST), Exposure(STORE, unread)])[STORE.key] == kept(STORE, PUBLIC_STORE)
+
+
+# ----- readers ------------------------------------------------------------------------
+
+READERS_LIST = Entrance.place(of=READERS)
+ANA = Entrance.reader("ana@example.com")
+JOB = Entrance.reader("job@proj-x.iam.gserviceaccount.com")
+NOBODY = Entrance.reader("")
+PERSON = {"kind": "person", "keys": ()}
+SERVICE = {"kind": "service", "keys": ()}
+
+
+def read(reader, kind=ReaderKind.PERSON, answered=True, key="", minute=0):
+    return DataRead(NOW - timedelta(minutes=minute), "raw", reader, kind, answered, key=key, item="a/b.txt")
+
+
+def test_the_readers_who_were_answered_are_read_with_their_keys():
+    reads = [
+        read("ana@example.com"),
+        read("ana@example.com", minute=1),
+        read(JOB.name, ReaderKind.SERVICE, key="k2"),
+        read(JOB.name, ReaderKind.SERVICE, key="k1"),
+        read("mallory@example.com", answered=False),  # refused: read nothing
+        read("", ReaderKind.ANONYMOUS, answered=False),
+    ]
+    assert reader_exposures(reads) == [
+        Exposure(READERS_LIST),
+        Exposure(ANA, PERSON),
+        Exposure(JOB, {"kind": "service", "keys": ("k1", "k2")}),
+    ]
+    assert ANA.listed_in == READERS_LIST and READERS_LIST.key == "place|||readers"
+    assert ANA.key == "reader|||ana@example.com"
+
+
+def test_the_first_readers_are_the_baseline_and_a_new_one_is_a_watch():
+    first = after([], [Exposure(READERS_LIST), Exposure(ANA, PERSON)], NOW)
+    assert pending(first.values()) == []
+    state = after(first.values(), [Exposure(READERS_LIST), Exposure(JOB, SERVICE)])
+    (told,) = pending(state.values())
+    assert (told.key, told.appeared, told.level, told.facts) == (JOB.key, True, Level.WATCH, SERVICE)
+    # ana did not read this time: a reader is never gone
+    assert state[ANA.key] == first[ANA.key]
+
+
+def test_files_read_by_nobody_signed_in_are_an_alert():
+    first = after([], [Exposure(READERS_LIST)], NOW)
+    state = after(
+        first.values(), [Exposure(READERS_LIST), Exposure(NOBODY, {"kind": "anonymous", "keys": ()})]
+    )
+    (told,) = pending(state.values())
+    assert (told.key, told.level) == ("reader|||", Level.ALERT)
+    accepted = {key: accept(item, LATER) for key, item in state.items()}
+    again = after(
+        [item for item in accepted.values() if item],
+        [Exposure(READERS_LIST), Exposure(NOBODY, {"kind": "anonymous", "keys": ()})],
+        LATER + timedelta(hours=1),
+    )
+    assert pending(again.values()) == []  # accepted, it says nothing more
+
+
+def test_a_known_reader_with_a_new_key_is_a_watch_and_keys_only_add_up():
+    baselines = [kept(READERS_LIST, {}), kept(JOB, {"kind": "service", "keys": ("k1",)})]
+    state = after(baselines, [Exposure(READERS_LIST), Exposure(JOB, {"kind": "service", "keys": ("k2",)})])
+    (told,) = pending(state.values())
+    assert told.level is Level.WATCH
+    assert told.drifts == (Drift("keys", Shift.OPENED, items=("k2",)),)
+    assert state[JOB.key].current == {"kind": "service", "keys": ("k1", "k2")}  # k1 is not dropped
+    # a reading without any key keeps both
+    quiet = after(baselines, [Exposure(READERS_LIST), Exposure(JOB, SERVICE)])
+    assert quiet[JOB.key] == baselines[1]
+
+
+def test_the_known_readers_and_keys_come_from_the_baselines():
+    baselines = [
+        kept(READERS_LIST, {}),
+        kept(ANA, PERSON),
+        Baseline("s1", JOB, None, NOW, {"kind": "service", "keys": ("k9",)}, LATER),  # not accepted yet
+        kept(DOOR, GUARDED),
+    ]
+    assert known_readers(baselines) == ({ANA.name, JOB.name}, {"k9"})

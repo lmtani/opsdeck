@@ -297,6 +297,15 @@ def create_app(services: Services, web_dir: Path, images_dir: Path) -> FastAPI:
         window: read whole, kept 10 minutes."""
         return schemas.StoresOut.model_validate(services.shield.stores(source_id))
 
+    @app.get("/api/shield/sources/{source_id}/readers", response_model=schemas.ReadersDigestOut)
+    def shield_readers(source_id: str, window: ShieldWindow = ShieldWindow.H6):
+        """Who read the files of the source's buckets over the window, and the
+        changes still waiting, its new readers among them."""
+        found = services.shield.readers(source_id, window)
+        answer = schemas.ReadersDigestOut.model_validate(found.digest)
+        answer.changes = [schemas.ExposureChangeOut.model_validate(item) for item in found.changes]
+        return answer
+
     @app.get("/api/shield/sources/{source_id}/direct", response_model=schemas.DirectDigestOut)
     def shield_direct(source_id: str, window: ShieldWindow = ShieldWindow.H6):
         """What reached the source's services by their own address, past the gateways."""

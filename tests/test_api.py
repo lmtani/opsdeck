@@ -36,10 +36,12 @@ from opsdeck.domain.logs import LogEntry, LogSourceKind, SeverityBand, SourceChe
 from opsdeck.domain.shield import (
     Access,
     ChangeKind,
+    DataRead,
     Door,
     Level,
     LoggedRequest,
     Reach,
+    ReaderKind,
     Route,
     RouteMap,
     SecurityChange,
@@ -1036,6 +1038,57 @@ def test_shield_lists_the_buckets_whatever_their_traffic(world):
         "problem": "",
     }
     assert world.client.get("/api/shield/sources/nope/stores").status_code == 404
+
+
+def test_shield_tells_who_reads_the_buckets_and_who_is_new(world):
+    source = add_source(world)["id"]
+    world.shield.data_reads = [
+        DataRead(
+            world.now - timedelta(minutes=5),
+            "raw",
+            "ana@example.com",
+            ReaderKind.PERSON,
+            True,
+            item="a/b.txt",
+        )
+    ]
+    readers = f"/api/shield/sources/{source}/readers"
+    first = world.client.get(readers, params={"window": "1h"}).json()
+    assert first["changes"] == [] and first["log"] == {
+        "logged": True,
+        "detail": "",
+        "url": "",
+        "exempted": [],
+    }
+    assert first["readers"] == [
+        {
+            "name": "ana@example.com",
+            "kind": "person",
+            "answered": 1,
+            "refused": 0,
+            "items": 1,
+            "stores": [["raw", 1]],
+            "folders": [["raw/a/", 1]],
+            "keys": [],
+            "addresses": [],
+            "distinct_addresses": 0,
+            "agents": [],
+            "first": "2026-10-31T11:55:00Z",
+            "last": "2026-10-31T11:55:00Z",
+            "home": "",
+        }
+    ]
+    world.shield.data_reads.append(
+        DataRead(world.now, "raw", "", ReaderKind.ANONYMOUS, True, address="203.0.113.9", item="index.html")
+    )
+    world.now += timedelta(minutes=2)
+    answer = world.client.get(readers, params={"window": "1h"}).json()
+    assert [reader["name"] for reader in answer["readers"]] == ["", "ana@example.com"]
+    (told,) = answer["changes"]
+    assert (told["key"], told["level"], told["appeared"]) == ("reader|||", "alert", True)
+    assert told["entrance"] == {"kind": "reader", "surface": None, "gateway": "", "name": "", "scope": ""}
+    assert world.client.get("/api/shield/sources/nope/readers").status_code == 404
+    assert world.client.get(readers, params={"window": "2h"}).status_code == 422
 
 
 def test_shield_tells_what_lets_more_in_than_accepted_until_it_is_accepted(world):

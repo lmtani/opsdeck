@@ -41,6 +41,7 @@ APP_ENGINE = "https://appengine.googleapis.com/v1"
 COMPUTE = "https://compute.googleapis.com/compute/v1"
 SQL = "https://sqladmin.googleapis.com/v1"
 STORAGE = "https://storage.googleapis.com/storage/v1"
+RESOURCE_MANAGER = "https://cloudresourcemanager.googleapis.com/v1"
 MAX_PAGES = 5
 IAP = "Identity-Aware Proxy"
 _PRODUCTS = {
@@ -49,6 +50,11 @@ _PRODUCTS = {
     "compute": ("Compute Engine API", "the load balancers", "roles/compute.viewer"),
     "sqladmin": ("Cloud SQL Admin API", "the Cloud SQL instances", "roles/cloudsql.viewer"),
     "storage": ("Cloud Storage API", "the Cloud Storage buckets", "roles/iam.securityReviewer"),
+    "cloudresourcemanager": (
+        "Cloud Resource Manager API",
+        "the audit log settings",
+        "roles/iam.securityReviewer",
+    ),
 }
 MAX_POLICIES = 400  # bucket permissions read per project; the rest are left unread
 POLICY_WORKERS = 16  # one small read per bucket: many at once
@@ -74,8 +80,9 @@ _OPENNESS = {Access.OPEN: 0, Access.SIGN_IN: 1, Access.IDENTITY: 2}
 
 
 class ServiceAdminClient(GoogleRestClient):
-    """The few reads of the Cloud Run, App Engine and Compute Engine APIs
-    the doors and the routes need."""
+    """The few reads of the Cloud Run, App Engine, Compute Engine, Cloud SQL,
+    Cloud Storage and Resource Manager APIs the doors, the routes, the
+    stores and their readers need."""
 
     name = "The Google Cloud admin APIs"
     scopes = ("https://www.googleapis.com/auth/cloud-platform",)
@@ -174,6 +181,13 @@ class ServiceAdminClient(GoogleRestClient):
         url = f"{STORAGE}/b/{bucket}/iam"
         return self._read(url, [("optionsRequestedPolicyVersion", 3)], project, "storage")
 
+    def project_policy(self, project: str) -> dict:
+        """The project's own IAM policy, whose audit configs say which Data
+        Access logs it writes."""
+        url = f"{RESOURCE_MANAGER}/projects/{project}:getIamPolicy"
+        body = {"options": {"requestedPolicyVersion": 3}}
+        return self._read(url, [], project, "cloudresourcemanager", body)
+
     def url_maps(self, project: str) -> list[dict]:
         """Every URL map of the project, global and regional: a load balancer
         as the metrics name it, with the backends its hosts and paths go to."""
@@ -210,8 +224,8 @@ class ServiceAdminClient(GoogleRestClient):
                 break
         return found
 
-    def _read(self, url: str, params, project: str, api: str) -> dict:
-        response = self._request(url, params)
+    def _read(self, url: str, params, project: str, api: str, body: dict | None = None) -> dict:
+        response = self._request(url, params, body)
         status = response.status_code
         if status == 200:
             return json_object(response) or {}

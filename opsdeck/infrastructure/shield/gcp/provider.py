@@ -5,22 +5,24 @@ window in buckets and, cached, what the same window came to in each earlier
 season. A probe whose metric has no series in the project is not read again
 until the cache of seasons expires, so a project costs one call per platform
 it actually uses. Changes, refused requests and an address's requests come
-from the project's Cloud Logging entries, through the reader of the GCP log provider.
+from the project's Cloud Logging entries, through the reader of the GCP log provider,
+and so do the reads of its buckets, from the Data Access audit log.
 """
 
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from opsdeck.domain.common import utc_now
-from opsdeck.domain.errors import ShieldError, ValidationError
+from opsdeck.domain.errors import ExternalServiceError, ShieldError, ValidationError
 from opsdeck.domain.logs import LogQuery, LogSource, TimeRange
 from opsdeck.domain.shield import (
     DirectSample,
     Door,
     Measure,
+    ReadSample,
     RefusedSample,
     RequestSample,
     RouteMap,
@@ -37,6 +39,7 @@ from opsdeck.infrastructure.shield.gcp.changes import changes_filter, parse_chan
 from opsdeck.infrastructure.shield.gcp.doors import ServiceAdminClient, read_doors, read_stores
 from opsdeck.infrastructure.shield.gcp.metrics import MonitoringClient, label, points, values
 from opsdeck.infrastructure.shield.gcp.platforms import PROBES, Probe
+from opsdeck.infrastructure.shield.gcp.reads import parse_reads, read_log, reads_filter
 from opsdeck.infrastructure.shield.gcp.refused import (
     address_filter,
     block_command,
@@ -258,6 +261,50 @@ class GcpShieldProvider(ShieldProvider):
                 sizes[name] = sizes.get(name, 0.0) + max(written)
         return sizes
 
+    def reads(
+        self,
+        source: LogSource,
+        start: datetime,
+        end: datetime,
+        limit: int,
+        readers: Collection[str] = (),
+        keys: Collection[str] = (),
+    ) -> ReadSample:
+        project = source.config["project"]
+        known = any(readers)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            audit = pool.submit(self._audit_policy, project)
+            newest = pool.submit(self._read_entries, source, reads_filter(project, start, end), limit)
+            others = (
+                pool.submit(
+                    self._read_entries, source, reads_filter(project, start, end, readers, keys), limit
+                )
+                if known
+                else None
+            )
+            policy, unread = audit.result()
+            try:
+                items = newest.result()
+                strangers = others.result() if others else items
+            except ExternalServiceError as error:
+                return ReadSample(log=read_log(project, policy, False, unread), problem=_reads_problem(error))
+        return ReadSample(
+            reads=tuple(parse_reads(items)),
+            capped=len(items) >= limit,
+            strangers=tuple(parse_reads(strangers)),
+            strangers_capped=len(strangers) >= limit,
+            log=read_log(project, policy, bool(items or strangers), unread),
+        )
+
+    def _audit_policy(self, project: str) -> tuple[dict | None, str]:
+        """The project's IAM policy, or why it could not be read."""
+        if self._admin is None:
+            return None, "the admin APIs are not read"
+        try:
+            return self._admin.project_policy(project), ""
+        except ShieldError as error:
+            return None, str(error)
+
     def routes(self, source: LogSource, surfaces: Sequence[Surface]) -> RouteMap:
         if self._admin is None:
             return RouteMap()
@@ -282,6 +329,17 @@ class GcpShieldProvider(ShieldProvider):
 
     def block_command(self, source: LogSource, address: str, policy: str) -> str:
         return block_command(source.config["project"], policy, address, f"{utc_now():%Y-%m-%d}")
+
+
+def _reads_problem(error: ExternalServiceError) -> str:
+    """Data Access logs are private: reading them takes more than the logs viewer."""
+    text = str(error)
+    if text.startswith("No permission"):
+        return (
+            "No permission to read the Data Access audit logs: grant roles/logging.privateLogViewer"
+            " on the project to the account behind the credentials."
+        )
+    return text
 
 
 def _is_peak(probe: Probe) -> bool:

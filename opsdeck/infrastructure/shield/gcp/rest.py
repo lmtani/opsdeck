@@ -1,4 +1,4 @@
-"""GET a Google API's JSON over REST with Application Default Credentials.
+"""Read a Google API's JSON over REST with Application Default Credentials.
 REST through httpx keeps the dependency list as it is and the clients
 testable with a mock transport.
 
@@ -58,11 +58,16 @@ class GoogleRestClient:
         self._credentials: object | None = None
         self._lock = threading.Lock()
 
-    def _request(self, url: str, params: Params = ()) -> httpx.Response:
-        """The API's answer, whatever its status; network and credential
-        problems are ShieldErrors that say what to do."""
+    def _request(self, url: str, params: Params = (), body: Mapping | None = None) -> httpx.Response:
+        """The API's answer, whatever its status, to a GET or, with a `body`,
+        a POST of it (a read some APIs spell as a POST); network and
+        credential problems are ShieldErrors that say what to do."""
         try:
-            response = self._http.get(url, params=list(params), headers=dict(self._headers()))
+            headers = dict(self._headers())
+            if body is None:
+                response = self._http.get(url, params=list(params), headers=headers)
+            else:
+                response = self._http.post(url, params=list(params), headers=headers, json=dict(body))
         except httpx.HTTPError as error:
             raise ShieldError(
                 f"{self.name} did not answer; check the network and try again. ({type(error).__name__})"

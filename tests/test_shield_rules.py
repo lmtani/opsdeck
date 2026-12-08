@@ -9,6 +9,7 @@ import pytest
 from opsdeck.domain.errors import ValidationError
 from opsdeck.domain.shield import (
     Access,
+    DataRead,
     DirectSample,
     Door,
     FailedLogin,
@@ -16,6 +17,9 @@ from opsdeck.domain.shield import (
     LoggedRequest,
     Measure,
     Reach,
+    ReaderKind,
+    ReadLog,
+    ReadSample,
     RefusedSample,
     RequestSample,
     Route,
@@ -38,6 +42,7 @@ from opsdeck.domain.shield_rules import (
     fronted,
     outermost,
     plain_path,
+    readers_digest,
     request_tags,
     signals,
     stretch,
@@ -561,3 +566,61 @@ def test_the_same_path_asked_two_ways_is_two_lines_and_only_the_top_ones_are_kep
 def test_nothing_read_is_an_empty_breakdown_with_no_pattern():
     found = behind()
     assert (found.total, found.pattern, found.since, found.asked, found.senders) == (0, None, None, (), ())
+
+
+# ----- who reads the stores ------------------------------------------------------------
+
+
+def test_readers_are_summed_up_the_ones_worth_a_look_first():
+    end = ts("2026-10-31T12:00:00Z")
+
+    def read(reader, minutes, kind=ReaderKind.PERSON, answered=True, key="", item="runs/r1/a.txt", id_=""):
+        at = end - timedelta(minutes=minutes)
+        return DataRead(
+            at, "raw", reader, kind, answered, key, "203.0.113.9", item, "gcloud", id_ or f"{reader}{minutes}"
+        )
+
+    busy = [
+        read("job@proj-x.iam.gserviceaccount.com", n, ReaderKind.SERVICE, item=f"runs/r{n % 2}/x")
+        for n in range(4)
+    ]
+    keyed = DataRead(
+        end - timedelta(minutes=30),
+        "raw",
+        "etl@proj-y.iam.gserviceaccount.com",
+        ReaderKind.SERVICE,
+        True,
+        key="k1",
+        item="runs/r1/a.txt",
+        id="etl",
+        home="proj-y",
+    )
+    nobody = [
+        read("", 40, ReaderKind.ANONYMOUS, item="index.html"),
+        read("", 41, ReaderKind.ANONYMOUS, answered=False),
+    ]
+    listing = read("ana@example.com", 50, item="")
+    sample = ReadSample(
+        reads=(*busy, busy[0]),  # one read twice: counted once
+        capped=True,
+        strangers=(keyed, *nobody, listing, busy[0]),
+        log=ReadLog(True),
+    )
+    found = readers_digest(sample, end - timedelta(hours=1), end)
+    assert [(item.name, item.answered, item.refused) for item in found.readers] == [
+        ("", 1, 1),  # read without signing in
+        ("etl@proj-y.iam.gserviceaccount.com", 1, 0),  # with a key
+        ("job@proj-x.iam.gserviceaccount.com", 4, 0),
+        ("ana@example.com", 1, 0),
+    ]
+    job = found.readers[2]
+    assert (job.items, job.stores, job.folders) == (
+        2,
+        (("raw", 4),),
+        (("raw/runs/r0/", 2), ("raw/runs/r1/", 2)),
+    )
+    assert (job.first, job.last) == (end - timedelta(minutes=3), end)
+    assert found.readers[1].keys == ("k1",) and found.readers[3].items == 0  # a listing reads no file
+    assert (found.readers[1].home, job.home) == ("proj-y", "")  # where the account belongs, when told
+    assert (found.total, found.answered, found.capped) == (8, 7, True)
+    assert found.since == end - timedelta(minutes=3)  # the oldest of the newest reads

@@ -10,6 +10,10 @@ surfaces with traffic and a quiet service is not a new one. Routes are read
 whole per place, and so are the stores, which are listed whatever their
 traffic: one that appears in a list already known is news, and one missing
 from a list just read is gone.
+
+The readers of the stores' files are kept the same way, as a list that only
+grows: a reader is news once the list is known, a reader who stops reading
+is not gone, and a key one of them signs in with is added to what it had.
 """
 
 from abc import ABC, abstractmethod
@@ -18,7 +22,17 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 
-from opsdeck.domain.shield import Access, Door, Level, Reach, RouteMap, Surface, SurfaceRole
+from opsdeck.domain.shield import (
+    Access,
+    DataRead,
+    Door,
+    Level,
+    Reach,
+    ReaderKind,
+    RouteMap,
+    Surface,
+    SurfaceRole,
+)
 
 Facts = Mapping[str, str | tuple[str, ...]]
 
@@ -27,6 +41,7 @@ Facts = Mapping[str, str | tuple[str, ...]]
 SETTLE = timedelta(days=7)
 
 STORES = "stores"  # the place entrance of a list of stores, as opposed to routes
+READERS = "readers"  # the place entrance of the readers of the stores
 
 # How much each value of a fact lets in: a higher one is an opening.
 _RANKED: dict[str, dict[str, int]] = {
@@ -35,13 +50,14 @@ _RANKED: dict[str, dict[str, int]] = {
     "gateway": {Access.SIGN_IN: 0, Access.OPEN: 1},
 }
 _GUARDS = ("policy", "sign_in")  # a value stands guard; "" = nothing does
-_LISTS = ("networks", "cautions")  # every item lets more in, or weakens what is there
+_LISTS = ("networks", "cautions", "keys")  # every item lets more in, or weakens what is there
 
 
 class EntranceKind(StrEnum):
     DOOR = "door"
     ROUTE = "route"
     PLACE = "place"  # a place whose routes (or stores) were read whole, so a new one there is news
+    READER = "reader"  # an account that reads the stores' files ("" = nobody signed in)
 
 
 class Shift(StrEnum):
@@ -53,8 +69,9 @@ class Shift(StrEnum):
 @dataclass(frozen=True)
 class Entrance:
     """What is watched for changes: a door (`surface`), a route (`gateway`,
-    its own `name`, the `scope` it lives in) or a place (`scope`), whose
-    `name` says what was read whole there: "" its routes, `STORES` its stores."""
+    its own `name`, the `scope` it lives in), a place (`scope`), whose
+    `name` says what was read whole there ("" its routes, `STORES` its
+    stores, `READERS` who reads them) or a reader (`name`)."""
 
     kind: EntranceKind
     surface: Surface | None = None
@@ -78,15 +95,29 @@ class Entrance:
     def place(cls, scope: str = "", of: str = "") -> "Entrance":
         return cls(EntranceKind.PLACE, name=of, scope=scope)
 
+    @classmethod
+    def reader(cls, name: str, scope: str = "") -> "Entrance":
+        return cls(EntranceKind.READER, name=name, scope=scope)
+
     @property
     def listed_in(self) -> "Entrance | None":
         """The place entrance of the whole list it belongs to: a route's
-        place, a store's list. None for what is only read when it has traffic."""
+        place, a store's list, the readers'. None for what is only read when
+        it has traffic."""
         if self.kind is EntranceKind.ROUTE:
             return Entrance.place(self.scope)
+        if self.kind is EntranceKind.READER:
+            return Entrance.place(self.scope, READERS)
         if self.surface is not None and self.surface.role is SurfaceRole.STORAGE:
             return Entrance.place(self.scope, STORES)
         return None
+
+    @property
+    def accumulates(self) -> bool:
+        """Whether a reading tells only part of it: a reader read today says
+        nothing about the ones who did not read, nor about the keys it did
+        not use today."""
+        return self.kind is EntranceKind.READER
 
     @property
     def key(self) -> str:
@@ -234,6 +265,38 @@ def exposures(
     return found
 
 
+def reader_exposures(reads: Iterable[DataRead]) -> list[Exposure]:
+    """The readers' list, read, and every reader who was answered, with the
+    keys it signed in with. A reader who was only refused read nothing."""
+    keys: dict[str, set[str]] = {}
+    kinds: dict[str, ReaderKind] = {}
+    for read in reads:
+        if read.answered:
+            keys.setdefault(read.reader, set()).update([read.key] if read.key else [])
+            kinds.setdefault(read.reader, read.kind)
+    found = [Exposure(Entrance.place(of=READERS))]
+    found.extend(
+        Exposure(Entrance.reader(name), {"kind": kinds[name].value, "keys": tuple(sorted(keys[name]))})
+        for name in sorted(keys)
+    )
+    return found
+
+
+def known_readers(baselines: Iterable[Baseline]) -> tuple[set[str], set[str]]:
+    """The readers a source's baselines know, accepted or not, and every key
+    they were seen with: whoever else reads is a stranger."""
+    readers: set[str] = set()
+    keys: set[str] = set()
+    for baseline in baselines:
+        if baseline.entrance.kind is not EntranceKind.READER:
+            continue
+        readers.add(baseline.entrance.name)
+        for facts in (baseline.accepted, baseline.current):
+            found = (facts or {}).get("keys", ())
+            keys.update(found if isinstance(found, tuple) else (found,))
+    return readers, keys
+
+
 # ----- what changed -----------------------------------------------------------------
 
 
@@ -281,11 +344,14 @@ def _guarded(facts: Facts) -> bool:
 def stands_open(entrance: Entrance, facts: Facts | None) -> bool:
     """Whether anyone on the internet gets to it: a database any network may
     connect to, a service or a store that asks nobody anything and is not
-    internal, a route with neither a policy nor a sign-in."""
+    internal, a route with neither a policy nor a sign-in, files read by
+    nobody signed in."""
     if facts is None:
         return False
     if entrance.kind is EntranceKind.ROUTE:
         return not facts.get("policy") and not facts.get("sign_in")
+    if entrance.kind is EntranceKind.READER:
+        return facts.get("kind") == ReaderKind.ANONYMOUS
     if entrance.surface is None or "reach" not in facts:
         return False
     if entrance.surface.role is SurfaceRole.DATABASE:
@@ -295,7 +361,8 @@ def stands_open(entrance: Entrance, facts: Facts | None) -> bool:
 
 def change(baseline: Baseline) -> ExposureChange | None:
     """What differs in a baseline whose current facts are not the accepted
-    ones, None when nothing does."""
+    ones, None when nothing does. A new reader is worth a look, and one who
+    read without signing in is an alert."""
     if baseline.noticed_at is None:
         return None
     entrance, accepted, current = baseline.entrance, baseline.accepted, baseline.current
@@ -306,7 +373,9 @@ def change(baseline: Baseline) -> ExposureChange | None:
         level = Level.INFO
         if opened and stands_open(entrance, current):
             # a new door standing open is as bad as one that opened
-            level = Level.ALERT if entrance.kind is EntranceKind.DOOR else Level.WATCH
+            level = Level.ALERT if entrance.kind is not EntranceKind.ROUTE else Level.WATCH
+        elif opened and entrance.kind is EntranceKind.READER:
+            level = Level.WATCH
         return ExposureChange(
             entrance,
             Shift.OPENED if opened else Shift.CLOSED,
@@ -351,17 +420,26 @@ class Observation:
     deleted: tuple[str, ...] = ()  # keys
 
 
-def _known(kept: Facts | None, facts: Facts) -> dict[str, str | tuple[str, ...]]:
-    """The facts of a reading, a fact it could not tell staying as it was."""
-    return {**(kept or {}), **facts}
+def _known(entrance: Entrance, kept: Facts | None, facts: Facts) -> dict[str, str | tuple[str, ...]]:
+    """The facts of a reading, a fact it could not tell staying as it was;
+    for what a reading tells only part of, the items of a list fact are
+    added to the ones kept."""
+    known = {**(kept or {}), **facts}
+    if entrance.accumulates and kept:
+        for fact, value in facts.items():
+            was = kept.get(fact)
+            if isinstance(value, tuple) and isinstance(was, tuple):
+                known[fact] = tuple(sorted({*was, *value}))
+    return known
 
 
 def observe(source_id: str, kept: Iterable[Baseline], seen: Iterable[Exposure], now: datetime) -> Observation:
     """Compares a reading with the baselines of its source. What is seen for
-    the first time becomes its own baseline, except a route or a store in a
-    list read before (`Entrance.listed_in`): that one appeared. One missing
-    from a list just read is gone; any other door missing says nothing, since
-    only the surfaces with traffic are read. Informational changes older than
+    the first time becomes its own baseline, except a route, a store or a
+    reader in a list read before (`Entrance.listed_in`): that one appeared.
+    A route or a store missing from a list just read is gone; any other
+    door missing says nothing, since only the surfaces with traffic are
+    read, and neither does a reader. Informational changes older than
     `SETTLE` are accepted."""
     before = {baseline.key: baseline for baseline in kept}
     after: dict[str, Baseline | None] = {}
@@ -378,7 +456,7 @@ def observe(source_id: str, kept: Iterable[Baseline], seen: Iterable[Exposure], 
                 source_id, entrance, None if news else facts, now, facts, now if news else None
             )
             continue
-        facts = _known(baseline.current, exposure.facts)
+        facts = _known(entrance, baseline.current, exposure.facts)
         if facts == baseline.current:
             continue
         if baseline.accepted is not None and not drifts(baseline.accepted, facts):
@@ -388,7 +466,7 @@ def observe(source_id: str, kept: Iterable[Baseline], seen: Iterable[Exposure], 
             after[key] = replace(baseline, current=facts, noticed_at=now)
     for key, baseline in before.items():
         listed_in = baseline.entrance.listed_in
-        if listed_in is None or listed_in.key not in lists or key in found:
+        if listed_in is None or listed_in.key not in lists or key in found or baseline.entrance.accumulates:
             continue
         if baseline.accepted is None:
             after[key] = None  # it came and went before anyone accepted it

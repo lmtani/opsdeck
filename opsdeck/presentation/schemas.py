@@ -35,6 +35,7 @@ from opsdeck.domain.shield import (
     Level,
     Measure,
     Reach,
+    ReaderKind,
     ShieldOverview,
     ShieldWindow,
     SignalKind,
@@ -919,7 +920,9 @@ class DriftOut(BaseModel):
 
 
 class EntranceOut(BaseModel):
-    """What changed: a door (`surface`) or a route (`gateway` and `name`)."""
+    """What changed: a door (`surface`), a route (`gateway` and `name`), a
+    reader of the stores (`name`, "" = nobody signed in) or a whole list
+    (`place`)."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -972,6 +975,64 @@ class EntrancesOut(BaseModel):
     doors: list[DoorOut]
     routes: list[RouteOut]
     unread: dict[str, str] = {}
+    changes: list[ExposureChangeOut] = []
+
+
+class ReaderOut(BaseModel):
+    """One reader of the stores' files ("" = nobody signed in): reads
+    `answered` and `refused`, distinct `items` read, the stores and folders
+    it read most, the keys it signed in with, where from and with what, and
+    the `home` its account belongs to ("" = unknown)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    kind: ReaderKind
+    answered: int
+    refused: int
+    items: int
+    stores: list[tuple[str, int]]
+    folders: list[tuple[str, int]]
+    keys: list[str]
+    addresses: list[tuple[str, int]]
+    distinct_addresses: int
+    agents: list[tuple[str, int]]
+    first: datetime
+    last: datetime
+    home: str = ""
+
+
+class ReadLogOut(BaseModel):
+    """Whether reads are logged (null = unknown, `detail` says why); when
+    not, `detail` says how to turn that on and `url` where. `exempted` are
+    the accounts whose reads are never logged."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    logged: bool | None = None
+    detail: str = ""
+    url: str = ""
+    exempted: list[str] = []
+
+
+class ReadersDigestOut(BaseModel):
+    """Who read the stores over [start, end), the ones worth a look first;
+    `capped` = only the newest reads were read, back to `since`, while the
+    strangers' (readers and keys not known yet) were read apart, whole unless
+    `strangers_capped`. `changes` are those still waiting to be accepted."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    start: datetime
+    end: datetime
+    total: int
+    answered: int
+    capped: bool
+    since: datetime | None
+    strangers_capped: bool
+    readers: list[ReaderOut]
+    log: ReadLogOut
+    problem: str = ""
     changes: list[ExposureChangeOut] = []
 
 

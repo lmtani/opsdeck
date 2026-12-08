@@ -1,7 +1,7 @@
 """The shield's pure rules: when a measure stands out, what a request looks
 like, which layer's record of a request counts, who is being refused the
-most, what one address did, what reaches the services past the gateways and
-what is behind one surface's requests.
+most, what one address did, what reaches the services past the gateways,
+what is behind one surface's requests and who reads the stores.
 No I/O; every threshold is a constant below, so a signal can always be
 explained ("4xx: 1,204 against a usual 190, the week's highest 310").
 """
@@ -18,12 +18,16 @@ from opsdeck.domain.shield import (
     MIN_SEASONS,
     REQUEST_MEASURES,
     Access,
+    DataRead,
     DirectSample,
     Door,
     FailedLogin,
     Level,
     LoggedRequest,
     Measure,
+    ReaderKind,
+    ReadLog,
+    ReadSample,
     RefusedSample,
     RequestSample,
     RouteMap,
@@ -731,6 +735,120 @@ def breakdown(sample: RequestSample, start: datetime, end: datetime) -> Breakdow
         distinct_senders=len(senders),
         direct=sum(1 for request in requests if request.direct),
         pattern=_pattern(requests, outside, senders[0].count if senders else 0),
+    )
+
+
+# ----- who reads the stores ---------------------------------------------------------
+
+FOLDERS = 5
+AGENTS = 3
+
+
+@dataclass(frozen=True)
+class Reader:
+    """One reader of the stores' files ("" = nobody signed in): how many of
+    its reads were `answered` and `refused`, the distinct `items` it read,
+    the stores and the folders it read most (a folder named with its store),
+    the keys it signed in with, where it read from and with what, and the
+    place its account belongs to ("" = unknown)."""
+
+    name: str
+    kind: ReaderKind
+    answered: int
+    refused: int
+    items: int
+    stores: tuple[tuple[str, int], ...]
+    folders: tuple[tuple[str, int], ...]
+    keys: tuple[str, ...]
+    addresses: tuple[tuple[str, int], ...]
+    distinct_addresses: int
+    agents: tuple[tuple[str, int], ...]
+    first: datetime
+    last: datetime
+    home: str = ""
+
+
+@dataclass(frozen=True)
+class ReadersDigest:
+    """Who read the stores over [start, end), the ones worth a look first:
+    answered without signing in, then signed in with a key, then the busiest.
+    `since` is the oldest of the newest reads: with `capped`, older ones
+    exist beyond it and the busiest readers' counts are lower bounds; the
+    strangers' are whole unless `strangers_capped`."""
+
+    start: datetime
+    end: datetime
+    total: int
+    answered: int
+    capped: bool
+    since: datetime | None
+    strangers_capped: bool
+    readers: tuple[Reader, ...]
+    log: ReadLog
+    problem: str = ""
+
+
+def merged_reads(sample: ReadSample) -> list[DataRead]:
+    """The sample's reads and its strangers', each read once."""
+    seen: set[str] = set()
+    found: list[DataRead] = []
+    for read in (*sample.reads, *sample.strangers):
+        if read.id and read.id in seen:
+            continue
+        seen.add(read.id)
+        found.append(read)
+    return found
+
+
+def _folder(read: DataRead) -> str:
+    folder, slash, _ = read.item.rpartition("/")
+    return f"{read.store}/{folder}{slash}"
+
+
+def _reader(name: str, reads: list[DataRead]) -> Reader:
+    answered = [read for read in reads if read.answered]
+    addresses = _ranked(Counter(read.address for read in reads if read.address))
+    return Reader(
+        name=name,
+        kind=reads[0].kind,
+        answered=len(answered),
+        refused=len(reads) - len(answered),
+        items=len({(read.store, read.item) for read in answered if read.item}),
+        stores=_ranked(Counter(read.store for read in answered)),
+        folders=_ranked(Counter(_folder(read) for read in answered if read.item))[:FOLDERS],
+        keys=tuple(sorted({read.key for read in reads if read.key})),
+        addresses=addresses[:SENDERS],
+        distinct_addresses=len(addresses),
+        agents=_ranked(Counter(read.agent for read in reads if read.agent))[:AGENTS],
+        first=min(read.at for read in reads),
+        last=max(read.at for read in reads),
+        home=next((read.home for read in reads if read.home), ""),
+    )
+
+
+def _reader_order(reader: Reader) -> tuple:
+    open_ = reader.kind is ReaderKind.ANONYMOUS and reader.answered > 0
+    return (not open_, not reader.keys, -reader.answered, -reader.refused, reader.name)
+
+
+def readers_digest(sample: ReadSample, start: datetime, end: datetime) -> ReadersDigest:
+    """Who read what over the interval, one Reader per account."""
+    reads = merged_reads(sample)
+    by_reader: dict[str, list[DataRead]] = {}
+    for read in reads:
+        by_reader.setdefault(read.reader, []).append(read)
+    readers = sorted((_reader(name, items) for name, items in by_reader.items()), key=_reader_order)
+    return ReadersDigest(
+        start=start,
+        end=end,
+        total=len(reads),
+        answered=sum(1 for read in reads if read.answered),
+        capped=sample.capped,
+        since=min((read.at for read in sample.reads), default=None),
+        strangers_capped=sample.strangers_capped,
+        readers=tuple(readers),
+        log=sample.log,
+        problem=sample.problem,
     )
 
 

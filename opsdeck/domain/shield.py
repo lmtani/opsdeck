@@ -1,6 +1,6 @@
 """Shield context: what faces the internet in each log source's project, how
 its traffic compares with what is usual, who changed its access and defenses,
-and who is being refused.
+who is being refused and who reads the files it keeps.
 
 Nothing here knows a cloud. A ShieldProvider (one per LogSourceKind) finds the
 surfaces a project has, whatever its infrastructure, and reports each one in
@@ -10,7 +10,7 @@ has no surface with the PROTECTION role.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -277,6 +277,68 @@ class Stores:
         return not self.problem
 
 
+class ReaderKind(StrEnum):
+    """Who read a store's files."""
+
+    PERSON = "person"  # someone's own account
+    SERVICE = "service"  # a workload's account
+    FEDERATED = "federated"  # an identity from outside the provider, let in through federation
+    ANONYMOUS = "anonymous"  # nobody signed in: the file stood open to anyone
+
+
+@dataclass(frozen=True)
+class DataRead:
+    """One read of a store's files, answered or refused, as the provider's
+    audit log tells it: the `store`, the `reader` ("" = nobody signed in),
+    the long-lived `key` it signed in with ("" = none), the `item` read (""
+    = a listing), the address and the user agent it sent, and the `home`
+    the reader's account belongs to when the provider can tell (a workload
+    account of another place, say; "" = unknown). `id` is the entry's own,
+    so that one read in two samples counts once."""
+
+    at: datetime
+    store: str
+    reader: str
+    kind: ReaderKind
+    answered: bool
+    key: str = ""
+    address: str = ""
+    item: str = ""
+    agent: str = ""
+    id: str = ""
+    home: str = ""
+
+
+@dataclass(frozen=True)
+class ReadLog:
+    """Whether the provider logs the reads of the source's stores (`logged`
+    None = it could not tell, with the reason in `detail`); otherwise
+    `detail` says how to turn that on, in the provider's words, and `url`
+    where. `exempted` are the accounts whose reads are never logged."""
+
+    logged: bool | None = None
+    detail: str = ""
+    url: str = ""
+    exempted: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReadSample:
+    """The reads of the source's stores in [start, end): the newest ones
+    (`reads`) and, read apart with a cap of their own, the `strangers`':
+    reads by accounts or with keys the caller did not name as known, or by
+    nobody signed in, so that a busy job does not push a newcomer's few
+    reads out of the reading. `capped` as in RefusedSample;
+    `problem` says why they could not be read."""
+
+    reads: tuple[DataRead, ...] = ()
+    capped: bool = False
+    strangers: tuple[DataRead, ...] = ()
+    strangers_capped: bool = False
+    log: ReadLog = field(default_factory=ReadLog)
+    problem: str = ""
+
+
 @dataclass(frozen=True)
 class RouteMap:
     """The routes of a source, and the places whose routes could not be read
@@ -499,6 +561,23 @@ class ShieldProvider(ABC):
         stand open first. A store whose permissions cannot be read has a door
         with no access, and `detail` says why; a list that cannot be read is
         a `problem`, never an error."""
+
+    @abstractmethod
+    def reads(
+        self,
+        source: LogSource,
+        start: datetime,
+        end: datetime,
+        limit: int,
+        readers: Collection[str] = (),
+        keys: Collection[str] = (),
+    ) -> ReadSample:
+        """Who read the files of the source's own stores in [start, end): the
+        newest `limit` reads and the newest `limit` of the strangers, i.e. of
+        any reader not among `readers`, any key not among `keys` and nobody
+        signed in (all of them when no reader is known). Says whether such
+        reads are logged at all. Never an error: a reading that fails is a
+        `problem`."""
 
     @abstractmethod
     def routes(self, source: LogSource, surfaces: Sequence[Surface]) -> RouteMap:

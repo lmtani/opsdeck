@@ -1,8 +1,9 @@
 """Use cases of the shield context: each source's surfaces and what stands
 out on them, the changes to its access and defenses, who is refused, what
 reaches its services past the gateways, what is behind one surface's requests,
-what one address did across every source and whether a source lets more in
-than it did when its doors and routes were last accepted."""
+what one address did across every source, who reads the files of its stores
+and whether a source lets more in than it did when its doors, routes and
+readers were last accepted."""
 
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -34,29 +35,39 @@ from opsdeck.domain.shield import (
     shield_window,
 )
 from opsdeck.domain.shield_exposure import (
+    READERS,
     BaselineRepository,
+    Entrance,
     Exposure,
     ExposureChange,
     accept,
     exposures,
+    known_readers,
     observe,
     pending,
+    reader_exposures,
 )
 from opsdeck.domain.shield_rules import (
     AddressTrail,
     Breakdown,
     DirectDigest,
+    ReadersDigest,
     RefusedDigest,
     breakdown,
     by_urgency,
     digest,
     direct_digest,
     fronted,
+    merged_reads,
+    readers_digest,
     signals,
     trail,
 )
 
 KEPT_MAX = 256  # readings kept at most; the expired ones go when it is reached
+# Reads at most to meet a source's readers the first time: each one reads past
+# the readers already met, and a busy project's week can take ten.
+MEET_ROUNDS = 12
 
 
 @dataclass(frozen=True)
@@ -71,8 +82,8 @@ class ChangeLog:
 @dataclass(frozen=True)
 class Standing:
     """How a source stands over the last hour: its signals by level and the
-    doors and routes that let more in than what was accepted (`exposure`),
-    or why it could not be read."""
+    doors, routes and readers that let more in than what was accepted
+    (`exposure`), or why it could not be read."""
 
     source_id: str
     signals: tuple[Signal, ...] = ()  # the most urgent first
@@ -103,6 +114,15 @@ class Entrances:
     doors: tuple[Door, ...] = ()
     routes: tuple[Route, ...] = ()
     unread: Mapping[str, str] = field(default_factory=dict)
+    changes: tuple[ExposureChange, ...] = ()
+
+
+@dataclass(frozen=True)
+class Readers:
+    """Who read the files of a source's stores over a window, and the
+    changes still waiting to be accepted, its new readers among them."""
+
+    digest: ReadersDigest
     changes: tuple[ExposureChange, ...] = ()
 
 
@@ -181,6 +201,8 @@ class ShieldService:
         address_limit: int = 1000,
         direct_limit: int = 1000,
         behind_limit: int = 500,
+        reads_limit: int = 1000,
+        readers_span: timedelta = timedelta(days=7),
         doors_interval: timedelta = timedelta(minutes=10),
         workers: int = 4,
     ):
@@ -195,6 +217,8 @@ class ShieldService:
         self._address_limit = address_limit
         self._direct_limit = direct_limit
         self._behind_limit = behind_limit
+        self._reads_limit = reads_limit
+        self._readers_span = readers_span
         self._doors_interval = doors_interval
         self._workers = workers
         self._kept: dict[tuple, tuple[datetime, object]] = {}
@@ -286,6 +310,57 @@ class ShieldService:
             return found
 
         return self._kept_or_read(("stores", source.id), read, self._doors_interval)
+
+    def readers(self, source_id: str, window: ShieldWindow | str) -> Readers:
+        """Who read the files of the source's stores over the window, from the
+        newest `reads_limit` reads and the newest `reads_limit` of the
+        strangers, the readers and keys the baselines do not know yet. Each
+        reading is compared with the baselines, where a reader new to the
+        list is news. The list is first made from the last `readers_span`,
+        read until no stranger is left, so that whoever reads once a week is
+        not news on the first day. Nothing is compared while reads are not
+        logged, or cannot be read."""
+        source, provider = self._source(source_id)
+        chosen = shield_window(window)
+
+        def read(now: datetime) -> ReadersDigest:
+            start = now - chosen.span
+            with self._lock:  # two windows read at once must not meet the readers twice
+                meeting = self._reading.setdefault(("meet", source.id), threading.Lock())
+            with meeting:
+                if Entrance.place(of=READERS).key not in {
+                    item.key for item in self._baselines.of_source(source.id)
+                }:
+                    self._meet_readers(source, provider, now)
+            readers, keys = known_readers(self._baselines.of_source(source.id))
+            sample = provider.reads(source, start, now, self._reads_limit, readers, keys)
+            if not sample.problem and sample.log.logged:
+                self._observe(source, reader_exposures(merged_reads(sample)), now)
+            return readers_digest(sample, start, now)
+
+        found = self._kept_or_read(("readers", source.id, chosen), read)
+        return Readers(found, self._changes(source))
+
+    def _meet_readers(self, source: LogSource, provider: ShieldProvider, now: datetime) -> None:
+        """The first list of a source's readers: everyone who read over the
+        last `readers_span`, each round reading past the ones already met."""
+        start = now - self._readers_span
+        readers: set[str] = set()
+        keys: set[str] = set()
+        met = []
+        for _ in range(MEET_ROUNDS):
+            sample = provider.reads(source, start, now, self._reads_limit, readers, keys)
+            if sample.problem or not sample.log.logged:
+                return
+            found = [read for read in merged_reads(sample) if read.answered]
+            met += found
+            names = {read.reader for read in found}
+            used = {read.key for read in found if read.key}
+            if not sample.strangers_capped or (names <= readers and used <= keys):
+                break
+            readers |= names
+            keys |= used
+        self._observe(source, reader_exposures(met), now)
 
     def accept(self, source_id: str, keys: Sequence[str]) -> tuple[ExposureChange, ...]:
         """Takes what the named doors and routes let in now as what the user
@@ -395,6 +470,8 @@ class ShieldService:
 
     def _standing(self, source: LogSource) -> Standing:
         self.stores(source.id)  # whole lists, read whatever the traffic says
+        with suppress(ExternalServiceError):  # a reading that fails says so in the tab
+            self.readers(source.id, ShieldWindow.H1)
         try:
             overview = self.overview(source.id, ShieldWindow.H1)
         except ExternalServiceError as error:

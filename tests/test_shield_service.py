@@ -10,11 +10,14 @@ from opsdeck.domain.errors import NotFoundError, ShieldError, ValidationError
 from opsdeck.domain.logs import LogSourceKind
 from opsdeck.domain.shield import (
     Access,
+    DataRead,
     Door,
     Level,
     LoggedRequest,
     Measure,
     Reach,
+    ReaderKind,
+    ReadLog,
     Route,
     RouteMap,
     ShieldWindow,
@@ -487,3 +490,77 @@ def test_a_kind_without_a_shield_is_refused_and_left_out_of_standing():
     with pytest.raises(ValidationError, match="cannot read"):
         service.overview("s1", "1h")
     assert service.standing() == []
+
+
+def data_read(reader, ago, kind=ReaderKind.PERSON, answered=True, key="", item="runs/a.txt"):
+    at = ts("2026-10-31T12:00:30Z") - ago
+    return DataRead(at, "raw", reader, kind, answered, key=key, item=item, id=f"{reader}-{at.isoformat()}")
+
+
+def test_the_first_readers_are_met_over_the_last_week_and_a_new_one_is_a_watch():
+    provider, clock = FakeShieldProvider(), Clock()
+    service = ShieldService(
+        {LogSourceKind.GCP: provider},
+        InMemorySourceRepository([SOURCE]),
+        InMemoryBaselineRepository(),
+        clock=clock,
+        reads_limit=2,
+    )
+    busy = [
+        data_read("job@proj-x.iam.gserviceaccount.com", timedelta(minutes=n), ReaderKind.SERVICE)
+        for n in range(5)
+    ]
+    weekly = data_read("ana@example.com", timedelta(days=5))
+    provider.data_reads = [*busy, weekly]
+    found = service.readers("s1", "1h")
+    assert found.changes == ()  # whoever read over the last week is the baseline
+    assert [reader.name for reader in found.digest.readers] == ["job@proj-x.iam.gserviceaccount.com"]
+    # the busy job filled the first read: a second one read past it and met ana
+    first, second = provider.asked_reads[:2]
+    assert first[0] == ts("2026-10-24T12:00:30Z") and first[2] == set()
+    assert second[2] == {"job@proj-x.iam.gserviceaccount.com"}
+    # a newcomer is news, whatever the busy job does
+    provider.data_reads.append(data_read("bob@example.com", timedelta(seconds=10)))
+    clock.tick(minutes=2)
+    (told,) = service.readers("s1", "1h").changes
+    assert (told.key, told.appeared, told.level) == ("reader|||bob@example.com", True, Level.WATCH)
+    assert provider.asked_reads[-1][2] == {"job@proj-x.iam.gserviceaccount.com", "ana@example.com"}
+    standing = service.standing()
+    assert (standing[0].watches, standing[0].exposure) == (1, (told,))
+    assert service.accept("s1", [told.key]) == ()
+
+
+def test_files_read_without_signing_in_are_an_alert(world):
+    provider, clock, service = world
+    provider.data_reads = [data_read("ana@example.com", timedelta(minutes=3))]
+    service.readers("s1", "6h")
+    provider.data_reads.append(data_read("", timedelta(minutes=1), ReaderKind.ANONYMOUS, item="index.html"))
+    provider.data_reads.append(data_read("", timedelta(minutes=2), ReaderKind.ANONYMOUS, answered=False))
+    clock.tick(minutes=2)
+    found = service.readers("s1", "6h")
+    assert [(reader.name, reader.answered, reader.refused) for reader in found.digest.readers] == [
+        ("", 1, 1),
+        ("ana@example.com", 1, 0),
+    ]
+    (told,) = found.changes
+    assert (told.key, told.level) == ("reader|||", Level.ALERT)
+
+
+def test_readers_are_kept_a_minute_and_compared_only_when_their_reads_are_logged(world):
+    provider, clock, service = world
+    provider.read_log = ReadLog(False, "Reads of Cloud Storage are not logged in this project.")
+    found = service.readers("s1", "1h")
+    assert found.digest.log.logged is False and service._baselines.of_source("s1") == []
+    service.readers("s1", "1h")
+    assert len(provider.asked_reads) == 2  # one meeting round and one reading, then kept
+    provider.read_log = ReadLog(True)
+    provider.reads_problem = "No permission to read the Data Access audit logs."
+    clock.tick(minutes=2)
+    assert service.readers("s1", "1h").digest.problem == provider.reads_problem
+    assert service._baselines.of_source("s1") == []
+    provider.reads_problem = ""
+    clock.tick(minutes=2)
+    service.readers("s1", "1h")
+    assert [item.key for item in service._baselines.of_source("s1")] == ["place|||readers"]
+    with pytest.raises(NotFoundError):
+        service.readers("nope", "1h")

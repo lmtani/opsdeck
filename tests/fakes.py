@@ -39,10 +39,13 @@ from opsdeck.domain.logs import (
 )
 from opsdeck.domain.settings import AppSettings, SettingsRepository
 from opsdeck.domain.shield import (
+    DataRead,
     DirectSample,
     Door,
     LoggedRequest,
     Measure,
+    ReadLog,
+    ReadSample,
     RefusedSample,
     RequestSample,
     RouteMap,
@@ -173,6 +176,10 @@ class FakeShieldProvider(ShieldProvider):
         self.route_map = RouteMap()
         self.store_list = Stores()
         self.asked_stores: list = []
+        self.data_reads: list[DataRead] = []
+        self.read_log = ReadLog(True)
+        self.reads_problem = ""
+        self.asked_reads: list = []  # (start, end, readers, keys)
         self.capped = False
         self.error: Exception | None = None
         self.frames: list = []
@@ -225,6 +232,30 @@ class FakeShieldProvider(ShieldProvider):
     def stores(self, source):
         self.asked_stores.append(source.id)
         return self.store_list
+
+    def reads(self, source, start, end, limit, readers=(), keys=()):
+        """Like the real one: the newest `limit` reads, and the newest
+        `limit` of readers or keys not named (everyone, when none is)."""
+        self.asked_reads.append((start, end, set(readers), set(keys)))
+        if self.reads_problem:
+            return ReadSample(log=self.read_log, problem=self.reads_problem)
+        inside = sorted(
+            (read for read in self.data_reads if start <= read.at < end), key=lambda read: read.at
+        )
+        inside.reverse()
+        known = {name for name in readers if name}
+        strangers = [
+            read
+            for read in inside
+            if not known or read.reader not in known or (read.key and read.key not in keys)
+        ]
+        return ReadSample(
+            reads=tuple(inside[:limit]),
+            capped=len(inside) >= limit,
+            strangers=tuple(strangers[:limit]),
+            strangers_capped=len(strangers) >= limit,
+            log=self.read_log,
+        )
 
     def routes(self, source, surfaces):
         self.asked_routes.append((source.id, tuple(surfaces)))

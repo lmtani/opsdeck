@@ -9,7 +9,7 @@ import httpx
 import pytest
 from google.auth import exceptions as auth_exceptions
 
-from opsdeck.domain.errors import ShieldError, ValidationError
+from opsdeck.domain.errors import LogProviderError, ShieldError, ValidationError
 from opsdeck.domain.shield import (
     Access,
     ChangeKind,
@@ -17,6 +17,7 @@ from opsdeck.domain.shield import (
     Level,
     Measure,
     Reach,
+    ReaderKind,
     Route,
     RouteMap,
     ShieldFrame,
@@ -39,6 +40,7 @@ from opsdeck.infrastructure.shield.gcp.doors import (
 from opsdeck.infrastructure.shield.gcp.metrics import MonitoringClient, points
 from opsdeck.infrastructure.shield.gcp.platforms import PROBES
 from opsdeck.infrastructure.shield.gcp.provider import GcpShieldProvider, seasons_ttl
+from opsdeck.infrastructure.shield.gcp.reads import home, parse_reads, read_log, reads_filter
 from opsdeck.infrastructure.shield.gcp.refused import (
     address_filter,
     block_command,
@@ -1498,3 +1500,176 @@ def test_routes_are_read_per_project_and_an_unreadable_one_says_why():
         "europe-west1/networkEndpointGroups",
         "us-east1/networkEndpointGroups",
     ]
+
+
+# ----- who reads the buckets ---------------------------------------------------------------------
+
+
+def data_access(
+    bucket_name="raw",
+    obj="runs/r1/a.txt",
+    who="ana@example.com",
+    method="storage.objects.get",
+    code=None,
+    key="",
+    timestamp="2026-10-31T11:58:00Z",
+    insert="e1",
+):
+    """A Data Access entry of Cloud Storage, trimmed to what the parser reads."""
+    authentication = {"principalEmail": who} if who else {}
+    if key:
+        authentication["serviceAccountKeyName"] = (
+            f"//iam.googleapis.com/projects/proj-x/serviceAccounts/{who}/keys/{key}"
+        )
+    payload = {
+        "methodName": method,
+        "authenticationInfo": authentication,
+        "requestMetadata": {"callerIp": "203.0.113.9", "callerSuppliedUserAgent": "gcloud-python/2.19.0"},
+        "resourceName": f"projects/_/buckets/{bucket_name}" + (f"/objects/{obj}" if obj else ""),
+    }
+    if code is not None:
+        payload["status"] = {"code": code, "message": "PERMISSION_DENIED"}
+    return {
+        "insertId": insert,
+        "timestamp": timestamp,
+        "resource": {"type": "gcs_bucket", "labels": {"bucket_name": bucket_name, "project_id": "proj-x"}},
+        "protoPayload": payload,
+    }
+
+
+def test_the_reads_filter_asks_for_object_reads_and_reads_past_the_known_ones():
+    start, end = END - timedelta(hours=1), END
+    everyone = reads_filter("proj-x", start, end)
+    assert everyone.startswith(
+        'logName="projects/proj-x/logs/cloudaudit.googleapis.com%2Fdata_access"'
+        ' AND resource.type="gcs_bucket"'
+        ' AND protoPayload.methodName=("storage.objects.get" OR "storage.objects.list")'
+    )
+    assert 'timestamp>="2026-10-31T11:00:00.000000Z" AND timestamp<"2026-10-31T12:00:00.000000Z"' in everyone
+    assert reads_filter("proj-x", start, end, [""]) == everyone  # nobody signed in is never known
+    strangers = reads_filter("proj-x", start, end, ["b@example.com", "a@example.com"])
+    assert strangers.endswith(
+        ' AND (NOT (protoPayload.authenticationInfo.principalEmail=("a@example.com" OR "b@example.com")'
+        ' OR protoPayload.authenticationInfo.principalSubject=("a@example.com" OR "b@example.com"))'
+        " OR (protoPayload.authenticationInfo.serviceAccountKeyName:*))"
+    )
+    with_keys = reads_filter("proj-x", start, end, ["a@example.com"], ["k1"])
+    assert with_keys.endswith(
+        " OR (protoPayload.authenticationInfo.serviceAccountKeyName:*"
+        ' AND NOT protoPayload.authenticationInfo.serviceAccountKeyName:("/keys/k1")))'
+    )
+
+
+def test_reads_are_parsed_from_the_data_access_entries():
+    entries = [
+        data_access(),
+        data_access(obj="", method="storage.objects.list", insert="e2"),
+        data_access(who="job@proj-x.iam.gserviceaccount.com", key="abc123", insert="e3"),
+        data_access(who="", code=7, insert="e4"),
+        data_access(who="", insert="e5", obj="index.html"),
+        {"protoPayload": {}},  # no time, no bucket: skipped
+    ]
+    federated = data_access(who="", insert="e6")
+    federated["protoPayload"]["authenticationInfo"] = {
+        "principalSubject": "principal://iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/subject/x"
+    }
+    found = parse_reads([*entries, federated])
+    assert [(read.reader, read.kind, read.answered, read.key, read.item) for read in found] == [
+        ("ana@example.com", ReaderKind.PERSON, True, "", "runs/r1/a.txt"),
+        ("ana@example.com", ReaderKind.PERSON, True, "", ""),
+        ("job@proj-x.iam.gserviceaccount.com", ReaderKind.SERVICE, True, "abc123", "runs/r1/a.txt"),
+        ("", ReaderKind.ANONYMOUS, False, "", "runs/r1/a.txt"),
+        ("", ReaderKind.ANONYMOUS, True, "", "index.html"),
+        (
+            federated["protoPayload"]["authenticationInfo"]["principalSubject"],
+            ReaderKind.FEDERATED,
+            True,
+            "",
+            "runs/r1/a.txt",
+        ),
+    ]
+    assert [read.home for read in found[:3]] == ["", "", "proj-x"]
+    assert home("site@proj-y.appspot.gserviceaccount.com") == ""  # not the App Engine account's shape
+    assert home("proj-y@appspot.gserviceaccount.com") == "proj-y"
+    assert home("123456789-compute@developer.gserviceaccount.com") == ""  # a project number, not a name
+    first = found[0]
+    assert (first.store, first.address, first.agent, first.id, first.at) == (
+        "raw",
+        "203.0.113.9",
+        "gcloud-python/2.19.0",
+        "e1",
+        ts("2026-10-31T11:58:00Z"),
+    )
+
+
+def test_whether_reads_are_logged_comes_from_the_projects_audit_configs():
+    def configs(*items):
+        return {"auditConfigs": list(items)}
+
+    storage = {
+        "service": "storage.googleapis.com",
+        "auditLogConfigs": [
+            {"logType": "ADMIN_READ"},
+            {"logType": "DATA_READ", "exemptedMembers": ["user:ana@example.com"]},
+        ],
+    }
+    on = read_log("proj-x", configs(storage), found=False)
+    assert (on.logged, on.exempted) == (True, ("user:ana@example.com",))
+    assert on.url == "https://console.cloud.google.com/iam-admin/audit?project=proj-x"
+    every = {"service": "allServices", "auditLogConfigs": [{"logType": "DATA_READ"}]}
+    assert read_log("proj-x", configs(every), found=False).logged is True
+    writes_only = {"service": "storage.googleapis.com", "auditLogConfigs": [{"logType": "DATA_WRITE"}]}
+    off = read_log("proj-x", configs(writes_only), found=False)
+    assert off.logged is False and off.detail.startswith("Reads of Cloud Storage are not logged")
+    # turned on above the project: the reads found say so
+    assert read_log("proj-x", configs(), found=True).logged is True
+    unknown = read_log("proj-x", None, found=False, problem="No permission to read the audit log settings")
+    assert unknown.logged is None and "No permission" in unknown.detail
+
+
+def test_the_provider_reads_the_newest_reads_and_the_strangers_apart():
+    asked = []
+
+    def read_entries(source, filter_, limit):
+        asked.append(filter_)
+        if "NOT (" in filter_:
+            return [data_access(who="", insert="e9", obj="index.html")]
+        return [data_access(insert=f"e{index}") for index in range(limit)]
+
+    policies = []
+
+    def handler(request):
+        policies.append((request.method, request.url.path))
+        return httpx.Response(
+            200,
+            json={
+                "auditConfigs": [{"service": "allServices", "auditLogConfigs": [{"logType": "DATA_READ"}]}]
+            },
+        )
+
+    shield = GcpShieldProvider(FakeMetrics({}), read_entries, admin=admin(handler))
+    sample = shield.reads(SOURCE, END - timedelta(hours=1), END, 3, ["ana@example.com"], [])
+    assert (len(sample.reads), sample.capped) == (3, True)
+    assert [(read.reader, read.answered) for read in sample.strangers] == [("", True)]
+    assert sample.strangers_capped is False and sample.log.logged is True
+    assert policies == [("POST", "/v1/projects/proj-x:getIamPolicy")]
+    assert len(asked) == 2
+    # nobody known yet: the newest reads are the strangers', read once
+    asked.clear()
+    first = shield.reads(SOURCE, END - timedelta(hours=1), END, 3)
+    assert len(asked) == 1 and first.strangers == first.reads and first.strangers_capped
+
+
+def test_reads_that_cannot_be_read_are_a_problem_that_says_what_to_grant():
+    def read_entries(source, filter_, limit):
+        raise LogProviderError("No permission to read the logs of project 'proj-x'.")
+
+    def handler(request):
+        return httpx.Response(403, json={"error": {"message": "denied"}})
+
+    shield = GcpShieldProvider(FakeMetrics({}), read_entries, admin=admin(handler))
+    sample = shield.reads(SOURCE, END - timedelta(hours=1), END, 10)
+    assert "roles/logging.privateLogViewer" in sample.problem
+    assert sample.log.logged is None and "roles/iam.securityReviewer" in sample.log.detail
+    without_admin = GcpShieldProvider(FakeMetrics({}), lambda *_: [])
+    assert without_admin.reads(SOURCE, END - timedelta(hours=1), END, 10).log.logged is None
