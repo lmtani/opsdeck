@@ -29,7 +29,7 @@ The Links tab works right away; the other two need [credentials](#credentials). 
 uv tool upgrade opsdeck
 ```
 
-`stable` is the latest [release](https://github.com/lmtani/opsdeck/releases), and OpsDeck shows a newer one in the top bar (`OPSDECK_UPDATE_CHECK=off` turns that off). The database migrates itself on the next start. To stay on one release, install its tag instead (`…/opsdeck@v0.3.0`); to follow every merged change, install without `@stable`.
+`stable` is the latest [release](https://github.com/lmtani/opsdeck/releases), and OpsDeck shows a newer one in the top bar (`OPSDECK_UPDATE_CHECK=off` turns that off). The database migrates itself on the next start. To stay on one release, install its tag instead (`…/opsdeck@v0.4.0`); to follow every merged change, install without `@stable`.
 
 ### Start at login (optional)
 
@@ -71,7 +71,7 @@ chmod 644 secrets/gcp-adc.json
 docker compose pull && docker compose up -d    # http://127.0.0.1:8765
 ```
 
-Run the same pull and up to update. `OPSDECK_VERSION=0.3.0` in `.env` pins a release, and `docker compose up -d --build` builds the image from the checkout instead.
+Run the same pull and up to update. `OPSDECK_VERSION=0.4.0` in `.env` pins a release, and `docker compose up -d --build` builds the image from the checkout instead.
 
 ## Configuration
 
@@ -98,6 +98,6 @@ uv run opsdeck revision "add x"     # after editing tables.py: draft the next mi
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat(logs): …`, `fix(web): …`): the release notes are written from them by [git-cliff](https://git-cliff.org/) (`cliff.toml`; `uv run git-cliff --unreleased` previews the next ones).
 
-To release, open a pull request that raises `version` in `pyproject.toml`, runs `uv lock` and, as its last commit (`chore(release): 0.3.0`), regenerates the changelog with `uv run git-cliff --tag v0.3.0 -o CHANGELOG.md`. Once it is merged, tag main and push the tag (`git tag v0.3.0 && git push origin v0.3.0`). The Release workflow checks that the tag matches the version and is on main, runs the tests, pushes the image to GHCR as `0.3.0`, `0.3` and `latest`, and publishes a GitHub Release with the wheel and the notes of the commits since the previous tag.
+To release, open a pull request that raises `version` in `pyproject.toml`, runs `uv lock` and, as its last commit (`chore(release): 0.4.0`), regenerates the changelog with `uv run git-cliff --tag v0.4.0 -o CHANGELOG.md`. Once it is merged, tag main and push the tag (`git tag v0.4.0 && git push origin v0.4.0`). The Release workflow checks that the tag matches the version and is on main, runs the tests, pushes the image to GHCR as `0.4.0`, `0.4` and `latest`, and publishes a GitHub Release with the wheel and the notes of the commits since the previous tag.
 
 A clone that kept its data in `data/` (before OpsDeck was a package) has it copied to the data directory on the first start, as long as that directory does not exist yet.
