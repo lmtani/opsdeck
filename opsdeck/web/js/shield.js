@@ -1210,7 +1210,7 @@ function sendersHtml(found, source) {
   return (
     `<div><h5>Who sent them <span>${outside}</span></h5>` +
     `${callers ? `<p class="sh-callers"><span class="sh-dim">Platform callers, by what they say they are:</span> ${callers}</p>` : ""}` +
-    `${found.senders.length ? `<ul class="sh-off-list">${offendersHtml({ offenders: found.senders }, source)}</ul>` : ""}` +
+    `${found.senders.length ? `<ul class="sh-off-list">${offendersHtml({ offenders: found.senders, start: found.start, end: found.end }, source)}</ul>` : ""}` +
     `${more > 0 ? `<p class="sh-dim sh-more-note">and ${count(more)} more</p>` : ""}</div>`
   );
 }
@@ -2042,10 +2042,14 @@ const explorerPart = (text) =>
   );
 
 // The Logs Explorer showing `expression` over [start, end), the span that was read, so the
-// link shows the same entries however late it is opened.
+// link shows the same entries however late it is opened. No span, no link: a row is never
+// left half drawn for want of one.
 function explorerUrl(source, expression, start, end) {
-  if (source.kind !== "gcp") return "";
-  const range = `${new Date(start).toISOString()}/${new Date(end).toISOString()}`;
+  const from = new Date(start);
+  const to = new Date(end);
+  if (source.kind !== "gcp" || Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()))
+    return "";
+  const range = `${from.toISOString()}/${to.toISOString()}`;
   return (
     "https://console.cloud.google.com/logs/query" +
     `;query=${explorerPart(expression)}` +
