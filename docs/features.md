@@ -106,6 +106,19 @@ A Cloud SQL instance has a door too, read from its configuration (the Cloud SQL 
 
 A row also counts the settings worth a look, listed when it is opened: SSL not required on an instance that networks reach directly, automated backups off (not on a replica, which has none of its own) and deletion protection off. PostgreSQL instances are found by their own connections metric, since the one MySQL reports does not exist for them.
 
+### What is kept in Cloud Storage
+
+Buckets are listed whole under the databases, whatever their traffic: a forgotten bucket nobody reads is the one most likely to be public. The list says how many there are and how much they hold, names any bucket readable by anyone, and counts the settings worth a look across them; the buckets themselves come in order, the public ones first and then the largest, eight at a time.
+
+**public**, in the warning color, means the bucket's IAM policy grants something to `allUsers` or `allAuthenticatedUsers` (any Google account), or its default object ACL makes every new object readable by anyone, and public access prevention is not enforced on it. **private** means only the accounts granted on the bucket or its project get in; the files are still reached through the Storage API from anywhere, by whoever holds one of those accounts or a key of it. Opening a bucket says why, lists its settings worth a look and links to its permissions in the console:
+
+- public access prevention not enforced on the bucket itself, so a grant to `allUsers` would make it public (an organization policy may still prevent that, which the tab does not read);
+- access also set object by object (fine-grained ACLs), where an object made public on its own shows nowhere here;
+- neither soft delete nor versioning on, so a deleted or overwritten object cannot be brought back;
+- grants to everyone that public access prevention keeps from taking effect, which would open the bucket the day prevention is switched off.
+
+The sizes come from Cloud Monitoring (written about once a day) and only help to rank: without them the list still works. Listing the buckets and reading their permissions takes `roles/iam.securityReviewer`, which reads permissions and no data; a project with more than 400 buckets has the permissions of the rest left unread.
+
 ### What stands on each way in
 
 A Cloud Armor policy and a sign-in are attached to a load balancer's backend, not to the service, so a project can have policies and still leave one way in without any. The tab reads which backend each load balancer sends each host to, the policy and the sign-in on it and the service behind it, and ties the three layers together. Backends no load balancer uses are left out: they are not a way in.
@@ -125,13 +138,13 @@ A service that got requests from outside this way shows a "N direct" mark. What 
 
 ### When something opens
 
-The tab remembers what each door and each way in through a load balancer lets in: who a service asks (nobody, an identity, a sign-in), where it takes requests from, whether its load balancer asks for a sign-in, which policy and sign-in stand on each route and where it leads, the networks on a database's list and the settings worth a look. The first reading of a project is its starting point and says nothing. From then on every reading is compared with what you last accepted, and what differs is listed at the top of the project until you accept it, whichever window is on screen and across restarts.
+The tab remembers what each door and each way in through a load balancer lets in: who a service asks (nobody, an identity, a sign-in), where it takes requests from, whether its load balancer asks for a sign-in, which policy and sign-in stand on each route and where it leads, the networks on a database's list, whether a bucket is readable by anyone and the settings worth a look. The first reading of a project is its starting point and says nothing. From then on every reading is compared with what you last accepted, and what differs is listed at the top of the project until you accept it, whichever window is on screen and across restarts.
 
-Something that now lets more in stands out like a traffic signal does: it joins "Standing out", the tab's count and the notifications, and its row and its node on the map get an "opened" mark. It is an alert when the door now stands open to anyone on the internet and did not before: a service that asks nobody anything and is not internal, or a database any network may connect to. Any other opening is a warning: a network added to a database's list, a route that lost its policy or its sign-in, a new route nothing judges, a setting that weakens what is there. Something that closed or only changed (another policy, a route that is gone) is told in a quiet line and settles by itself after a week.
+Something that now lets more in stands out like a traffic signal does: it joins "Standing out", the tab's count and the notifications, and its row and its node on the map get an "opened" mark. It is an alert when the door now stands open to anyone on the internet and did not before: a service that asks nobody anything and is not internal, a database any network may connect to, a bucket readable by anyone, including a new one. Any other opening is a warning: a network added to a database's list, a route that lost its policy or its sign-in, a new route nothing judges, a setting that weakens what is there. Something that closed or only changed (another policy, a route or a bucket that is gone, a new private bucket) is told in a quiet line and settles by itself after a week.
 
 "Accept" takes what it lets in now as the new normal, so a later change is compared with that; if you did not mean it, close it in Google Cloud and the line goes away with the next reading. The time on each line is when OpsDeck noticed, not when it happened: doors and routes are read again every 10 minutes while the tab or its badge is being refreshed, and "Changes to access and defenses" below may say who did it.
 
-Three limits. A service or database is only read while it has traffic in the window on screen (the last hour for the badge), so a quiet one is compared the next time it shows up, and one seen for the first time is taken as it is. A route is news only in a project whose load balancers were read before. And a door or a project that could not be read says nothing instead of looking closed.
+Three limits. A service or database is only read while it has traffic in the window on screen (the last hour for the badge), so a quiet one is compared the next time it shows up, and one seen for the first time is taken as it is; buckets are listed whole, so they have no such gap. A route or a bucket is news only in a project whose load balancers, or buckets, were read before. And a door or a project that could not be read says nothing instead of looking closed.
 
 ### Following an address
 
