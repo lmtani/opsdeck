@@ -129,7 +129,12 @@ export function createAddressPanel(view) {
       .join(" · ");
     const literal = `"${address.replaceAll('"', "")}"`;
     const url = source
-      ? explorerUrl(source, `httpRequest.remoteIp=${literal} OR protoPayload.ip=${literal}`)
+      ? explorerUrl(
+          source,
+          `httpRequest.remoteIp=${literal} OR protoPayload.ip=${literal}`,
+          trail.start,
+          trail.end
+        )
       : "";
     return (
       `<section class="sh-trail" data-source="${escapeHtml(found.source_id)}">` +

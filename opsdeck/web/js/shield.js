@@ -37,16 +37,10 @@ const STORES_SHOWN = 8; // buckets listed before "show all": the open ones and t
 const READERS_SHOWN = 8; // readers listed before "show all": the ones worth a look come first
 
 const WINDOWS = [
-  { key: "1h", label: "1 h", words: "the last hour", same: "the same hour", explorer: "PT1H" },
-  {
-    key: "6h",
-    label: "6 h",
-    words: "the last 6 hours",
-    same: "the same 6 hours",
-    explorer: "PT6H",
-  },
-  { key: "24h", label: "24 h", words: "the last 24 hours", same: "the same day", explorer: "P1D" },
-  { key: "7d", label: "7 d", words: "the last 7 days", same: "the week", explorer: "P7D" },
+  { key: "1h", label: "1 h", words: "the last hour", same: "the same hour" },
+  { key: "6h", label: "6 h", words: "the last 6 hours", same: "the same 6 hours" },
+  { key: "24h", label: "24 h", words: "the last 24 hours", same: "the same day" },
+  { key: "7d", label: "7 d", words: "the last 7 days", same: "the week" },
 ];
 // outside-in: reading down a project follows a request from the internet to the data
 const ROLES = [
@@ -2013,12 +2007,24 @@ function changesHtml(state) {
   );
 }
 
-function explorerUrl(source, expression) {
+// The console reads `;query=…;timeRange=…` as matrix parameters, where a bare ( or ) ends the
+// value: the query would be dropped and the console falls back to another project. So encode
+// what encodeURIComponent leaves alone too.
+const explorerPart = (text) =>
+  encodeURIComponent(text).replace(
+    /[!'()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+
+// The Logs Explorer showing `expression` over [start, end), the span that was read, so the
+// link shows the same entries however late it is opened.
+function explorerUrl(source, expression, start, end) {
   if (source.kind !== "gcp") return "";
+  const range = `${new Date(start).toISOString()}/${new Date(end).toISOString()}`;
   return (
     "https://console.cloud.google.com/logs/query" +
-    `;query=${encodeURIComponent(expression)}` +
-    `;timeRange=${currentWindow().explorer}` +
+    `;query=${explorerPart(expression)}` +
+    `;timeRange=${explorerPart(range)}` +
     `?project=${encodeURIComponent(source.config.project)}`
   );
 }
@@ -2041,7 +2047,9 @@ function offendersHtml(digest, source) {
       const literal = `"${offender.ip.replaceAll('"', "")}"`;
       const url = explorerUrl(
         source,
-        `(httpRequest.remoteIp=${literal} OR protoPayload.ip=${literal}) AND httpRequest.status>=400`
+        `(httpRequest.remoteIp=${literal} OR protoPayload.ip=${literal}) AND httpRequest.status>=400`,
+        digest.start,
+        digest.end
       );
       const paths =
         offender.distinct_paths > 1
