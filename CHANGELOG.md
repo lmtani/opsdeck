@@ -2,6 +2,55 @@
 
 Every release of OpsDeck, from its Conventional Commits. Install with `uv tool install git+https://github.com/lmtani/opsdeck@stable` and update with `uv tool upgrade opsdeck`; images are at `ghcr.io/lmtani/opsdeck`.
 
+## 0.4.0 (2026-12-08)
+
+### Features
+
+- **logs:** Scroll the sidebar and the entries on their own ([6a165c0](https://github.com/lmtani/opsdeck/commit/6a165c0256988d25055793af5d996dcdbf73c630))
+- **shield:** Add the shield domain and its rules ([3e576bb](https://github.com/lmtani/opsdeck/commit/3e576bb39f0863703c1fd4aeccbef3f90091e0dc))
+- **shield:** Read Google Cloud's metrics, logs and service settings ([ea49953](https://github.com/lmtani/opsdeck/commit/ea49953a71170260596dec7f5563da3f378b55e9))
+- **shield:** Add the use case, its interval setting and the API ([84e75f1](https://github.com/lmtani/opsdeck/commit/84e75f144e639911c98af80ade433170d00ad30d))
+- **shield:** Add the Shield tab ([47d6781](https://github.com/lmtani/opsdeck/commit/47d67815f28bff47304c070e4ecc1d0e74c182f0))
+- **shield:** Read the routes, the database doors and what is behind a surface's requests ([7b24e59](https://github.com/lmtani/opsdeck/commit/7b24e59ce612331078072ff52eb205508e3988ab))
+- **shield:** Show the ways in, the database doors and what is behind a signal ([01fbe42](https://github.com/lmtani/opsdeck/commit/01fbe425ba5ad60a96ae2ffd4250a54242cb8103))
+- **shield:** Draw a project's ways in as a map ([ad3d984](https://github.com/lmtani/opsdeck/commit/ad3d984645fd15b9745eb75f60b1b3ea03aef887))
+- **shield:** Keep a baseline of each door and route and tell what lets more in ([f3ea43a](https://github.com/lmtani/opsdeck/commit/f3ea43a292d1c8bd5729c4f222a1172bd90657e1))
+- **shield:** Show what lets more in than accepted, with an accept button ([337510f](https://github.com/lmtani/opsdeck/commit/337510f51bcf7c2ba523237714d259a95f565c45))
+- **shield:** Read every Cloud Storage bucket as a door ([8fefeb7](https://github.com/lmtani/opsdeck/commit/8fefeb7732d51ede4408efb06457692684a73a2a))
+- **shield:** Show the buckets in a storage layer ([61802bf](https://github.com/lmtani/opsdeck/commit/61802bfdffb12ddc5c8b8c9be26f32a6197f97bd))
+- **shield:** Read who reads the buckets and tell a new reader ([3e9adbd](https://github.com/lmtani/opsdeck/commit/3e9adbd9420e1157e4f6df0f6a55fa596e0f93e8))
+- **shield:** Show who reads the buckets in a readers layer ([38c0a00](https://github.com/lmtani/opsdeck/commit/38c0a001a5e36adf432768c4321c129752bc77ef))
+- **shield:** Link each signal to the logs of its stretch ([47f7a14](https://github.com/lmtani/opsdeck/commit/47f7a14f2c1cb555047abb4306909bb54e1d7c3e))
+
+### Bug fixes
+
+- **docker:** Reinstall the package on every image build ([d4beeea](https://github.com/lmtani/opsdeck/commit/d4beeea49549ca327a162135f6f6ef72766dec25))
+- **shield:** Keep the query in the Logs Explorer links the page builds ([ada02e4](https://github.com/lmtani/opsdeck/commit/ada02e4b7c1ae944d07dca4623cb23c2bb969563))
+- **shield:** Give the senders' log links the span of their reading ([53b67a4](https://github.com/lmtani/opsdeck/commit/53b67a4983a224999703f70f30732b901f64aadd))
+
+### Refactoring
+
+- **logs:** Share the entry reader and the credentials messages ([a123b4e](https://github.com/lmtani/opsdeck/commit/a123b4eda2a4dfcc6c770a023a9ac39bc4aea350))
+
+### Documentation
+
+- **shield:** Describe the Shield tab and the roles it needs ([09b71a8](https://github.com/lmtani/opsdeck/commit/09b71a8a0d236ad8da3c38d30061c02367218ddf))
+- **shield:** Describe the routes, the database doors and the look into block ([5eaf8ec](https://github.com/lmtani/opsdeck/commit/5eaf8ec0fcc86d26d470d5f133c56d056f65f9c6))
+- **shield:** Describe the map of the ways in ([482b087](https://github.com/lmtani/opsdeck/commit/482b08775c124a83961c67f0b6f68b982aede80e))
+- **shield:** Describe the exposure changes ([06cbbff](https://github.com/lmtani/opsdeck/commit/06cbbffdf89deaaa422d55793976c29cd4abec9c))
+- **shield:** Describe the Cloud Storage buckets ([fe530f3](https://github.com/lmtani/opsdeck/commit/fe530f31b9a30de24646ea852c11c7b708c8c44e))
+- **shield:** Describe who reads the buckets ([8235975](https://github.com/lmtani/opsdeck/commit/8235975ccaa82be44901d988e383cf398cdf6440))
+- **shield:** Describe the links to a signal's evidence ([377dd44](https://github.com/lmtani/opsdeck/commit/377dd444946be56798b60c5883af68c8c6af7338))
+- Pin examples to 0.4.0 ([10d3673](https://github.com/lmtani/opsdeck/commit/10d36730c7d57c2c1a7206322f4cdcaa05d07524))
+
+### Dependencies
+
+- Bump docker/login-action ([44049cf](https://github.com/lmtani/opsdeck/commit/44049cfe3af3a4135466a9be924d6f880a4113ec))
+- Bump the python group across 1 directory with 7 updates ([689275f](https://github.com/lmtani/opsdeck/commit/689275f0185280abbfe3d3ebc9bb40af102caf2c))
+- Upgrade filelock to 4.3.3 ([fcf4111](https://github.com/lmtani/opsdeck/commit/fcf4111b3878b51041094046adcc576937da2547))
+- Bump astral-sh/setup-uv ([1dd0884](https://github.com/lmtani/opsdeck/commit/1dd0884fd161ba516b9439ef3efced4b9a3013c7))
+- Bump the python group across 1 directory with 11 updates ([db6bcc4](https://github.com/lmtani/opsdeck/commit/db6bcc4526f21cb62fc0d7ce99ddf90dbf404f09))
+
 ## 0.3.0 (2026-11-03)
 
 ### Features
