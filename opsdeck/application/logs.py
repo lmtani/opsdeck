@@ -1,5 +1,5 @@
-"""Use cases of the logs context: log sources, saved filters, log queries and
-the background count of new entries of watched filters."""
+"""Use cases of the logs context: saved filters, log queries and the
+background count of new entries of watched filters."""
 
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -18,88 +18,23 @@ from opsdeck.domain.logs import (
     LogFilterRepository,
     LogProvider,
     LogQuery,
-    LogSource,
-    LogSourceKind,
-    LogSourceRepository,
     Refinement,
     SeverityBand,
-    SourceCheck,
     TimeRange,
 )
 from opsdeck.domain.ordering import next_position, ordered
+from opsdeck.domain.sources import Feature, Source, SourceKind, SourceRepository
 
 
-def _provider_for(providers: Mapping[LogSourceKind, LogProvider], kind: LogSourceKind) -> LogProvider:
+def _provider_for(providers: Mapping[SourceKind, LogProvider], kind: SourceKind) -> LogProvider:
     provider = providers.get(kind)
     if provider is None:  # a kind the domain knows but this build does not wire
-        raise ValidationError(f"Log sources of kind '{kind}' are not supported here")
+        raise ValidationError(f"Projects of kind '{kind}' are not supported here")
     return provider
 
 
-def _by_name(sources: list[LogSource]) -> list[LogSource]:
-    return sorted(sources, key=lambda source: (source.name.casefold(), source.created_at, source.id))
-
-
-class LogSourceService:
-    """Sources are listed by name. Names are unique (case-insensitive), so a
-    filter's source reads unambiguously in the sidebar and in imports."""
-
-    def __init__(
-        self,
-        sources: LogSourceRepository,
-        filters: LogFilterRepository,
-        providers: Mapping[LogSourceKind, LogProvider] | None = None,
-    ):
-        self._sources = sources
-        self._filters = filters
-        self._providers = providers or {}
-
-    def check_source(self, kind: LogSourceKind | str, config: Mapping[str, str]) -> SourceCheck:
-        """Whether a source with this configuration could be read, before it is
-        saved; a configuration missing a required field is a ValidationError."""
-        source = LogSource.new(name="check", kind=kind, config=config)
-        provider = self._providers.get(source.kind)
-        return provider.check(source) if provider else SourceCheck(ok=True)
-
-    def list_sources(self) -> list[LogSource]:
-        return _by_name(self._sources.list_all())
-
-    def create_source(self, name: str, kind: LogSourceKind | str, config: Mapping[str, str]) -> LogSource:
-        source = LogSource.new(name=name, kind=kind, config=config)
-        self._check_name_free(source)
-        self._sources.save(source)
-        return source
-
-    def update_source(self, source_id: str, name: str, config: Mapping[str, str]) -> LogSource:
-        source = replace(self._get(source_id))  # a copy: nothing changes unless the name is free
-        source.update(name=name, config=config)
-        self._check_name_free(source)
-        self._sources.save(source)
-        return source
-
-    def delete_source(self, source_id: str) -> None:
-        source = self._get(source_id)
-        used = [item for item in self._filters.list_all() if item.source_id == source.id]
-        if used:
-            count = f"{len(used)} filter{'s' if len(used) > 1 else ''}"
-            raise ValidationError(f"{count} still use '{source.name}'; move or remove them first")
-        self._sources.delete(source.id)
-
-    def _get(self, source_id: str) -> LogSource:
-        source = self._sources.get(source_id)
-        if source is None:
-            raise NotFoundError(f"Log source '{source_id}' not found")
-        return source
-
-    def _check_name_free(self, source: LogSource) -> None:
-        wanted = source.name.casefold()
-        others = (other for other in self._sources.list_all() if other.id != source.id)
-        if any(other.name.casefold() == wanted for other in others):
-            raise ValidationError(f"There is already a log source named '{source.name}'")
-
-
 class LogFilterService:
-    def __init__(self, repository: LogFilterRepository, sources: LogSourceRepository):
+    def __init__(self, repository: LogFilterRepository, sources: SourceRepository):
         self._repository = repository
         self._sources = sources
 
@@ -130,15 +65,18 @@ class LogFilterService:
             raise NotFoundError(f"Filter '{filter_id}' not found")
 
     def _check_source(self, log_filter: LogFilter) -> None:
-        if self._sources.get(log_filter.source_id) is None:
-            raise ValidationError("The chosen log source does not exist")
+        source = self._sources.get(log_filter.source_id)
+        if source is None:
+            raise ValidationError("The chosen project does not exist")
+        if not source.feeds(Feature.LOGS):
+            raise ValidationError(f"The logs of '{source.name}' are turned off")
 
 
 @dataclass
 class LogResult:
     """What a query ran (in the source's language) and what it returned."""
 
-    source: LogSource
+    source: Source
     expression: str  # the saved expression with the refinements ANDed on
     command: str  # the equivalent CLI command, for copy/paste
     console_url: str  # the query in the backend's web console, or ""
@@ -149,10 +87,10 @@ class LogResult:
 class LogQueryService:
     def __init__(
         self,
-        providers: Mapping[LogSourceKind, LogProvider],
-        sources: LogSourceRepository,
+        providers: Mapping[SourceKind, LogProvider],
+        sources: SourceRepository,
         filters: LogFilterRepository,
-        deploy_feeds: Mapping[LogSourceKind, DeployFeed] | None = None,
+        deploy_feeds: Mapping[SourceKind, DeployFeed] | None = None,
     ):
         self._providers = providers
         self._sources = sources
@@ -185,7 +123,7 @@ class LogQueryService:
     def run_query(self, source_id: str, query: LogQuery) -> LogResult:
         source = self._sources.get(source_id)
         if source is None:
-            raise NotFoundError(f"Log source '{source_id}' not found")
+            raise NotFoundError(f"Project '{source_id}' not found")
         provider = self._provider(source.kind)
         entries = provider.query(source, query)
         feed = self._deploy_feeds.get(source.kind)
@@ -198,7 +136,7 @@ class LogQueryService:
             deploy_targets=feed.targets(entries) if feed else [],
         )
 
-    def _provider(self, kind: LogSourceKind) -> LogProvider:
+    def _provider(self, kind: SourceKind) -> LogProvider:
         return _provider_for(self._providers, kind)
 
 
@@ -236,8 +174,8 @@ class LogWatchService:
 
     def __init__(
         self,
-        providers: Mapping[LogSourceKind, LogProvider],
-        sources: LogSourceRepository,
+        providers: Mapping[SourceKind, LogProvider],
+        sources: SourceRepository,
         filters: LogFilterRepository,
         clock: Callable[[], datetime] = utc_now,
         min_interval: timedelta = timedelta(seconds=60),
@@ -310,7 +248,7 @@ class LogWatchService:
             return
         source = self._sources.get(log_filter.source_id)
         if source is None:
-            tally.problem = "The filter's log source no longer exists"
+            tally.problem = "The filter's project no longer exists"
             return
         try:
             provider = _provider_for(self._providers, source.kind)

@@ -28,22 +28,37 @@
       <span class="brand-sub">personal console</span>
     </div>
 
-    <nav class="tabs" id="tabs">
-      <span class="tab-indicator" id="tab-indicator"></span>
-      <button type="button" class="tab" data-view="github">GitHub<span class="tab-badge" id="gh-tab-badge" hidden></span></button>
-      <button type="button" class="tab" data-view="logs">Logs<span class="tab-badge" id="logs-tab-badge" hidden></span></button>
-      <button type="button" class="tab" data-view="shield">Shield<span class="tab-badge" id="shield-tab-badge" hidden></span></button>
-      <button type="button" class="tab is-active" data-view="links">Links</button>
-    </nav>
+    <div class="nav-group">
+      <nav class="tabs" id="tabs">
+        <span class="tab-indicator" id="tab-indicator"></span>
+        <button type="button" class="tab is-active" data-view="links">Links</button>
+        <button type="button" class="tab" data-view="github">GitHub<span class="tab-badge" id="gh-tab-badge" hidden></span></button>
+        <!-- the tabs after the divider read the projects -->
+        <span class="tab-sep" aria-hidden="true"></span>
+        <button type="button" class="tab" data-view="logs">Logs<span class="tab-badge" id="logs-tab-badge" hidden></span></button>
+        <button type="button" class="tab" data-view="shield">Shield<span class="tab-badge" id="shield-tab-badge" hidden></span></button>
+      </nav>
+      <div class="projects" id="projects">
+        <button type="button" class="projects-btn" id="projects-btn" aria-haspopup="true" aria-expanded="false" aria-controls="projects-pop">
+          <span class="status-dot"></span>
+          <span id="projects-label">projects</span>
+          <span class="projects-caret" aria-hidden="true"></span>
+        </button>
+        <div class="theme-pop projects-pop" id="projects-pop" hidden>
+          <div class="projects-head">
+            <h2 class="panel-title">Projects</h2>
+            <button type="button" class="btn btn-ghost btn-sm" id="project-new-btn">+ Add</button>
+          </div>
+          <div class="projects-list" id="projects-list"></div>
+          <p class="projects-note">Every project feeds Logs and Shield. Turn a view off to leave a project out of it.</p>
+        </div>
+      </div>
+    </div>
 
     <div class="topbar-right">
       <div class="theme-picker" id="update" hidden>
         <button type="button" class="update-btn" id="update-btn" title="A newer OpsDeck is out" aria-haspopup="true"></button>
         <div class="theme-pop update-pop" id="update-pop" hidden></div>
-      </div>
-      <div class="provider-status" id="logs-status" title="Log provider">
-        <span class="status-dot"></span>
-        <span class="status-label">logs</span>
       </div>
       <div class="provider-status" id="github-status" title="GitHub token">
         <span class="status-dot"></span>
@@ -60,7 +75,7 @@
         <div class="theme-pop backup-pop" id="backup-pop" hidden>
           <a class="theme-option" href="/api/backup" download id="backup-download">↓ Download backup</a>
           <button type="button" class="theme-option" id="backup-restore-btn">↑ Restore from backup…</button>
-          <p class="backup-note">Cards, log sources, filters, feeds and settings, in one file to restore here or on another OpsDeck.</p>
+          <p class="backup-note">Cards, projects, filters, feeds and settings, in one file to restore here or on another OpsDeck.</p>
         </div>
         <input type="file" id="backup-file" accept="application/json,.json" hidden>
       </div>
@@ -123,9 +138,9 @@
 
       <div class="empty" id="shield-empty" hidden>
         <div class="empty-mark">⛨</div>
-        <h2>Nothing to watch yet</h2>
-        <p>The shield watches the projects of your log sources. Add one in the Logs tab and it shows up here.</p>
-        <button type="button" class="btn btn-primary" id="shield-empty-btn">Go to Logs</button>
+        <h2 id="shield-empty-title">Nothing to watch yet</h2>
+        <p id="shield-empty-text">The Shield watches what your projects expose to the internet and who gets in.</p>
+        <button type="button" class="btn btn-primary" id="shield-empty-btn">Add a project</button>
       </div>
     </section>
 
@@ -146,14 +161,6 @@
             <p id="filters-empty-text">Save log queries to run them with one click.</p>
             <button type="button" class="btn btn-primary btn-sm" id="filter-empty-btn">Create filter</button>
           </div>
-
-          <section class="sources-block" id="sources-block">
-            <div class="panel-head">
-              <h2 class="panel-title">Sources</h2>
-              <button type="button" class="btn btn-ghost btn-sm" id="source-new-btn">+ Source</button>
-            </div>
-            <div class="source-list" id="source-list"></div>
-          </section>
         </aside>
 
         <div class="results-panel">
@@ -171,7 +178,7 @@
                 <p class="results-meta" id="results-meta"></p>
               </div>
               <div class="results-actions">
-                <button type="button" class="btn btn-ghost btn-sm" id="trace-sources-btn" hidden>⊕ other sources</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="trace-sources-btn" hidden>⊕ other projects</button>
                 <button type="button" class="btn btn-ghost btn-sm" id="format-toggle" title="Format each line with payload values">⌗ format</button>
                 <button type="button" class="btn btn-ghost btn-sm" id="open-console-btn" hidden>↗ open in console</button>
                 <button type="button" class="btn btn-primary btn-sm" id="rerun-btn">↻ Refresh</button>
@@ -346,7 +353,7 @@
             <input name="name" required maxlength="80" placeholder="Service X errors" />
           </label>
           <label class="field">
-            <span>Source *</span>
+            <span>Project *</span>
             <select name="source_id" required></select>
           </label>
         </div>
@@ -390,9 +397,9 @@
 
   <div class="modal-backdrop" id="source-modal" hidden>
     <div class="modal modal-sm" role="dialog" aria-modal="true">
-      <h2 class="modal-title" id="source-modal-title">New log source</h2>
+      <h2 class="modal-title" id="source-modal-title">New project</h2>
       <form id="source-form" autocomplete="off">
-        <label class="field">
+        <label class="field" id="source-kind-field">
           <span>Kind</span>
           <select name="kind"></select>
         </label>
@@ -401,6 +408,10 @@
           <span>Name *</span>
           <input name="name" required maxlength="80" placeholder="Production" />
         </label>
+        <div class="field">
+          <span>Read by</span>
+          <div class="feed-chips" id="source-features"></div>
+        </div>
         <p class="field-hint" id="source-hint"></p>
         <div class="source-check" id="source-check" role="status" hidden></div>
         <div class="modal-actions">

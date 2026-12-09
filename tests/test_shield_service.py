@@ -7,7 +7,6 @@ import pytest
 
 from opsdeck.application.shield import ShieldService
 from opsdeck.domain.errors import NotFoundError, ShieldError, ValidationError
-from opsdeck.domain.logs import LogSourceKind
 from opsdeck.domain.shield import (
     Access,
     DataRead,
@@ -28,6 +27,7 @@ from opsdeck.domain.shield import (
     SurfaceRole,
     Verdict,
 )
+from opsdeck.domain.sources import Feature, SourceKind
 from tests.fakes import (
     FakeShieldProvider,
     InMemoryBaselineRepository,
@@ -56,7 +56,7 @@ class Clock:
 def world():
     provider, clock = FakeShieldProvider(), Clock()
     service = ShieldService(
-        {LogSourceKind.GCP: provider},
+        {SourceKind.GCP: provider},
         InMemorySourceRepository([SOURCE, OTHER]),
         InMemoryBaselineRepository(),
         clock=clock,
@@ -543,6 +543,22 @@ def test_a_kind_without_a_shield_is_refused_and_left_out_of_standing():
     assert service.standing() == []
 
 
+def test_a_source_turned_off_for_the_shield_is_left_out():
+    provider = FakeShieldProvider()
+    quiet = gcp_source("proj-quiet", id_="s3")
+    quiet.off = [Feature.SHIELD]
+    service = ShieldService(
+        {SourceKind.GCP: provider}, InMemorySourceRepository([SOURCE, quiet]), InMemoryBaselineRepository()
+    )
+    assert [item.source_id for item in service.standing()] == ["s1"]
+    assert [trail.source.id for trail in service.address("9.9.9.9", "1h").sources] == ["s1"]
+    with pytest.raises(ValidationError, match="turned off for 'proj-quiet'"):
+        service.overview("s3", "1h")
+    # a surface living in its place is shown here, since nobody else watches it
+    provider.surfaces = [traffic_of(ok=[100], scope="proj-quiet")]
+    assert len(service.overview("s1", "6h").surfaces) == 1
+
+
 def data_read(reader, ago, kind=ReaderKind.PERSON, answered=True, key="", item="runs/a.txt"):
     at = ts("2026-10-31T12:00:30Z") - ago
     return DataRead(at, "raw", reader, kind, answered, key=key, item=item, id=f"{reader}-{at.isoformat()}")
@@ -551,7 +567,7 @@ def data_read(reader, ago, kind=ReaderKind.PERSON, answered=True, key="", item="
 def test_the_first_readers_are_met_over_the_last_week_and_a_new_one_is_a_watch():
     provider, clock = FakeShieldProvider(), Clock()
     service = ShieldService(
-        {LogSourceKind.GCP: provider},
+        {SourceKind.GCP: provider},
         InMemorySourceRepository([SOURCE]),
         InMemoryBaselineRepository(),
         clock=clock,

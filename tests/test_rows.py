@@ -2,8 +2,9 @@
 
 from opsdeck.domain.github import EventKind, GithubFeed
 from opsdeck.domain.links import Link
-from opsdeck.domain.logs import Freshness, LogFilter, LogSource, LogSourceKind
+from opsdeck.domain.logs import Freshness, LogFilter
 from opsdeck.domain.settings import AppSettings
+from opsdeck.domain.sources import Source, SourceKind
 from opsdeck.infrastructure.persistence.rows import (
     feed_to_row,
     filter_to_row,
@@ -30,10 +31,12 @@ def test_link_and_filter_enums_become_plain_values_and_back():
 
 
 def test_source_kind_and_config_survive_a_roundtrip():
-    source = LogSource(id="s" * 32, name="Prod", kind=LogSourceKind.GCP, config={"project": "p"})
+    source = Source(id="s" * 32, name="Prod", kind=SourceKind.GCP, config={"project": "p"}, off=["shield"])
     row = source_to_row(source)
-    assert (row["kind"], row["config"]) == ("gcp", {"project": "p"})
-    assert row_to_source(row) == source
+    assert (row["kind"], row["config"], row["features_off"]) == ("gcp", {"project": "p"}, ["shield"])
+    assert "off" not in row and row_to_source(row) == source
+    # a feature a newer OpsDeck wrote is left out instead of failing the row
+    assert row_to_source({**row, "features_off": ["shield", "pubsub"]}) == source
 
 
 def test_feed_lists_booleans_and_kinds_survive_a_roundtrip():

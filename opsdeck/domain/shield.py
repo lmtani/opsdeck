@@ -1,8 +1,8 @@
-"""Shield context: what faces the internet in each log source's project, how
+"""Shield context: what faces the internet in each source's project, how
 its traffic compares with what is usual, who changed its access and defenses,
 who is being refused and who reads the files it keeps.
 
-Nothing here knows a cloud. A ShieldProvider (one per LogSourceKind) finds the
+Nothing here knows a cloud. A ShieldProvider (one per SourceKind) finds the
 surfaces a project has, whatever its infrastructure, and reports each one in
 the same few measures; the rules in shield_rules.py read those measures only.
 A project lights up the layers it has: one without a protection policy simply
@@ -18,7 +18,7 @@ from ipaddress import ip_address
 from statistics import median
 
 from opsdeck.domain.errors import ValidationError
-from opsdeck.domain.logs import LogSource
+from opsdeck.domain.sources import Source, SourceCheck
 
 MAX_NAME = 200
 
@@ -452,7 +452,7 @@ class ShieldOverview:
     """A source's surfaces over a frame, what stands out on them and, per
     surface, how each of its measures was judged."""
 
-    source: LogSource
+    source: Source
     frame: ShieldFrame
     surfaces: tuple[SurfaceTraffic, ...]
     signals: tuple[Signal, ...]
@@ -562,25 +562,31 @@ def client_address(value: object) -> str:
 
 
 class ShieldProvider(ABC):
-    """Reads one kind of log source as the shield sees it (one per LogSourceKind)."""
+    """Reads one kind of source as the shield sees it (one per SourceKind)."""
+
+    def check(self, source: Source) -> SourceCheck:
+        """Whether the shield can read this source, by actually reading from
+        it: not ok when it would show nothing, and a note for each part of it
+        the credentials may not read."""
+        return SourceCheck(ok=True)
 
     @abstractmethod
-    def traffic(self, source: LogSource, frame: ShieldFrame) -> list[SurfaceTraffic]:
+    def traffic(self, source: Source, frame: ShieldFrame) -> list[SurfaceTraffic]:
         """Every surface found in the source, with its measures over the frame
         and what the same window came to in earlier seasons."""
 
     @abstractmethod
-    def changes(self, source: LogSource, start: datetime, end: datetime) -> list[SecurityChange]:
+    def changes(self, source: Source, start: datetime, end: datetime) -> list[SecurityChange]:
         """The changes to access and defenses made in [start, end), newest first."""
 
     @abstractmethod
-    def refused(self, source: LogSource, start: datetime, end: datetime, limit: int) -> RefusedSample:
+    def refused(self, source: Source, start: datetime, end: datetime, limit: int) -> RefusedSample:
         """The newest `limit` failed requests of [start, end) and the failed
         database logins of the same interval."""
 
     @abstractmethod
     def requests_from(
-        self, source: LogSource, address: str, start: datetime, end: datetime, limit: int
+        self, source: Source, address: str, start: datetime, end: datetime, limit: int
     ) -> RequestSample:
         """The newest `limit` requests `address` sent in [start, end), answered
         or not, as every layer that logged them saw them."""
@@ -588,7 +594,7 @@ class ShieldProvider(ABC):
     @abstractmethod
     def requests_of(
         self,
-        source: LogSource,
+        source: Source,
         surface: Surface,
         measure: Measure | None,
         start: datetime,
@@ -601,7 +607,7 @@ class ShieldProvider(ABC):
 
     @abstractmethod
     def requests_url(
-        self, source: LogSource, surface: Surface, measure: Measure | None, start: datetime, end: datetime
+        self, source: Source, surface: Surface, measure: Measure | None, start: datetime, end: datetime
     ) -> str:
         """Where the user can read in the provider's own console what the
         surface logged over [start, end): the requests that ended as `measure`
@@ -611,14 +617,14 @@ class ShieldProvider(ABC):
         be told apart is a ValidationError."""
 
     @abstractmethod
-    def doors(self, source: LogSource, surfaces: Sequence[Surface]) -> list[Door]:
+    def doors(self, source: Source, surfaces: Sequence[Surface]) -> list[Door]:
         """How each of these services and databases lets requests in: one
         Door per surface, in the same order, with nothing set where it could
         not be read. What
         the gateways in front ask is not the provider's to say: the routes do."""
 
     @abstractmethod
-    def stores(self, source: LogSource) -> Stores:
+    def stores(self, source: Source) -> Stores:
         """Every store of the source's own place with its door, the ones that
         stand open first. A store whose permissions cannot be read has a door
         with no access, and `detail` says why; a list that cannot be read is
@@ -627,7 +633,7 @@ class ShieldProvider(ABC):
     @abstractmethod
     def reads(
         self,
-        source: LogSource,
+        source: Source,
         start: datetime,
         end: datetime,
         limit: int,
@@ -642,20 +648,20 @@ class ShieldProvider(ABC):
         `problem`."""
 
     @abstractmethod
-    def routes(self, source: LogSource, surfaces: Sequence[Surface]) -> RouteMap:
+    def routes(self, source: Source, surfaces: Sequence[Surface]) -> RouteMap:
         """The ways in through the gateways of the places these surfaces live
         in (the source's own always included). A place that cannot be read is
         reported as unread instead of failing the others."""
 
     @abstractmethod
-    def direct(self, source: LogSource, start: datetime, end: datetime, limit: int) -> DirectSample:
+    def direct(self, source: Source, start: datetime, end: datetime, limit: int) -> DirectSample:
         """The requests of [start, end) that reached a service by its own
         address instead of a gateway, so no protection policy saw them: the
         newest `limit` from outside and the newest `limit` of the platform's
         own callers."""
 
     @abstractmethod
-    def block_command(self, source: LogSource, address: str, policy: str) -> str:
+    def block_command(self, source: Source, address: str, policy: str) -> str:
         """The command that makes the protection policy `policy` deny `address`,
         for the user to review and run; empty when the provider has none. The
         shield never runs it."""

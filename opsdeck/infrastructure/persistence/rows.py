@@ -2,8 +2,8 @@
 
 Rows hold only plain values (str, int, bool, list of str): enums become
 their values and datetimes ISO-8601 UTC text on the way out, and both are
-rebuilt on the way in. The feed's lists and a source's config stay a list
-and a dict here; the SQL repository turns them into text itself. Settings
+rebuilt on the way in. The feed's lists, a source's config and the features
+it is off for stay lists and a dict here; the SQL repository turns them into text itself. Settings
 are name/value text rows, so their booleans and numbers are parsed back.
 """
 
@@ -12,10 +12,11 @@ from dataclasses import asdict, fields
 from opsdeck.domain.common import EPOCH, format_timestamp, parse_timestamp
 from opsdeck.domain.github import EventKind, GithubFeed
 from opsdeck.domain.links import Link
-from opsdeck.domain.logs import Freshness, LogFilter, LogSource, LogSourceKind
+from opsdeck.domain.logs import Freshness, LogFilter
 from opsdeck.domain.settings import AppSettings
 from opsdeck.domain.shield import Surface
 from opsdeck.domain.shield_exposure import Baseline, Entrance, Facts
+from opsdeck.domain.sources import Feature, Source, SourceKind
 
 
 def _text(value) -> str:
@@ -57,19 +58,23 @@ def row_to_filter(row: dict) -> LogFilter:
     return LogFilter(**values)
 
 
-def source_to_row(source: LogSource) -> dict:
+def source_to_row(source: Source) -> dict:
     row = asdict(source)
     row["kind"] = source.kind.value
     row["created_at"] = _text(source.created_at)
+    row["features_off"] = [feature.value for feature in row.pop("off")]
     return row
 
 
-def row_to_source(row: dict) -> LogSource:
+def row_to_source(row: dict) -> Source:
     values = dict(row)
-    values["kind"] = LogSourceKind(values["kind"])
+    values["kind"] = SourceKind(values["kind"])
     values["config"] = dict(values.get("config") or {})
     values["created_at"] = _created_at(row)
-    return LogSource(**values)
+    # a feature this version does not know (a row written by a newer one) is left out
+    known = {feature.value for feature in Feature}
+    values["off"] = [name for name in values.pop("features_off", None) or [] if name in known]
+    return Source(**values)
 
 
 def feed_to_row(feed: GithubFeed) -> dict:

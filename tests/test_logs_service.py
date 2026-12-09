@@ -1,28 +1,19 @@
-"""Logs context use cases: sources, saved filters and queries. In-memory fakes only."""
+"""Logs context use cases: saved filters and queries. In-memory fakes only."""
 
 from datetime import timedelta
 
 import pytest
 
-from opsdeck.application.logs import LogFilterService, LogQueryService, LogSourceService, LogWatchService
+from opsdeck.application.logs import LogFilterService, LogQueryService, LogWatchService
 from opsdeck.domain.errors import LogProviderError, NotFoundError, ValidationError
-from opsdeck.domain.logs import (
-    LogCount,
-    LogEntry,
-    LogFilter,
-    LogQuery,
-    LogSourceKind,
-    Refinement,
-    SeverityBand,
-    SourceCheck,
-    TimeRange,
-)
+from opsdeck.domain.logs import LogCount, LogEntry, LogFilter, LogQuery, Refinement, SeverityBand, TimeRange
+from opsdeck.domain.sources import Source, SourceKind
 from tests.fakes import FakeLogProvider, InMemoryFilterRepository, InMemorySourceRepository, gcp_source, ts
 
 
 def query_service(provider=None, sources=(), filters=()):
     return LogQueryService(
-        {LogSourceKind.GCP: provider or FakeLogProvider()},
+        {SourceKind.GCP: provider or FakeLogProvider()},
         InMemorySourceRepository(list(sources)),
         InMemoryFilterRepository(list(filters)),
     )
@@ -98,88 +89,6 @@ def test_a_kind_without_a_provider_is_reported():
         service.run_query("s1", LogQuery())
 
 
-# ----- sources ---------------------------------------------------------------
-
-
-def test_create_source_trims_and_lists_by_name():
-    service = LogSourceService(InMemorySourceRepository(), InMemoryFilterRepository())
-    created = service.create_source(" Prod ", "gcp", {"project": " proj-prod ", "zone": "x"})
-    service.create_source("billing", "gcp", {"project": "proj-billing"})
-
-    assert (created.name, created.kind, created.config) == (
-        "Prod",
-        LogSourceKind.GCP,
-        {"project": "proj-prod"},
-    )
-    assert [source.name for source in service.list_sources()] == ["billing", "Prod"]
-
-
-@pytest.mark.parametrize(
-    ("name", "kind", "config", "message"),
-    [
-        (" ", "gcp", {"project": "p"}, "Name is required"),
-        ("a", "gcp", {"project": " "}, "Project is required"),
-        ("a", "gcp", {}, "Project is required"),
-        ("a", "splunk", {"project": "p"}, "Unknown kind"),
-    ],
-)
-def test_create_source_validates(name, kind, config, message):
-    service = LogSourceService(InMemorySourceRepository(), InMemoryFilterRepository())
-    with pytest.raises(ValidationError, match=message):
-        service.create_source(name, kind, config)
-
-
-def test_check_source_asks_the_provider_of_the_kind_without_saving():
-    sources = InMemorySourceRepository()
-    provider = FakeLogProvider()
-    provider.check_result = SourceCheck(ok=False, message="no permission")
-    service = LogSourceService(sources, InMemoryFilterRepository(), {LogSourceKind.GCP: provider})
-    assert service.check_source("gcp", {"project": " proj "}) == SourceCheck(
-        ok=False, message="no permission"
-    )
-    assert provider.checked[0].config == {"project": "proj"} and sources.list_all() == []
-    with pytest.raises(ValidationError):
-        service.check_source("gcp", {"project": ""})
-    # a kind without a provider has nothing to check
-    assert LogSourceService(sources, InMemoryFilterRepository()).check_source("gcp", {"project": "p"}).ok
-
-
-def test_source_names_are_unique_ignoring_case():
-    service = LogSourceService(InMemorySourceRepository(), InMemoryFilterRepository())
-    first = service.create_source("Prod", "gcp", {"project": "a"})
-    second = service.create_source("staging", "gcp", {"project": "b"})
-    with pytest.raises(ValidationError, match="already a log source named"):
-        service.create_source("prod", "gcp", {"project": "c"})
-    with pytest.raises(ValidationError, match="already a log source named"):
-        service.update_source(second.id, "PROD", {"project": "b"})
-    assert service.update_source(first.id, "prod", {"project": "a2"}).config == {"project": "a2"}
-
-
-def test_update_source_keeps_identity_and_kind():
-    service = LogSourceService(InMemorySourceRepository(), InMemoryFilterRepository())
-    created = service.create_source("a", "gcp", {"project": "p"})
-    updated = service.update_source(created.id, "b", {"project": "q"})
-    assert (updated.id, updated.kind, updated.created_at) == (created.id, created.kind, created.created_at)
-    assert (updated.name, updated.config) == ("b", {"project": "q"})
-    with pytest.raises(ValidationError):
-        service.update_source(created.id, "b", {"project": ""})
-    assert updated.config == {"project": "q"}  # an invalid update changes nothing
-    with pytest.raises(NotFoundError):
-        service.update_source("ghost", "b", {"project": "q"})
-
-
-def test_a_source_in_use_cannot_be_deleted():
-    sources = InMemorySourceRepository([gcp_source(id_="s1"), gcp_source("other", id_="s2")])
-    filters = InMemoryFilterRepository([LogFilter(id="f1", name="a", source_id="s1")])
-    service = LogSourceService(sources, filters)
-    with pytest.raises(ValidationError, match="1 filter still use"):
-        service.delete_source("s1")
-    service.delete_source("s2")
-    assert [source.id for source in service.list_sources()] == ["s1"]
-    with pytest.raises(NotFoundError):
-        service.delete_source("s2")
-
-
 # ----- saved filters ---------------------------------------------------------
 
 
@@ -213,7 +122,7 @@ def test_create_filter_trims_and_persists(filters):
     ("kwargs", "message"),
     [
         (dict(name="  ", source_id="s1"), "Name is required"),
-        (dict(name="n", source_id=" "), "log source is required"),
+        (dict(name="n", source_id=" "), "project is required"),
         (dict(name="n", source_id="ghost"), "does not exist"),
     ],
 )
@@ -221,6 +130,15 @@ def test_create_filter_requires_name_and_an_existing_source(filters, kwargs, mes
     service, repository = filters
     with pytest.raises(ValidationError, match=message):
         service.create_filter(expression="", **kwargs)
+    assert repository.list_all() == []
+
+
+def test_a_filter_cannot_point_at_a_source_whose_logs_are_off(filters):
+    service, repository = filters
+    quiet = Source.new(name="quiet", kind="gcp", config={"project": "p"}, off=["logs"])
+    service._sources.save(quiet)
+    with pytest.raises(ValidationError, match="logs of 'quiet' are turned off"):
+        service.create_filter(name="n", source_id=quiet.id, expression="")
     assert repository.list_all() == []
 
 
@@ -291,7 +209,7 @@ def watch_world(entries=(), **options):
     provider = FakeLogProvider(list(entries))
     filters = InMemoryFilterRepository([LogFilter(id="f1", name="errors", source_id="s1", expression="e")])
     service = LogWatchService(
-        {LogSourceKind.GCP: provider},
+        {SourceKind.GCP: provider},
         InMemorySourceRepository([gcp_source(id_="s1")]),
         filters,
         clock=clock,

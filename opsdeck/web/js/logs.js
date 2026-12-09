@@ -1,5 +1,5 @@
-// Logs view: the log sources and saved filters of the sidebar, the
-// background count of new entries of watched filters, query execution, entry rendering, the trace drill-down (every entry that shares a
+// Logs view: the saved filters of the sidebar (each on a project, see
+// sources.js), the background count of new entries of watched filters, query execution, entry rendering, the trace drill-down (every entry that shares a
 // trace / operation with one row, optionally across sources) and
 // click-to-refine on field values. Refinements travel as {path, value, negate}
 // and the backend spells them in the source's query language.
@@ -22,6 +22,16 @@ import {
 } from "./notifications.js";
 import { createPoller } from "./poller.js";
 import { registerShare } from "./share.js";
+import {
+  getSources,
+  kindOf,
+  loadSources,
+  openProjects,
+  openSourceModal,
+  sourceById,
+  sourcePlace,
+  sourcesFor,
+} from "./sources.js";
 import { hideTooltip, setupTooltips, tooltipContent } from "./tooltip.js";
 import {
   closeModal,
@@ -34,12 +44,10 @@ import {
 } from "./ui.js";
 
 let filters = [];
-let sources = [];
 let activeFilterId = null;
 let lastEntries = [];
 let liveTemplate = "";
 let editingId = null;
-let editingSourceId = null;
 
 // Watched filters: what each one caught since it was last opened, by filter id
 // (GET /api/filters/unseen, counted per severity band by the backend). The
@@ -98,16 +106,10 @@ const FRESHNESS_MS = {
   "7d": 7 * 24 * 60 * 60_000,
 };
 
-// How each kind of log source is presented: its form fields and how its
-// queries read. The backend validates the config and writes the queries.
-const SOURCE_KINDS = {
+// What the logs add to each kind of project: how its queries read. The
+// backend validates and writes the queries.
+const LOG_KINDS = {
   gcp: {
-    label: "Google Cloud Logging",
-    tag: "GCP",
-    fields: [{ key: "project", label: "GCP project", placeholder: "my-project-prod" }],
-    hint:
-      "Read with the Application Default Credentials (gcloud auth application-default login); " +
-      "the account needs roles/logging.viewer on the project.",
     syntax: "Cloud Logging syntax",
     placeholder: 'resource.type="cloud_run_revision"\nseverity>=ERROR',
     console: "GCP",
@@ -115,14 +117,10 @@ const SOURCE_KINDS = {
   },
 };
 
-function kindOf(source) {
+function logKind(source) {
   return (
-    SOURCE_KINDS[source?.kind] || {
-      label: source?.kind || "unknown",
-      tag: String(source?.kind || "?").toUpperCase(),
-      fields: [],
-      hint: "",
-      syntax: "the source's syntax",
+    LOG_KINDS[source?.kind] || {
+      syntax: "the project's syntax",
       placeholder: "",
       console: "console",
       traces: false,
@@ -130,17 +128,8 @@ function kindOf(source) {
   );
 }
 
-function sourceById(id) {
-  return sources.find((source) => source.id === id) || null;
-}
-
-// The place a source reads, from its kind's fields (for GCP, the project).
-function sourcePlace(source) {
-  return kindOf(source)
-    .fields.map((field) => source.config?.[field.key])
-    .filter(Boolean)
-    .join(" · ");
-}
+// The projects whose logs are read: the ones a filter may be saved on.
+const logSources = () => sourcesFor("logs");
 
 function plural(count, noun, pluralForm = `${noun}s`) {
   return `${count} ${count === 1 ? noun : pluralForm}`;
@@ -156,14 +145,14 @@ function renderFilterList() {
   const container = document.getElementById("filter-list");
   container.innerHTML = "";
   document.getElementById("filters-empty").hidden = filters.length > 0;
-  // without a source there is nothing a filter could read: lead to one first
-  document.getElementById("filters-empty-text").textContent = sources.length
+  // without a project there is nothing a filter could read: lead to one first
+  const readable = logSources().length > 0;
+  document.getElementById("filters-empty-text").textContent = readable
     ? "Save log queries to run them with one click."
-    : "Add a log source first: where your logs live, such as a Google Cloud project.";
-  document.getElementById("filter-empty-btn").textContent = sources.length
+    : "Add a project first: where your logs live, such as a Google Cloud project.";
+  document.getElementById("filter-empty-btn").textContent = readable
     ? "Create filter"
-    : "Add a source";
-  document.getElementById("filter-new-btn").disabled = !sources.length;
+    : "Add a project";
 
   filters.forEach((filter, index) => {
     const item = document.createElement("div");
@@ -177,7 +166,7 @@ function renderFilterList() {
     item.innerHTML = `
       <span class="filter-name">${escapeHtml(filter.name)}${watchIndicator(filter)}</span>
       <span class="filter-meta">
-        <span${source ? ` data-hint="${escapeHtml(`${kindOf(source).label}: ${sourcePlace(source)}`)}"` : ""}>${escapeHtml(source?.name || "no source")}</span>
+        <span${source ? ` data-hint="${escapeHtml(`${kindOf(source).label}: ${sourcePlace(source)}`)}"` : ""}>${escapeHtml(source?.name || "no project")}</span>
         <span>· ${FRESHNESS_LABELS[filter.freshness] || filter.freshness}</span>
         <span>· ${filter.limit}</span>
         ${unseenChips(filter)}
@@ -599,42 +588,6 @@ function windowCoversNew(filter, entries) {
   return Math.min(...entries.map((entry) => Date.parse(entry.timestamp))) <= since;
 }
 
-function renderSourceList() {
-  const container = document.getElementById("source-list");
-  container.innerHTML = sources.length
-    ? ""
-    : '<p class="sources-empty">None yet. A source is where logs are read from.</p>';
-  for (const source of sources) {
-    const kind = kindOf(source);
-    const place = sourcePlace(source);
-    const item = document.createElement("div");
-    item.className = "source-item";
-    item.title = `${source.name}\n${kind.label}: ${place}`;
-    // a source named after its project (as migrated ones are) shows it once
-    item.innerHTML = `
-      <span class="source-kind">${escapeHtml(kind.tag)}</span>
-      <span class="source-name">${escapeHtml(source.name)}</span>
-      ${place === source.name ? "" : `<span class="source-place">${escapeHtml(place)}</span>`}
-      <span class="filter-edit">
-        <button class="card-action" data-edit title="Edit" aria-label="Edit ${escapeHtml(source.name)}">✎</button>
-        <button class="card-action danger" data-delete title="Remove" aria-label="Remove ${escapeHtml(source.name)}">✕</button>
-      </span>`;
-    item.querySelector("[data-edit]").addEventListener("click", () => openSourceModal(source));
-    item.querySelector("[data-delete]").addEventListener("click", () => {
-      confirmDanger(`Remove the log source “${source.name}”?`, async () => {
-        try {
-          await api.deleteSource(source.id);
-          toast("Source removed", "success");
-          await loadSources();
-        } catch (error) {
-          toast(error.message, "error");
-        }
-      });
-    });
-    container.appendChild(item);
-  }
-}
-
 // ----- line formatting -------------------------------------------------
 // A template like "{httpRequest.status} {resource.type} → {labels.foo}"
 // renders each line from any field in the raw GCP record using dot paths
@@ -849,7 +802,7 @@ function formatDelta(ms) {
 function otherSources() {
   if (view.mode !== "trace") return [];
   const places = new Set(view.sources.map(sourcePlace));
-  return sources.filter((source) => {
+  return logSources().filter((source) => {
     if (source.kind !== view.source.kind || places.has(sourcePlace(source))) return false;
     places.add(sourcePlace(source));
     return true;
@@ -961,14 +914,13 @@ function syncChrome() {
   const sourcesButton = document.getElementById("trace-sources-btn");
   sourcesButton.hidden = others.length === 0;
   sourcesButton.disabled = false;
-  sourcesButton.textContent = `⊕ other sources (${others.length})`;
-  sourcesButton.title = `Search the same trace in the other sources:\n${others.map((source) => source.name).join(", ")}`;
+  sourcesButton.textContent = `⊕ other projects (${others.length})`;
+  sourcesButton.title = `Search the same trace in the other projects:\n${others.map((source) => source.name).join(", ")}`;
   const consoleButton = document.getElementById("open-console-btn");
   consoleButton.hidden = !view.consoleUrl;
   if (view.consoleUrl) {
-    const kind = kindOf(view.source);
-    consoleButton.textContent = `↗ open in ${kind.console}`;
-    consoleButton.title = `Open this query in ${kind.label}`;
+    consoleButton.textContent = `↗ open in ${logKind(view.source).console}`;
+    consoleButton.title = `Open this query in ${kindOf(view.source).label}`;
   }
   renderRefineBar();
   renderUnseenBar();
@@ -1083,7 +1035,7 @@ function markSeenIfShown(filter, refinements, news) {
 // starting in the current source within ±1 h of the row.
 async function openTrace(entry) {
   const key = correlationKey(entry);
-  if (!key || !view.source || !kindOf(view.source).traces) return;
+  if (!key || !view.source || !logKind(view.source).traces) return;
   const source = view.source;
   const window = windowAround(entry.timestamp);
 
@@ -1153,7 +1105,7 @@ async function loadTrace() {
     empty.length === 0
       ? ""
       : empty.length > 2
-        ? ` · no entries in ${empty.length} other sources`
+        ? ` · no entries in ${empty.length} other projects`
         : ` · no entries in ${empty.join(", ")}`;
   setHeader(
     title,
@@ -1781,8 +1733,13 @@ function buildDetail(entry, refinable) {
 // `asNew` prefills the form from `filter` but saves a new record (used to
 // turn a refined query into its own saved filter).
 function openFilterModal(filter = null, { asNew = false } = {}) {
+  const sources = logSources();
   if (!sources.length) {
-    openSourceModal();
+    // no project yet: add one here; projects with their logs off: show them
+    if (getSources().length) {
+      toast("No project has its logs on: turn Logs on for one", "info", 5000);
+      openProjects();
+    } else openSourceModal();
     return;
   }
   editingId = filter && !asNew ? filter.id : null;
@@ -1814,7 +1771,7 @@ function openFilterModal(filter = null, { asNew = false } = {}) {
 // The expression field speaks the chosen source's language.
 function syncExpressionField() {
   const form = document.getElementById("filter-form");
-  const kind = kindOf(sourceById(form.source_id.value));
+  const kind = logKind(sourceById(form.source_id.value));
   document.getElementById("filter-expression-label").textContent = `Expression (${kind.syntax})`;
   form.expression.placeholder = kind.placeholder;
 }
@@ -1870,142 +1827,6 @@ async function loadFilters() {
   refreshUnseen();
 }
 
-// ----- source modal ------------------------------------------------------
-
-function renderSourceFields(kindName, config = {}) {
-  const kind = kindOf({ kind: kindName });
-  document.getElementById("source-config").innerHTML = kind.fields
-    .map(
-      (field) => `
-        <label class="field">
-          <span>${escapeHtml(field.label)} *</span>
-          <input data-config="${escapeHtml(field.key)}" required maxlength="120" class="mono"
-            spellcheck="false" placeholder="${escapeHtml(field.placeholder)}"
-            value="${escapeHtml(config[field.key] || "")}" />
-        </label>`
-    )
-    .join("");
-  document.getElementById("source-hint").textContent = kind.hint;
-}
-
-function openSourceModal(source = null) {
-  editingSourceId = source?.id || null;
-  const form = document.getElementById("source-form");
-  form.reset();
-  document.getElementById("source-modal-title").textContent = source
-    ? "Edit log source"
-    : "New log source";
-  form.kind.innerHTML = Object.entries(SOURCE_KINDS)
-    .map(([key, kind]) => `<option value="${key}">${escapeHtml(kind.label)}</option>`)
-    .join("");
-  form.kind.value = source?.kind || "gcp";
-  form.kind.disabled = Boolean(source); // the filters on it are written in its kind's language
-  form.name.value = source?.name || "";
-  form.name.dataset.touched = source ? "1" : "";
-  renderSourceFields(form.kind.value, source?.config);
-  resetSourceCheck();
-  openModal("source-modal");
-}
-
-// ----- checking a source before it is saved ------------------------------
-//
-// Saving a new source, or a changed configuration, first reads from it
-// (POST /api/log-sources/check). A failure stays in the modal with the reason
-// and turns Save into "Save anyway" (the check may fail for a reason that will
-// pass, e.g. offline); editing the configuration checks again.
-
-function showSourceCheck(state, message) {
-  const box = document.getElementById("source-check");
-  box.className = `source-check is-${state}`;
-  box.innerHTML =
-    state === "checking"
-      ? `<span class="btn-spin" aria-hidden="true">↻</span> ${escapeHtml(message)}`
-      : escapeHtml(message);
-  box.hidden = false;
-}
-
-function resetSourceCheck() {
-  const form = document.getElementById("source-form");
-  delete form.dataset.force;
-  document.getElementById("source-check").hidden = true;
-  document.getElementById("source-save-btn").textContent = "Save";
-}
-
-const sameConfig = (a = {}, b = {}) =>
-  Object.keys({ ...a, ...b }).every((key) => (a[key] || "") === (b[key] || ""));
-
-// Whether the source can be read: true, false (shown in the modal) or a
-// warning to pass on once saved.
-async function checkBeforeSaving(kind, config) {
-  const button = document.getElementById("source-save-btn");
-  const place = Object.values(config).filter(Boolean).join(" · ");
-  showSourceCheck("checking", `Checking that ${place} can be read…`);
-  button.textContent = "Checking…";
-  let check;
-  try {
-    check = await api.checkSource({ kind, config });
-  } catch (error) {
-    check = { ok: false, message: error.message };
-  }
-  if (check.ok) {
-    const box = document.getElementById("source-check");
-    box.hidden = true;
-    box.className = "source-check";
-    return { ok: true, warning: check.message };
-  }
-  showSourceCheck("error", check.message);
-  document.getElementById("source-form").dataset.force = "1";
-  button.textContent = "Save anyway";
-  return { ok: false };
-}
-
-async function submitSource(event) {
-  event.preventDefault();
-  const form = event.target;
-  const config = Object.fromEntries(
-    [...form.querySelectorAll("[data-config]")].map((input) => [
-      input.dataset.config,
-      input.value.trim(),
-    ])
-  );
-  const name = form.name.value.trim();
-  const button = document.getElementById("source-save-btn");
-  const existing = editingSourceId ? sourceById(editingSourceId) : null;
-  const kind = existing?.kind || form.kind.value;
-  button.disabled = true;
-  try {
-    let warning = "";
-    if (!form.dataset.force && !(existing && sameConfig(existing.config, config))) {
-      const check = await checkBeforeSaving(kind, config);
-      if (!check.ok) return;
-      warning = check.warning;
-      button.textContent = "Saving…";
-    }
-    if (editingSourceId) {
-      await api.updateSource(editingSourceId, { name, config });
-    } else {
-      await api.createSource({ name, kind, config });
-    }
-    const done = editingSourceId ? "Source updated" : "Source added";
-    if (warning) toast(`${done}. ${warning}`, "info", 9000);
-    else toast(done, "success");
-    closeModal("source-modal");
-    await loadSources();
-  } catch (error) {
-    toast(error.message, "error");
-  } finally {
-    button.disabled = false;
-  }
-}
-
-async function loadSources() {
-  sources = await api.listSources();
-  renderSourceList();
-  renderFilterList(); // the filters show their source's name
-  if (view.source) view.source = sourceById(view.source.id) || view.source;
-  document.dispatchEvent(new CustomEvent("logs:sources"));
-}
-
 async function persistFilterOrder(ids) {
   const previous = filters.map((filter) => filter.id);
   if (ids.join("|") === previous.join("|")) return;
@@ -2049,18 +1870,10 @@ export async function initLogs() {
     .querySelector("#filter-form [name=source_id]")
     .addEventListener("change", syncExpressionField);
 
-  document.getElementById("source-new-btn").addEventListener("click", () => openSourceModal());
-  const sourceForm = document.getElementById("source-form");
-  sourceForm.addEventListener("submit", submitSource);
-  sourceForm.kind.addEventListener("change", () => renderSourceFields(sourceForm.kind.value));
-  // a new source is named after what it reads until the name is typed
-  sourceForm.name.addEventListener("input", () => {
-    sourceForm.name.dataset.touched = "1";
-  });
-  document.getElementById("source-config").addEventListener("input", (event) => {
-    if (event.target.matches("[data-config]") && sourceForm.dataset.force) resetSourceCheck();
-    if (sourceForm.name.dataset.touched || !event.target.matches("[data-config]")) return;
-    sourceForm.name.value = event.target.value.trim();
+  // a project added, renamed, removed or turned off for the logs (sources.js)
+  document.addEventListener("sources:change", () => {
+    renderFilterList(); // the filters show their project's name
+    if (view.source) view.source = sourceById(view.source.id) || view.source;
   });
 
   document.getElementById("rerun-btn").addEventListener("click", rerun);
@@ -2161,6 +1974,5 @@ export async function initLogs() {
   }
   watchPoller.schedule();
 
-  await loadSources();
   await loadFilters();
 }

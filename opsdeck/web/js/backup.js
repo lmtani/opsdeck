@@ -14,7 +14,7 @@ function plural(count, noun, pluralForm = `${noun}s`) {
 function describe(summary) {
   const parts = [
     plural(summary.links, "card"),
-    plural(summary.log_sources, "log source"),
+    plural(summary.sources, "project"),
     plural(summary.log_filters, "filter"),
     plural(summary.github_feeds, "feed"),
   ];
@@ -43,7 +43,7 @@ async function restoreFrom(file) {
     ? ` ${plural(summary.command_cards, "command card")} in it will be left out: OpsDeck no longer runs commands.`
     : "";
   confirmDanger(
-    `The backup${when} holds ${describe(summary)}.${skipped} Restoring it replaces every card, log source, filter, feed and setting here. Download a backup first if you may want them back.`,
+    `The backup${when} holds ${describe(summary)}.${skipped} Restoring it replaces every card, project, filter, feed and setting here. Download a backup first if you may want them back.`,
     async () => {
       try {
         const restored = await api.restoreBackup(backup);

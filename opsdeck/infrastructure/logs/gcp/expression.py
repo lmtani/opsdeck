@@ -9,6 +9,10 @@ from urllib.parse import quote
 from opsdeck.domain.errors import LogProviderError
 from opsdeck.domain.logs import Freshness, LogQuery, Refinement, RefinementValue, SeverityBand, TimeRange
 
+# a project ID (6 to 30 lowercase letters, digits and hyphens; older ones may carry
+# a "domain:" prefix or dots) or a project number
+PROJECT_REFERENCE = re.compile(r"^(?:[a-z][a-z0-9.:-]{4,61}[a-z0-9]|\d{6,20})$")
+
 # gcloud duration syntax, e.g. '30m', '1h', '2d', '1d12h'; a bare number
 # means days (mirrors `gcloud logging read --freshness`).
 _DURATION_TOKEN = re.compile(r"(\d+)([smhdw])", re.IGNORECASE)

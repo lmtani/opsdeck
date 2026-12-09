@@ -12,7 +12,8 @@ from google.api_core import exceptions as api_exceptions
 from google.auth import exceptions as auth_exceptions
 
 from opsdeck.domain.errors import LogProviderError
-from opsdeck.domain.logs import LogQuery, Refinement, SeverityBand, SourceCheck, TimeRange
+from opsdeck.domain.logs import LogQuery, Refinement, SeverityBand, TimeRange
+from opsdeck.domain.sources import SourceCheck
 from opsdeck.infrastructure.logs.gcp.provider import CloudLoggingApiProvider
 from tests.fakes import gcp_source
 

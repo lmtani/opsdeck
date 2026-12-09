@@ -4,7 +4,7 @@ bundle and imported from one, with a review step in between.
 A bundle carries only the editable fields of each item (no id, position,
 creation time or reading mark), so it means the same on any OpsDeck.
 Uploaded card images travel inside it as data URIs, and a filter carries its
-log source (name, kind and config) instead of the source's id: an import
+source (name, kind and config) instead of the source's id: an import
 reuses the source that reads the same place, or creates it. Every item is checked
 by building its entity, so the rules stay in the domain; an import builds
 all the chosen items before it writes any of them.
@@ -24,11 +24,12 @@ from opsdeck.domain.common import utc_now
 from opsdeck.domain.errors import NotFoundError, ValidationError
 from opsdeck.domain.github import GithubFeed, GithubFeedRepository
 from opsdeck.domain.links import COMMAND_CARDS_REMOVED, Link, LinkRepository, is_command_card
-from opsdeck.domain.logs import LogFilter, LogFilterRepository, LogSource, LogSourceKind, LogSourceRepository
+from opsdeck.domain.logs import LogFilter, LogFilterRepository
 from opsdeck.domain.ordering import next_position, ordered
 from opsdeck.domain.repository import Repository
+from opsdeck.domain.sources import Source, SourceKind, SourceRepository
 
-BUNDLE_VERSION = 2  # 2: filters carry their log source; 1 had a GCP `project`
+BUNDLE_VERSION = 2  # 2: filters carry their source; 1 had a GCP `project`
 
 _IMAGE_MIME = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg", "gif": "gif", "webp": "webp", "svg": "svg+xml"}
 _MIME_IMAGE = {"png": "png", "jpeg": "jpg", "gif": "gif", "webp": "webp", "svg+xml": "svg"}
@@ -69,7 +70,7 @@ class ImportCheck:
     type: ItemType
     index: int  # position in its bundle list
     name: str
-    detail: str  # URL, log source, org and repos
+    detail: str  # URL, source, org and repos
     status: ImportStatus
     error: str = ""
 
@@ -110,7 +111,7 @@ class _Prepared:
     entity: Any = None
     error: str = ""
     detail: str = ""  # overrides the section's detail
-    new_source: LogSource | None = None  # a filter's source, missing here
+    new_source: Source | None = None  # a filter's source, missing here
 
 
 def _link_detail(link: Link) -> str:
@@ -129,12 +130,12 @@ def _source_of(raw: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
     source = raw.get("source")
     if source is None and isinstance(raw.get("project"), str):
         project = raw["project"].strip()
-        return project, LogSourceKind.GCP.value, {"project": project}
+        return project, SourceKind.GCP.value, {"project": project}
     if not isinstance(source, dict):
-        raise ValidationError("The filter has no log source")
+        raise ValidationError("The filter has no project")
     name, kind, config = source.get("name"), source.get("kind"), source.get("config")
     if not isinstance(name, str) or not isinstance(kind, str) or not isinstance(config, dict):
-        raise ValidationError("The filter's log source needs a name, a kind and a config")
+        raise ValidationError("The filter's project needs a name, a kind and a config")
     return name, kind, config
 
 
@@ -189,7 +190,7 @@ class SharingService:
         self,
         links: LinkRepository,
         filters: LogFilterRepository,
-        sources: LogSourceRepository,
+        sources: SourceRepository,
         feeds: GithubFeedRepository,
         images: ImageService,
     ):
@@ -352,14 +353,14 @@ class SharingService:
         source = self._sources.get(log_filter.source_id)
         return source.name if source is not None else ""
 
-    def _create_source(self, wanted: LogSource) -> str:
+    def _create_source(self, wanted: Source) -> str:
         """The id of a source reading what `wanted` reads: one created by an
         earlier item of this import, or `wanted` itself, saved under a free name."""
         for source in self._sources.list_all():
             if source.same_place(wanted.kind, wanted.config):
                 return source.id
         taken = {source.name.casefold() for source in self._sources.list_all()}
-        source = LogSource.new(name=_free_name(wanted.name, taken), kind=wanted.kind, config=wanted.config)
+        source = Source.new(name=_free_name(wanted.name, taken), kind=wanted.kind, config=wanted.config)
         self._sources.save(source)
         return source.id
 
@@ -399,9 +400,9 @@ class SharingService:
                 prepared.fields["source_id"] = source.id
                 prepared.detail = source.name
                 return
-        prepared.new_source = LogSource.new(name=name, kind=kind, config=config)
+        prepared.new_source = Source.new(name=name, kind=kind, config=config)
         prepared.fields["source_id"] = prepared.new_source.id  # stands in until the import
-        prepared.detail = f"{prepared.new_source.name} · new log source"
+        prepared.detail = f"{prepared.new_source.name} · new project"
 
     def _prepare_image(self, values: dict[str, Any], raw: dict[str, Any]) -> tuple[bytes, str] | None:
         if raw.get("image"):

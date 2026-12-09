@@ -79,6 +79,10 @@ _APP_ENGINE_REACH = {
 _OPENNESS = {Access.OPEN: 0, Access.SIGN_IN: 1, Access.IDENTITY: 2}
 
 
+class _Refused(ShieldError):
+    """The credentials lack the permission (unlike an API that is not enabled)."""
+
+
 class ServiceAdminClient(GoogleRestClient):
     """The few reads of the Cloud Run, App Engine, Compute Engine, Cloud SQL,
     Cloud Storage and Resource Manager APIs the doors, the routes, the
@@ -188,6 +192,40 @@ class ServiceAdminClient(GoogleRestClient):
         body = {"options": {"requestedPolicyVersion": 3}}
         return self._read(url, [], project, "cloudresourcemanager", body)
 
+    def refusals(self, project: str) -> list[str]:
+        """What of the project the credentials may not read, one sentence
+        each: one small read per product, side by side. Only a refusal for
+        lack of permission counts: an API that is not enabled, or a product
+        the project does not use, hides nothing."""
+        small = [("maxResults", 1), ("fields", "nextPageToken")]
+        reads: list[tuple[str, str, list, dict | None]] = [
+            ("run", f"{RUN}/apis/serving.knative.dev/v1/namespaces/{project}/services", [("limit", 1)], None),
+            ("appengine", f"{APP_ENGINE}/apps/{project}", [("fields", "id")], None),
+            ("compute", f"{COMPUTE}/projects/{project}/aggregated/urlMaps", small, None),
+            ("sqladmin", f"{SQL}/projects/{project}/instances", small, None),
+            ("storage", f"{STORAGE}/b", [("project", project), *small], None),
+            (
+                "cloudresourcemanager",
+                f"{RESOURCE_MANAGER}/projects/{project}:getIamPolicy",
+                [],
+                {"options": {"requestedPolicyVersion": 3}},
+            ),
+        ]
+
+        def refused(read: tuple[str, str, list, dict | None]) -> str:
+            api, url, params, body = read
+            try:
+                self._read(url, params, project, api, body)
+            except _Refused:
+                _, what, role = _PRODUCTS[api]
+                return f"{what[0].upper()}{what[1:]} cannot be read: grant {role}"
+            except ShieldError:
+                pass
+            return ""
+
+        with ThreadPoolExecutor(max_workers=len(reads)) as pool:
+            return [note for note in pool.map(refused, reads) if note]
+
     def url_maps(self, project: str) -> list[dict]:
         """Every URL map of the project, global and regional: a load balancer
         as the metrics name it, with the backends its hosts and paths go to."""
@@ -237,7 +275,7 @@ class ServiceAdminClient(GoogleRestClient):
                 f" of the credentials): `gcloud services enable {api}.googleapis.com --project {project}`."
             )
         if status == 403:
-            raise ShieldError(
+            raise _Refused(
                 f"No permission to read {what} of project '{project}'. Grant {role}"
                 " on it to the account behind the credentials."
             )

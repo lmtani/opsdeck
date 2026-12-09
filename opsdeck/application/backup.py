@@ -2,7 +2,7 @@
 that restores it on this or another installation.
 
 Unlike a shared bundle (sharing.py), a backup is complete and exact: every
-card, log source, filter, feed and the settings, with their ids, order,
+card, source, filter, feed and the settings, with their ids, order,
 creation times and reading marks (watched filters, feed marks). Uploaded card
 images travel inside it as data URIs. A restore replaces what is there: it
 builds and checks every entity first, writes the backup's items over the
@@ -24,9 +24,10 @@ from opsdeck.domain.common import format_timestamp, parse_timestamp, utc_now
 from opsdeck.domain.errors import ValidationError
 from opsdeck.domain.github import GithubFeed, GithubFeedRepository
 from opsdeck.domain.links import Link, LinkRepository, is_command_card
-from opsdeck.domain.logs import LogFilter, LogFilterRepository, LogSource, LogSourceRepository
+from opsdeck.domain.logs import LogFilter, LogFilterRepository
 from opsdeck.domain.repository import Repository
 from opsdeck.domain.settings import AppSettings, SettingsRepository
+from opsdeck.domain.sources import Source, SourceRepository
 
 BACKUP_VERSION = 1
 _UPLOAD_PREFIX = "/images/"
@@ -38,7 +39,7 @@ class BackupSummary:
 
     created_at: datetime | None
     links: int
-    log_sources: int
+    sources: int
     log_filters: int
     github_feeds: int
     images: int
@@ -124,7 +125,7 @@ def _remove_others[T](repository: Repository[T], wanted: list[T]) -> None:
 @dataclass
 class _Plan:
     links: list[Link]
-    sources: list[LogSource]
+    sources: list[Source]
     filters: list[LogFilter]
     feeds: list[GithubFeed]
     settings: AppSettings
@@ -136,7 +137,7 @@ class _Plan:
         return BackupSummary(
             created_at=self.created_at,
             links=len(self.links),
-            log_sources=len(self.sources),
+            sources=len(self.sources),
             log_filters=len(self.filters),
             github_feeds=len(self.feeds),
             images=len(self.images),
@@ -148,7 +149,7 @@ class BackupService:
     def __init__(
         self,
         links: LinkRepository,
-        sources: LogSourceRepository,
+        sources: SourceRepository,
         filters: LogFilterRepository,
         feeds: GithubFeedRepository,
         settings: SettingsRepository,
@@ -173,7 +174,7 @@ class BackupService:
             "opsdeck_backup": BACKUP_VERSION,
             "created_at": format_timestamp(utc_now()),
             "links": [_to_dict(link) for link in links],
-            "log_sources": [_to_dict(source) for source in self._sources.list_all()],
+            "log_sources": [_to_dict(source) for source in self._sources.list_all()],  # the sources
             "log_filters": [_to_dict(item) for item in self._filters.list_all()],
             "github_feeds": [_to_dict(feed) for feed in self._feeds.list_all()],
             "settings": asdict(self._settings.load()),
@@ -230,7 +231,7 @@ class BackupService:
             backup = {**backup, "links": kept}
         plan = _Plan(
             links=self._entities(backup, "links", Link, "card"),
-            sources=self._entities(backup, "log_sources", LogSource, "log source"),
+            sources=self._entities(backup, "log_sources", Source, "project"),
             filters=self._entities(backup, "log_filters", LogFilter, "filter"),
             feeds=self._entities(backup, "github_feeds", GithubFeed, "feed"),
             settings=self._settings_of(backup.get("settings")),
@@ -243,7 +244,7 @@ class BackupService:
         source_ids = {source.id for source in plan.sources}
         for log_filter in plan.filters:
             if log_filter.source_id not in source_ids:
-                raise ValidationError(f"Filter '{log_filter.name}': its log source is not in the backup")
+                raise ValidationError(f"Filter '{log_filter.name}': its project is not in the backup")
         return plan
 
     @staticmethod

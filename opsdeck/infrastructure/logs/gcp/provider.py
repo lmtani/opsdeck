@@ -1,4 +1,4 @@
-"""LogProvider for GCP log sources, backed by the Cloud Logging API client.
+"""LogProvider for GCP sources, backed by the Cloud Logging API client.
 
 Authenticates with Application Default Credentials (the file at
 GOOGLE_APPLICATION_CREDENTIALS, else the well-known location), which need
@@ -14,7 +14,6 @@ DeployFeed of GCP sources: the Cloud Run and App Engine deploys of the
 project's audit log (deploys.py).
 """
 
-import re
 import shlex
 import threading
 from collections.abc import Callable, Sequence
@@ -25,18 +24,12 @@ from pathlib import Path
 
 from opsdeck.domain.deploys import Deploy, DeployFeed, DeployTarget, DeployWindow
 from opsdeck.domain.errors import LogProviderError
-from opsdeck.domain.logs import (
-    LogCount,
-    LogEntry,
-    LogProvider,
-    LogQuery,
-    LogSource,
-    SourceCheck,
-    TimeRange,
-)
+from opsdeck.domain.logs import LogCount, LogEntry, LogProvider, LogQuery, TimeRange
+from opsdeck.domain.sources import Source, SourceCheck
 from opsdeck.infrastructure.logs.gcp.deploys import deploy_targets, deploys_filter, parse_deploys
 from opsdeck.infrastructure.logs.gcp.entries import parse_entry
 from opsdeck.infrastructure.logs.gcp.expression import (
+    PROJECT_REFERENCE,
     api_filter,
     gcloud_args,
     logs_explorer_url,
@@ -45,9 +38,6 @@ from opsdeck.infrastructure.logs.gcp.expression import (
 )
 
 SCOPES = ("https://www.googleapis.com/auth/logging.read",)
-# a project ID (6 to 30 lowercase letters, digits and hyphens; older ones may carry
-# a "domain:" prefix or dots) or a project number
-PROJECT_REFERENCE = re.compile(r"^(?:[a-z][a-z0-9.:-]{4,61}[a-z0-9]|\d{6,20})$")
 CHECK_LOOKBACK = timedelta(days=30)
 MAX_AUDIT_ENTRIES = 300  # a week of busy deploys, each App Engine one counting twice
 LOGIN_HINT = (
@@ -104,7 +94,7 @@ class CloudLoggingApiProvider(LogProvider, DeployFeed):
         except OSError:
             return False
 
-    def check(self, source: LogSource) -> SourceCheck:
+    def check(self, source: Source) -> SourceCheck:
         """One read of one entry from the last 30 days: it fails the way a
         query would (no permission, unknown project, API disabled, bad
         credentials) and, when it finds nothing, the project may be the wrong one."""
@@ -131,17 +121,17 @@ class CloudLoggingApiProvider(LogProvider, DeployFeed):
     def expression(self, query: LogQuery) -> str:
         return refined_expression(query)
 
-    def describe(self, source: LogSource, query: LogQuery) -> str:
+    def describe(self, source: Source, query: LogQuery) -> str:
         return shlex.join(gcloud_args(source.config["project"], query))
 
-    def console_url(self, source: LogSource, query: LogQuery) -> str:
+    def console_url(self, source: Source, query: LogQuery) -> str:
         return logs_explorer_url(source.config["project"], query)
 
-    def query(self, source: LogSource, query: LogQuery) -> list[LogEntry]:
+    def query(self, source: Source, query: LogQuery) -> list[LogEntry]:
         filter_ = api_filter(query, datetime.now(UTC))
         return [parse_entry(item) for item in self._read(source, filter_, query.limit)]
 
-    def count(self, source: LogSource, query: LogQuery, start: datetime, end: datetime, cap: int) -> LogCount:
+    def count(self, source: Source, query: LogQuery, start: datetime, end: datetime, cap: int) -> LogCount:
         """One page of up to `cap` entries, counted by severity. A full page
         counts as capped: asking for one more entry would cost a second call."""
         counted = replace(query, time_range=TimeRange(start, end), bands=())
@@ -151,19 +141,19 @@ class CloudLoggingApiProvider(LogProvider, DeployFeed):
     def targets(self, entries: Sequence[LogEntry]) -> list[DeployTarget]:
         return deploy_targets(entries)
 
-    def deploys(self, source: LogSource, window: DeployWindow) -> list[Deploy]:
+    def deploys(self, source: Source, window: DeployWindow) -> list[Deploy]:
         if not window.targets:
             return []
         filter_ = deploys_filter(source.config["project"], window)
         return parse_deploys(self._read(source, filter_, MAX_AUDIT_ENTRIES), window)
 
-    def read_entries(self, source: LogSource, filter_: str, limit: int) -> list[dict]:
+    def read_entries(self, source: Source, filter_: str, limit: int) -> list[dict]:
         """The raw API records of a filter written in the Cloud Logging language,
         for the adapters that read this project's logs for something other than
         the Logs tab (the shield)."""
         return self._read(source, filter_, limit)
 
-    def _read(self, source: LogSource, filter_: str, limit: int) -> list[dict]:
+    def _read(self, source: Source, filter_: str, limit: int) -> list[dict]:
         """Up to `limit` entries, newest first, as API records; the library's
         errors become LogProviderErrors that say what to do."""
         from google.api_core import exceptions as api_exceptions

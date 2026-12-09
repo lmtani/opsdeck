@@ -7,7 +7,7 @@ is the capability, the second the concrete system, so a new backend for an
 existing port is a new sibling folder plus one line in opsdeck/bootstrap.py.
 
 - persistence/  the repository ports, on SQLite (default) or MySQL
-- logs/         LogProvider, one subpackage per LogSourceKind (gcp/ today)
+- logs/         LogProvider, one subpackage per SourceKind (gcp/ today)
 - github/       GithubProvider, over GitHub's REST, search and GraphQL APIs
 - host/         ImageStore, on the machine running the app
 """

@@ -26,17 +26,7 @@ from opsdeck.domain.github import (
     SubjectType,
 )
 from opsdeck.domain.links import ImageStore, Link, LinkRepository
-from opsdeck.domain.logs import (
-    LogCount,
-    LogEntry,
-    LogFilter,
-    LogFilterRepository,
-    LogProvider,
-    LogQuery,
-    LogSource,
-    LogSourceRepository,
-    SourceCheck,
-)
+from opsdeck.domain.logs import LogCount, LogEntry, LogFilter, LogFilterRepository, LogProvider, LogQuery
 from opsdeck.domain.settings import AppSettings, SettingsRepository
 from opsdeck.domain.shield import (
     DataRead,
@@ -58,6 +48,7 @@ from opsdeck.domain.shield import (
 )
 from opsdeck.domain.shield_exposure import Baseline, BaselineRepository
 from opsdeck.domain.shield_rules import outcome
+from opsdeck.domain.sources import Source, SourceCheck, SourceRepository
 from opsdeck.domain.updates import Release, ReleaseFeed
 
 
@@ -103,8 +94,8 @@ class InMemoryFilterRepository(LogFilterRepository):
         return self.items.pop(filter_id, None) is not None
 
 
-class InMemorySourceRepository(LogSourceRepository):
-    def __init__(self, items: list[LogSource] | None = None):
+class InMemorySourceRepository(SourceRepository):
+    def __init__(self, items: list[Source] | None = None):
         self.items = {item.id: item for item in items or []}
 
     def list_all(self):
@@ -120,8 +111,8 @@ class InMemorySourceRepository(LogSourceRepository):
         return self.items.pop(source_id, None) is not None
 
 
-def gcp_source(project: str = "proj-x", name: str | None = None, id_: str | None = None) -> LogSource:
-    source = LogSource.new(name=name or project, kind="gcp", config={"project": project})
+def gcp_source(project: str = "proj-x", name: str | None = None, id_: str | None = None) -> Source:
+    source = Source.new(name=name or project, kind="gcp", config={"project": project})
     if id_:
         source.id = id_
     return source
@@ -192,6 +183,14 @@ class FakeShieldProvider(ShieldProvider):
         self.intervals: list = []
         self.untold: set[str] = set()  # names of surfaces whose logs cannot be told apart
         self.asked_urls: list = []  # (surface name, measure, start, end)
+        self.check_result = SourceCheck(ok=True)
+        self.checked: list[Source] = []
+
+    def check(self, source):
+        self.checked.append(source)
+        if self.error:
+            raise self.error
+        return self.check_result
 
     def traffic(self, source, frame):
         self.frames.append((source.id, frame))
@@ -301,10 +300,10 @@ class FakeLogProvider(LogProvider):
         self.error = error
         self.available = available
         self.last_query: LogQuery | None = None
-        self.last_source: LogSource | None = None
+        self.last_source: Source | None = None
         self.count_calls: list[tuple] = []
         self.check_result = SourceCheck(ok=True)
-        self.checked: list[LogSource] = []
+        self.checked: list[Source] = []
 
     def is_available(self):
         return self.available

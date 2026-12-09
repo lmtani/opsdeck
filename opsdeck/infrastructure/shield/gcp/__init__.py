@@ -1,4 +1,4 @@
-"""The shield of `gcp` log sources. platforms.py lists what it knows how to
+"""The shield of `gcp` sources. platforms.py lists what it knows how to
 find (one probe per metric: Cloud Run, App Engine, Cloud SQL, load balancers,
 Cloud Armor), metrics.py reads Cloud Monitoring, doors.py the Cloud Run and
 App Engine admin APIs and routes.py the load balancers of the Compute Engine

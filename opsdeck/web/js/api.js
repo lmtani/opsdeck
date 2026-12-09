@@ -43,11 +43,11 @@ export const api = {
     request(`/api/filters/${id}/seen`, json("POST", { seen_at: seenAt })),
   logsUnseen: () => request("/api/filters/unseen"),
 
-  listSources: () => request("/api/log-sources"),
-  createSource: (data) => request("/api/log-sources", json("POST", data)),
-  checkSource: (data) => request("/api/log-sources/check", json("POST", data)),
-  updateSource: (id, data) => request(`/api/log-sources/${id}`, json("PUT", data)),
-  deleteSource: (id) => request(`/api/log-sources/${id}`, { method: "DELETE" }),
+  listSources: () => request("/api/sources"),
+  createSource: (data) => request("/api/sources", json("POST", data)),
+  checkSource: (data) => request("/api/sources/check", json("POST", data)),
+  updateSource: (id, data) => request(`/api/sources/${id}`, json("PUT", data)),
+  deleteSource: (id) => request(`/api/sources/${id}`, { method: "DELETE" }),
 
   // range: {since, until, bands} for the new entries of a watched filter
   runFilter: (id, refinements = [], range = {}) =>

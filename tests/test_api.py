@@ -11,10 +11,11 @@ from opsdeck.application.backup import BackupService
 from opsdeck.application.deploys import DeployService
 from opsdeck.application.github import GithubActivityService, GithubFeedService
 from opsdeck.application.links import ImageService, LinkService
-from opsdeck.application.logs import LogFilterService, LogQueryService, LogSourceService, LogWatchService
+from opsdeck.application.logs import LogFilterService, LogQueryService, LogWatchService
 from opsdeck.application.settings import SettingsService
 from opsdeck.application.sharing import SharingService
 from opsdeck.application.shield import ShieldService
+from opsdeck.application.sources import SourceService
 from opsdeck.application.updates import UpdateService
 from opsdeck.domain.common import utc_now
 from opsdeck.domain.deploys import Deploy, DeployKind, DeployPlatform, DeployTarget
@@ -32,7 +33,7 @@ from opsdeck.domain.github import (
     SubjectType,
     ThreadComment,
 )
-from opsdeck.domain.logs import LogEntry, LogSourceKind, SeverityBand, SourceCheck
+from opsdeck.domain.logs import LogEntry, SeverityBand
 from opsdeck.domain.shield import (
     Access,
     ChangeKind,
@@ -50,6 +51,7 @@ from opsdeck.domain.shield import (
     Surface,
     SurfaceRole,
 )
+from opsdeck.domain.sources import Feature, SourceCheck, SourceKind
 from opsdeck.domain.updates import Release
 from opsdeck.presentation.api import Services, create_app
 from tests.fakes import (
@@ -91,13 +93,17 @@ def world(tmp_path):
     )
     services = Services(
         links=LinkService(fakes.links),
-        sources=LogSourceService(fakes.sources, fakes.filters, {LogSourceKind.GCP: fakes.logs}),
+        sources=SourceService(
+            fakes.sources,
+            fakes.filters,
+            {Feature.LOGS: {SourceKind.GCP: fakes.logs}, Feature.SHIELD: {SourceKind.GCP: fakes.shield}},
+        ),
         filters=LogFilterService(fakes.filters, fakes.sources),
         logs=LogQueryService(
-            {LogSourceKind.GCP: fakes.logs}, fakes.sources, fakes.filters, {LogSourceKind.GCP: fakes.deploys}
+            {SourceKind.GCP: fakes.logs}, fakes.sources, fakes.filters, {SourceKind.GCP: fakes.deploys}
         ),
         watch=LogWatchService(
-            {LogSourceKind.GCP: fakes.logs}, fakes.sources, fakes.filters, clock=lambda: fakes.now
+            {SourceKind.GCP: fakes.logs}, fakes.sources, fakes.filters, clock=lambda: fakes.now
         ),
         settings=SettingsService(fakes.settings),
         images=ImageService(fakes.images),
@@ -110,9 +116,9 @@ def world(tmp_path):
             fakes.links, fakes.sources, fakes.filters, fakes.feeds, fakes.settings, ImageService(fakes.images)
         ),
         updates=UpdateService(fakes.releases, current="0.2.0"),
-        deploys=DeployService({LogSourceKind.GCP: fakes.deploys}, fakes.sources),
+        deploys=DeployService({SourceKind.GCP: fakes.deploys}, fakes.sources),
         shield=ShieldService(
-            {LogSourceKind.GCP: fakes.shield},
+            {SourceKind.GCP: fakes.shield},
             fakes.sources,
             InMemoryBaselineRepository(),
             clock=lambda: fakes.now,
@@ -127,9 +133,7 @@ def world(tmp_path):
 
 
 def add_source(world, project="p"):
-    return world.client.post(
-        "/api/log-sources", json={"name": project, "config": {"project": project}}
-    ).json()
+    return world.client.post("/api/sources", json={"name": project, "config": {"project": project}}).json()
 
 
 # ----- app shell -------------------------------------------------------------
@@ -189,49 +193,82 @@ def test_links_have_no_command_route(world):
 
 def test_a_source_is_checked_before_it_is_saved(world):
     client = world.client
-    ok = client.post("/api/log-sources/check", json={"kind": "gcp", "config": {"project": " p-prod "}})
-    assert ok.json() == {"ok": True, "message": ""}
-    assert world.logs.checked[-1].config == {"project": "p-prod"}
+    ok = client.post("/api/sources/check", json={"kind": "gcp", "config": {"project": " p-prod "}})
+    assert ok.json() == {
+        "ok": True,
+        "checks": [
+            {"feature": "logs", "ok": True, "message": "", "notes": []},
+            {"feature": "shield", "ok": True, "message": "", "notes": []},
+        ],
+    }
+    assert world.logs.checked[-1].config == world.shield.checked[-1].config == {"project": "p-prod"}
     world.logs.check_result = SourceCheck(ok=False, message="Project 'p' was not found")
-    failed = client.post("/api/log-sources/check", json={"config": {"project": "p"}})
+    world.shield.check_result = SourceCheck(ok=True, notes=("The buckets cannot be read: grant x",))
+    failed = client.post("/api/sources/check", json={"config": {"project": "p"}})
     assert failed.status_code == 200 and failed.json() == {
         "ok": False,
-        "message": "Project 'p' was not found",
+        "checks": [
+            {"feature": "logs", "ok": False, "message": "Project 'p' was not found", "notes": []},
+            {
+                "feature": "shield",
+                "ok": True,
+                "message": "",
+                "notes": ["The buckets cannot be read: grant x"],
+            },
+        ],
     }
-    assert client.post("/api/log-sources/check", json={"config": {}}).status_code == 422
-    assert client.get("/api/log-sources").json() == []  # checking saves nothing
+    # a feature turned off is not asked
+    only = client.post("/api/sources/check", json={"config": {"project": "p"}, "off": ["logs"]}).json()
+    assert only["ok"] and [check["feature"] for check in only["checks"]] == ["shield"]
+    unknown = client.post("/api/sources/check", json={"config": {"project": "p"}, "off": ["x"]})
+    assert unknown.status_code == 422
+    assert client.post("/api/sources/check", json={"config": {}}).status_code == 422
+    assert client.get("/api/sources").json() == []  # checking saves nothing
 
 
-def test_log_sources_crud(world):
+def test_sources_crud(world):
     client = world.client
     assert client.get("/api/health").json()["logs"] is None  # no sources yet: nothing to check
-    created = client.post("/api/log-sources", json={"name": "prod", "config": {"project": "p-prod"}})
+    created = client.post("/api/sources", json={"name": "prod", "config": {"project": "p-prod"}})
     assert created.status_code == 201
     source = created.json()
-    assert (source["kind"], source["config"]) == ("gcp", {"project": "p-prod"})
+    assert (source["kind"], source["config"], source["off"]) == ("gcp", {"project": "p-prod"}, [])
     assert client.get("/api/health").json()["logs"] is True
 
-    assert client.post("/api/log-sources", json={"name": "x", "config": {}}).status_code == 422
-    assert client.post("/api/log-sources", json={"name": "x", "kind": "aws", "config": {}}).status_code == 422
-    assert (
-        client.post("/api/log-sources", json={"name": "PROD", "config": {"project": "q"}}).status_code == 422
-    )
+    assert client.post("/api/sources", json={"name": "x", "config": {}}).status_code == 422
+    assert client.post("/api/sources", json={"name": "x", "kind": "aws", "config": {}}).status_code == 422
+    assert client.post("/api/sources", json={"name": "PROD", "config": {"project": "q"}}).status_code == 422
 
-    renamed = client.put(
-        f"/api/log-sources/{source['id']}", json={"name": "live", "config": {"project": "q"}}
-    )
+    renamed = client.put(f"/api/sources/{source['id']}", json={"name": "live", "config": {"project": "q"}})
     assert renamed.json()["name"] == "live" and renamed.json()["config"] == {"project": "q"}
-    assert (
-        client.put("/api/log-sources/ghost", json={"name": "a", "config": {"project": "q"}}).status_code
-        == 404
-    )
+    assert client.put("/api/sources/ghost", json={"name": "a", "config": {"project": "q"}}).status_code == 404
 
     client.post("/api/filters", json={"name": "a", "source_id": source["id"]})
-    in_use = client.delete(f"/api/log-sources/{source['id']}")
-    assert in_use.status_code == 422 and "1 filter still use 'live'" in in_use.json()["detail"]
+    in_use = client.delete(f"/api/sources/{source['id']}")
+    assert in_use.status_code == 422 and "1 filter still uses 'live'" in in_use.json()["detail"]
     other = add_source(world, "other")
-    assert client.delete(f"/api/log-sources/{other['id']}").status_code == 204
-    assert [item["name"] for item in client.get("/api/log-sources").json()] == ["live"]
+    assert client.delete(f"/api/sources/{other['id']}").status_code == 204
+    assert [item["name"] for item in client.get("/api/sources").json()] == ["live"]
+
+
+def test_a_source_is_turned_off_for_a_feature(world):
+    client = world.client
+    source = client.post(
+        "/api/sources", json={"name": "prod", "config": {"project": "p"}, "off": ["shield"]}
+    ).json()
+    assert source["off"] == ["shield"]
+    url, body = f"/api/sources/{source['id']}", {"name": "prod", "config": {"project": "p"}}
+    assert client.put(url, json=body).json()["off"] == ["shield"]  # not named: kept
+    # the shield leaves it out, of the badge and when asked for it
+    assert client.get("/api/shield/standing").json() == []
+    refused = client.get(f"/api/shield/sources/{source['id']}")
+    assert refused.status_code == 422 and "turned off for 'prod'" in refused.json()["detail"]
+    assert client.put(url, json={**body, "off": []}).json()["off"] == []
+    assert client.get(f"/api/shield/sources/{source['id']}").status_code == 200
+    # the logs stay on while a filter reads it
+    client.post("/api/filters", json={"name": "a", "source_id": source["id"]})
+    kept = client.put(url, json={**body, "off": ["logs"]})
+    assert kept.status_code == 422 and "turning its logs off" in kept.json()["detail"]
 
 
 def test_filters_crud_and_order_route(world):

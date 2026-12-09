@@ -1,4 +1,4 @@
-"""ShieldProvider for GCP log sources.
+"""ShieldProvider for GCP sources.
 
 Traffic comes from Cloud Monitoring: for each probe of platforms.py, the
 window in buckets and, cached, what the same window came to in each earlier
@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 
 from opsdeck.domain.common import utc_now
 from opsdeck.domain.errors import ExternalServiceError, ShieldError, ValidationError
-from opsdeck.domain.logs import LogQuery, LogSource, TimeRange
+from opsdeck.domain.logs import LogQuery, TimeRange
 from opsdeck.domain.shield import (
     DirectSample,
     Door,
@@ -35,7 +35,8 @@ from opsdeck.domain.shield import (
     SurfaceRole,
     SurfaceTraffic,
 )
-from opsdeck.infrastructure.logs.gcp.expression import logs_explorer_url
+from opsdeck.domain.sources import Source, SourceCheck
+from opsdeck.infrastructure.logs.gcp.expression import PROJECT_REFERENCE, logs_explorer_url
 from opsdeck.infrastructure.shield.gcp.changes import changes_filter, parse_changes
 from opsdeck.infrastructure.shield.gcp.doors import ServiceAdminClient, read_doors, read_stores
 from opsdeck.infrastructure.shield.gcp.metrics import MonitoringClient, label, points, values
@@ -60,6 +61,7 @@ SIZE_METRIC = "storage.googleapis.com/storage/total_bytes"
 SIZE_GROUP = ("resource.label.bucket_name", "resource.label.project_id")
 SIZE_SPAN = timedelta(days=2)  # the metric is written about once a day
 MAX_LOGINS = 500
+CHECK_SPAN = timedelta(minutes=10)  # what a check reads: enough to be refused
 
 type _Seasons = dict[Surface, dict[Measure, dict[int, float]]]  # value by how many seasons ago
 
@@ -83,7 +85,7 @@ class GcpShieldProvider(ShieldProvider):
     def __init__(
         self,
         metrics: MonitoringClient,
-        read_entries: Callable[[LogSource, str, int], list[dict]],
+        read_entries: Callable[[Source, str, int], list[dict]],
         probes: tuple[Probe, ...] = PROBES,
         workers: int = 6,
         admin: ServiceAdminClient | None = None,
@@ -96,9 +98,41 @@ class GcpShieldProvider(ShieldProvider):
         self._usual: dict[tuple[str, ShieldWindow], _Usual] = {}
         self._lock = threading.Lock()
 
+    # ----- whether a source can be read --------------------------------------
+
+    def check(self, source: Source) -> SourceCheck:
+        """One read of one metric: without the metrics the shield shows
+        nothing. Then, side by side, one small read of each thing it shows
+        around the traffic, with a note for those the credentials may not read."""
+        project = source.config["project"]
+        if not PROJECT_REFERENCE.match(project):
+            return SourceCheck(ok=False, message=f"'{project}' is not a Google Cloud project ID.")
+        end = utc_now().replace(second=0, microsecond=0)
+        probe = self._probes[0]
+        try:
+            self._metrics.time_series(
+                project, probe.metric, probe.group_by, end - CHECK_SPAN, end, CHECK_SPAN, _is_peak(probe)
+            )
+        except ShieldError as error:
+            return SourceCheck(ok=False, message=str(error))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            refusals = pool.submit(self._admin.refusals, project) if self._admin else None
+            readers = pool.submit(self._readers_note, source, end)
+            notes = [*(refusals.result() if refusals else ()), readers.result()]
+        return SourceCheck(ok=True, notes=tuple(note for note in notes if note))
+
+    def _readers_note(self, source: Source, end: datetime) -> str:
+        """Whether who reads the buckets can be read: that log is private."""
+        try:
+            self._read_entries(source, reads_filter(source.config["project"], end - CHECK_SPAN, end), 1)
+        except ExternalServiceError as error:
+            if str(error).startswith("No permission"):
+                return "Who reads the buckets cannot be read: grant roles/logging.privateLogViewer"
+        return ""
+
     # ----- traffic -----------------------------------------------------------
 
-    def traffic(self, source: LogSource, frame: ShieldFrame) -> list[SurfaceTraffic]:
+    def traffic(self, source: Source, frame: ShieldFrame) -> list[SurfaceTraffic]:
         project = source.config["project"]
         usual = self._seasons(project, frame)
         probes = [probe for probe in self._probes if probe.metric in usual.metrics]
@@ -175,11 +209,11 @@ class GcpShieldProvider(ShieldProvider):
 
     # ----- changes and the refused ---------------------------------------------
 
-    def changes(self, source: LogSource, start: datetime, end: datetime) -> list[SecurityChange]:
+    def changes(self, source: Source, start: datetime, end: datetime) -> list[SecurityChange]:
         filter_ = changes_filter(source.config["project"], start, end)
         return parse_changes(self._read_entries(source, filter_, MAX_CHANGES), start, end)
 
-    def refused(self, source: LogSource, start: datetime, end: datetime, limit: int) -> RefusedSample:
+    def refused(self, source: Source, start: datetime, end: datetime, limit: int) -> RefusedSample:
         project = source.config["project"]
         with ThreadPoolExecutor(max_workers=2) as pool:
             requests = pool.submit(self._read_entries, source, requests_filter(project, start, end), limit)
@@ -192,7 +226,7 @@ class GcpShieldProvider(ShieldProvider):
             )
 
     def requests_from(
-        self, source: LogSource, address: str, start: datetime, end: datetime, limit: int
+        self, source: Source, address: str, start: datetime, end: datetime, limit: int
     ) -> RequestSample:
         filter_ = address_filter(source.config["project"], address, start, end)
         items = self._read_entries(source, filter_, limit)
@@ -200,7 +234,7 @@ class GcpShieldProvider(ShieldProvider):
 
     def requests_of(
         self,
-        source: LogSource,
+        source: Source,
         surface: Surface,
         measure: Measure | None,
         start: datetime,
@@ -212,7 +246,7 @@ class GcpShieldProvider(ShieldProvider):
         return RequestSample(tuple(parse_requests(items)), capped=len(items) >= limit)
 
     def requests_url(
-        self, source: LogSource, surface: Surface, measure: Measure | None, start: datetime, end: datetime
+        self, source: Source, surface: Surface, measure: Measure | None, start: datetime, end: datetime
     ) -> str:
         project = surface.scope or source.config["project"]  # a surface writes its logs where it lives
         if surface.role is SurfaceRole.DATABASE:
@@ -233,12 +267,12 @@ class GcpShieldProvider(ShieldProvider):
             )
         return surface
 
-    def doors(self, source: LogSource, surfaces: Sequence[Surface]) -> list[Door]:
+    def doors(self, source: Source, surfaces: Sequence[Surface]) -> list[Door]:
         if self._admin is None:
             return [Door(surface) for surface in surfaces]
         return read_doors(self._admin, source.config["project"], surfaces, self._workers)
 
-    def stores(self, source: LogSource) -> Stores:
+    def stores(self, source: Source) -> Stores:
         if self._admin is None:
             return Stores()
         project = source.config["project"]
@@ -268,7 +302,7 @@ class GcpShieldProvider(ShieldProvider):
 
     def reads(
         self,
-        source: LogSource,
+        source: Source,
         start: datetime,
         end: datetime,
         limit: int,
@@ -310,12 +344,12 @@ class GcpShieldProvider(ShieldProvider):
         except ShieldError as error:
             return None, str(error)
 
-    def routes(self, source: LogSource, surfaces: Sequence[Surface]) -> RouteMap:
+    def routes(self, source: Source, surfaces: Sequence[Surface]) -> RouteMap:
         if self._admin is None:
             return RouteMap()
         return read_routes(self._admin, source.config["project"], surfaces, self._workers)
 
-    def direct(self, source: LogSource, start: datetime, end: datetime, limit: int) -> DirectSample:
+    def direct(self, source: Source, start: datetime, end: datetime, limit: int) -> DirectSample:
         project = source.config["project"]
         with ThreadPoolExecutor(max_workers=2) as pool:
             reads = [
@@ -332,7 +366,7 @@ class GcpShieldProvider(ShieldProvider):
             calls_capped=len(calls) >= limit,
         )
 
-    def block_command(self, source: LogSource, address: str, policy: str) -> str:
+    def block_command(self, source: Source, address: str, policy: str) -> str:
         return block_command(source.config["project"], policy, address, f"{utc_now():%Y-%m-%d}")
 
 

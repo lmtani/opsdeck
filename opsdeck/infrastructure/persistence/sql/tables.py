@@ -43,14 +43,15 @@ links = Table(
     **_MYSQL,
 )
 
-log_sources = Table(
-    "log_sources",
+sources = Table(
+    "sources",
     metadata,
     _id(),
     Column("name", String(80), nullable=False),
     Column("kind", String(16), nullable=False),
     Column("config", Text, nullable=False),
     _text("created_at", 48),
+    _text("features_off", 64),  # comma-separated; empty = every feature reads it
     **_MYSQL,
 )
 

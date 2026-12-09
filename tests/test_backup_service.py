@@ -9,8 +9,9 @@ from opsdeck.application.links import ImageService
 from opsdeck.domain.errors import ValidationError
 from opsdeck.domain.github import GithubFeed
 from opsdeck.domain.links import Link
-from opsdeck.domain.logs import LogFilter, LogSource
+from opsdeck.domain.logs import LogFilter
 from opsdeck.domain.settings import AppSettings
+from opsdeck.domain.sources import Source
 from tests.fakes import (
     FakeImageStore,
     InMemoryFeedRepository,
@@ -54,7 +55,7 @@ def filled() -> Install:
     image_url = install.images.save_image(PNG, "cover.png")
     install.links.save(Link.new(title="Console", url="https://console.cloud.google.com", position=2))
     install.links.save(Link.new(title="Wiki", url="https://wiki.example", image_url=image_url))
-    source = LogSource.new(name="Prod", kind="gcp", config={"project": "proj-x"})
+    source = Source.new(name="Prod", kind="gcp", config={"project": "proj-x"}, off=["shield"])
     install.sources.save(source)
     log_filter = LogFilter.new(
         name="errors", source_id=source.id, expression="severity>=ERROR", freshness="6h"
@@ -81,14 +82,14 @@ def test_a_backup_restores_everything_exactly_on_another_install():
     target.images.save_image(b"\x89PNG\r\n\x1a\nother", "x.png")  # its uploads number differently
     stale = Link.new(title="Stale", url="https://old.example")
     target.links.save(stale)
-    old_source = LogSource.new(name="Old", kind="gcp", config={"project": "old"})
+    old_source = Source.new(name="Old", kind="gcp", config={"project": "old"})
     target.sources.save(old_source)
     target.filters.save(LogFilter.new(name="old", source_id=old_source.id))
 
     summary = target.backup.restore(backup)
     assert (
         summary.links,
-        summary.log_sources,
+        summary.sources,
         summary.log_filters,
         summary.github_feeds,
         summary.images,
@@ -114,6 +115,17 @@ def test_a_backup_restores_everything_exactly_on_another_install():
     assert console == next(link for link in origin_links if link.title == "Console")
 
 
+def test_a_backup_from_before_the_features_feeds_them_all():
+    backup = through_a_file(filled().backup.create())
+    assert backup["log_sources"][0].pop("off") == ["shield"]
+    target = Install()
+    target.backup.restore(backup)
+    assert [source.off for source in target.sources.list_all()] == [[]]
+    backup["log_sources"][0]["off"] = ["nope"]
+    with pytest.raises(ValidationError, match="Project 'Prod': Unknown feature"):
+        target.backup.check(backup)
+
+
 def test_check_reads_the_file_without_writing():
     backup = through_a_file(filled().backup.create())
     target = Install()
@@ -127,7 +139,7 @@ def test_check_reads_the_file_without_writing():
     [
         (lambda b: b.pop("opsdeck_backup") and b.update(opsdeck=2), "export of chosen items"),
         (lambda b: b.update(opsdeck_backup=99), "newer OpsDeck"),
-        (lambda b: b.update(log_sources=[]), "log source is not in the backup"),
+        (lambda b: b.update(log_sources=[]), "project is not in the backup"),
         (lambda b: b["links"][0].update(position="first"), "Card 'Console': Field 'position'"),
         (lambda b: b["log_filters"][0].update(freshness="2y"), "Filter 'errors'"),
         (lambda b: b["github_feeds"].append(dict(b["github_feeds"][0])), "repeated id"),
