@@ -114,6 +114,18 @@ def test_the_logs_cannot_be_turned_off_while_a_filter_reads_the_source():
     assert service.update_source("s1", "proj-x", {"project": "proj-x"}, off=["shield"]).off == ["shield"]
 
 
+def test_a_source_whose_logs_are_already_off_can_still_be_edited():
+    # a filter left on it (by an older file, say) must not lock the source
+    quiet = gcp_source(id_="s1")
+    quiet.off = [Feature.LOGS]
+    service = service_with([quiet], [LogFilter(id="f1", name="a", source_id="s1")])
+    renamed = service.update_source("s1", "renamed", {"project": "proj-x"})
+    assert (renamed.name, renamed.off) == ("renamed", [Feature.LOGS])
+    both = service.update_source("s1", "renamed", {"project": "proj-x"}, off=["logs", "shield"])
+    assert both.off == [Feature.LOGS, Feature.SHIELD]
+    assert service.update_source("s1", "renamed", {"project": "proj-x"}, off=[]).off == []
+
+
 # ----- whether a source can be read --------------------------------------------
 
 

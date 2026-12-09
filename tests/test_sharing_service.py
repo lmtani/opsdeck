@@ -223,6 +223,24 @@ def test_a_missing_source_is_created_once_under_a_free_name(deck):
     assert {f.source_id for f in deck.filters.list_filters()} == {created[0].id}
 
 
+def test_a_filter_is_not_imported_onto_a_source_whose_logs_are_off(deck):
+    quiet = deck.sources.create_source("Quiet", "gcp", {"project": "proj-prod"}, off=["logs"])
+    bundle = Bundle(log_filters=[{"name": "errors", "source": source_item("Prod", "proj-prod")}])
+    [check] = deck.sharing.check(bundle)
+    assert check.status is ImportStatus.INVALID
+    assert check.error == "The logs of 'Quiet' are turned off: turn them on to import this filter"
+    with pytest.raises(ValidationError, match="logs of 'Quiet' are turned off"):
+        deck.sharing.import_bundle(bundle, [create(ItemType.FILTER)])
+    assert deck.filters.list_filters() == [] and len(deck.sources.list_sources()) == 1
+
+    # another source at the same place, with its logs on, takes the filter
+    reading = gcp(deck, "proj-prod", "Production")
+    [check] = deck.sharing.check(bundle)
+    assert (check.status, check.detail) == (ImportStatus.NEW, "Production")
+    deck.sharing.import_bundle(bundle, [create(ItemType.FILTER)])
+    assert deck.filters.list_filters()[0].source_id == reading != quiet.id
+
+
 @pytest.mark.parametrize(
     ("item", "error"),
     [

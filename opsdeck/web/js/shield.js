@@ -11,7 +11,14 @@ import { createNotifier, notificationsBlocked, notificationsSupported } from "./
 import { createPoller } from "./poller.js";
 import { createAddressPanel } from "./shield-address.js";
 import { createShieldMap } from "./shield-map.js";
-import { getSources, openProjects, openSourceModal, sourcesFor } from "./sources.js";
+import {
+  getSources,
+  openProjects,
+  openSourceModal,
+  setFeature,
+  sourceById,
+  sourcesFor,
+} from "./sources.js";
 import { setupTooltips, tooltipContent } from "./tooltip.js";
 import { escapeHtml, LOCALE, messageHtml, toast } from "./ui.js";
 
@@ -1296,6 +1303,16 @@ function behindHtml(traffic, state) {
   const { surface } = traffic;
   if (surface.role === "database") return "";
   if (surface.scope) {
+    // a project of the list that the Shield is off for: adding it again would only repeat it
+    const known = getSources().find((item) => Object.values(item.config).includes(surface.scope));
+    if (known) {
+      return (
+        '<div class="sh-behind is-idle"><p class="sh-note">Its requests are logged in ' +
+        `${escapeHtml(known.name)}, a project the Shield is off for. ` +
+        `<button type="button" class="sh-jump" data-act="shield-on" data-project="${escapeHtml(known.id)}">Turn it on</button>` +
+        " to see what is behind them.</p></div>"
+      );
+    }
     return (
       '<div class="sh-behind is-idle"><p class="sh-note">Its requests are logged in ' +
       `${escapeHtml(surface.scope)}, which is not a project here. ` +
@@ -2981,6 +2998,11 @@ function onProjectsClick(event) {
   const act = event.target.closest("[data-act]")?.dataset.act;
   if (act === "add-project") {
     openSourceModal(null, { project: event.target.closest("[data-place]").dataset.place });
+    return;
+  }
+  if (act === "shield-on") {
+    const known = sourceById(event.target.closest("[data-project]").dataset.project);
+    if (known) setFeature(known, "shield", true); // the view follows `sources:change`
     return;
   }
   if (act === "fold") {

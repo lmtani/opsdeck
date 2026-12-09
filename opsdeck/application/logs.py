@@ -33,6 +33,10 @@ def _provider_for(providers: Mapping[SourceKind, LogProvider], kind: SourceKind)
     return provider
 
 
+def _logs_off(source: Source) -> str:
+    return f"The logs of '{source.name}' are turned off"
+
+
 class LogFilterService:
     def __init__(self, repository: LogFilterRepository, sources: SourceRepository):
         self._repository = repository
@@ -69,7 +73,7 @@ class LogFilterService:
         if source is None:
             raise ValidationError("The chosen project does not exist")
         if not source.feeds(Feature.LOGS):
-            raise ValidationError(f"The logs of '{source.name}' are turned off")
+            raise ValidationError(_logs_off(source))
 
 
 @dataclass
@@ -124,6 +128,8 @@ class LogQueryService:
         source = self._sources.get(source_id)
         if source is None:
             raise NotFoundError(f"Project '{source_id}' not found")
+        if not source.feeds(Feature.LOGS):
+            raise ValidationError(_logs_off(source))
         provider = self._provider(source.kind)
         entries = provider.query(source, query)
         feed = self._deploy_feeds.get(source.kind)
@@ -249,6 +255,9 @@ class LogWatchService:
         source = self._sources.get(log_filter.source_id)
         if source is None:
             tally.problem = "The filter's project no longer exists"
+            return
+        if not source.feeds(Feature.LOGS):
+            tally.problem = _logs_off(source)
             return
         try:
             provider = _provider_for(self._providers, source.kind)

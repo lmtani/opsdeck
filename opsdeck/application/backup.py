@@ -27,7 +27,7 @@ from opsdeck.domain.links import Link, LinkRepository, is_command_card
 from opsdeck.domain.logs import LogFilter, LogFilterRepository
 from opsdeck.domain.repository import Repository
 from opsdeck.domain.settings import AppSettings, SettingsRepository
-from opsdeck.domain.sources import Source, SourceRepository
+from opsdeck.domain.sources import Feature, Source, SourceRepository
 
 BACKUP_VERSION = 1
 _UPLOAD_PREFIX = "/images/"
@@ -241,10 +241,15 @@ class BackupService:
         )
         used = {link.image_url for link in plan.links}
         plan.images = {url: image for url, image in plan.images.items() if url in used}
-        source_ids = {source.id for source in plan.sources}
+        sources = {source.id: source for source in plan.sources}
         for log_filter in plan.filters:
-            if log_filter.source_id not in source_ids:
+            source = sources.get(log_filter.source_id)
+            if source is None:
                 raise ValidationError(f"Filter '{log_filter.name}': its project is not in the backup")
+            if not source.feeds(Feature.LOGS):  # a state the app itself never saves
+                raise ValidationError(
+                    f"Filter '{log_filter.name}': the logs of its project '{source.name}' are turned off"
+                )
         return plan
 
     @staticmethod

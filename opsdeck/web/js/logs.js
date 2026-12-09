@@ -145,14 +145,18 @@ function renderFilterList() {
   const container = document.getElementById("filter-list");
   container.innerHTML = "";
   document.getElementById("filters-empty").hidden = filters.length > 0;
-  // without a project there is nothing a filter could read: lead to one first
-  const readable = logSources().length > 0;
-  document.getElementById("filters-empty-text").textContent = readable
-    ? "Save log queries to run them with one click."
-    : "Add a project first: where your logs live, such as a Google Cloud project.";
-  document.getElementById("filter-empty-btn").textContent = readable
-    ? "Create filter"
-    : "Add a project";
+  // without a project there is nothing a filter could read: lead to one first,
+  // or to the list when the projects are there with their logs off
+  const [text, label] = logSources().length
+    ? ["Save log queries to run them with one click.", "Create filter"]
+    : getSources().length
+      ? ["Logs are off for every project: turn them on for one to save filters.", "Open projects"]
+      : [
+          "Add a project first: where your logs live, such as a Google Cloud project.",
+          "Add a project",
+        ];
+  document.getElementById("filters-empty-text").textContent = text;
+  document.getElementById("filter-empty-btn").textContent = label;
 
   filters.forEach((filter, index) => {
     const item = document.createElement("div");
@@ -1864,7 +1868,11 @@ export async function initLogs() {
   });
 
   document.getElementById("filter-new-btn").addEventListener("click", () => openFilterModal());
-  document.getElementById("filter-empty-btn").addEventListener("click", () => openFilterModal());
+  document.getElementById("filter-empty-btn").addEventListener("click", () => {
+    // the empty state already says the logs are off: no toast on top of it
+    if (!logSources().length && getSources().length) openProjects();
+    else openFilterModal();
+  });
   document.getElementById("filter-form").addEventListener("submit", submitFilter);
   document
     .querySelector("#filter-form [name=source_id]")

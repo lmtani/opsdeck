@@ -140,6 +140,10 @@ def test_check_reads_the_file_without_writing():
         (lambda b: b.pop("opsdeck_backup") and b.update(opsdeck=2), "export of chosen items"),
         (lambda b: b.update(opsdeck_backup=99), "newer OpsDeck"),
         (lambda b: b.update(log_sources=[]), "project is not in the backup"),
+        (
+            lambda b: b["log_sources"][0].update(off=["logs"]),
+            "Filter 'errors': the logs of its project 'Prod' are turned off",
+        ),
         (lambda b: b["links"][0].update(position="first"), "Card 'Console': Field 'position'"),
         (lambda b: b["log_filters"][0].update(freshness="2y"), "Filter 'errors'"),
         (lambda b: b["github_feeds"].append(dict(b["github_feeds"][0])), "repeated id"),

@@ -176,11 +176,10 @@ function renderList() {
     .join("");
 }
 
-async function toggleFeature(source, feature, chip) {
-  const off = feeds(source, feature)
-    ? [...(source.off || []), feature]
-    : source.off.filter((item) => item !== feature);
-  chip.classList.toggle("is-on"); // at once; the list is drawn again with the answer
+/** Turns a view on or off for a project; a refusal is told and the list read again. */
+export async function setFeature(source, feature, on) {
+  const off = (source.off || []).filter((item) => item !== feature);
+  if (!on) off.push(feature);
   try {
     await api.updateSource(source.id, { name: source.name, config: source.config, off });
     reports.delete(source.id);
@@ -188,6 +187,11 @@ async function toggleFeature(source, feature, chip) {
     toast(error.message, "error", 6000);
   }
   await loadSources();
+}
+
+function toggleFeature(source, feature, chip) {
+  chip.classList.toggle("is-on"); // at once; the list is drawn again with the answer
+  return setFeature(source, feature, !feeds(source, feature));
 }
 
 async function checkAccess(source) {
@@ -275,11 +279,17 @@ function setupControl() {
     if (event.target.closest(".modal-backdrop, .gh-tooltip")) return;
     setOpen(false);
   });
-  document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !isOpen() || modalOpen()) return;
-    setOpen(false);
-    button.focus();
-  });
+  // in the capture phase: the modals close on the same key further down, and
+  // by then nothing would tell that the Esc was theirs
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key !== "Escape" || !isOpen() || modalOpen()) return;
+      setOpen(false);
+      button.focus();
+    },
+    true
+  );
 }
 
 // ----- the project modal ---------------------------------------------------

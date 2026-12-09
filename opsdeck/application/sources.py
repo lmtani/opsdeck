@@ -85,10 +85,12 @@ class SourceService:
     ) -> Source:
         """`off` None keeps the features as they are. The logs cannot be
         turned off while a filter still reads the source."""
-        source = replace(self._get(source_id))  # a copy: nothing changes unless every rule holds
+        saved = self._get(source_id)
+        had_logs = saved.feeds(Feature.LOGS)
+        source = replace(saved)  # a copy: nothing changes unless every rule holds
         source.update(name=name, config=config, off=off)
         self._check_name_free(source)
-        if not source.feeds(Feature.LOGS):
+        if had_logs and not source.feeds(Feature.LOGS):  # only the turning off is refused
             used = self._filters_of(source)
             if used:
                 raise ValidationError(

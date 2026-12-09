@@ -7,7 +7,7 @@ import pytest
 from opsdeck.application.logs import LogFilterService, LogQueryService, LogWatchService
 from opsdeck.domain.errors import LogProviderError, NotFoundError, ValidationError
 from opsdeck.domain.logs import LogCount, LogEntry, LogFilter, LogQuery, Refinement, SeverityBand, TimeRange
-from opsdeck.domain.sources import Source, SourceKind
+from opsdeck.domain.sources import Feature, Source, SourceKind
 from tests.fakes import FakeLogProvider, InMemoryFilterRepository, InMemorySourceRepository, gcp_source, ts
 
 
@@ -65,6 +65,19 @@ def test_run_saved_filter_or_query_on_unknown_ids():
         service.run_saved_filter("ghost")
     with pytest.raises(NotFoundError):
         service.run_query("ghost", LogQuery())
+
+
+def test_a_source_whose_logs_are_off_is_not_queried():
+    provider = FakeLogProvider()
+    quiet = gcp_source(id_="s1")
+    quiet.off = [Feature.LOGS]
+    filters = [LogFilter(id="f1", name="errors", source_id="s1")]
+    service = query_service(provider, [quiet], filters)
+    with pytest.raises(ValidationError, match="logs of 'proj-x' are turned off"):
+        service.run_query("s1", LogQuery())
+    with pytest.raises(ValidationError, match="logs of 'proj-x' are turned off"):
+        service.run_saved_filter("f1")
+    assert provider.last_query is None
 
 
 def test_run_query_reports_provider_failures():
@@ -302,6 +315,16 @@ def test_a_failed_round_keeps_the_numbers_and_says_why():
     clock.advance(minutes=2)
     [status] = service.unseen()
     assert status.problem == "" and status.until == ts("2026-10-31T10:06:00Z")
+
+
+def test_a_watched_filter_is_not_counted_while_its_source_has_the_logs_off():
+    service, provider, _, clock = watch_world([entry("2026-10-31T10:01:00Z")])
+    service.set_watch("f1", True)
+    service._sources.get("s1").off = [Feature.LOGS]
+    clock.advance(minutes=3)
+    [status] = service.unseen()
+    assert status.problem == "The logs of 'proj-x' are turned off"
+    assert status.count.total == 0 and provider.count_calls == []
 
 
 def test_a_round_that_reaches_the_cap_is_a_lower_bound():

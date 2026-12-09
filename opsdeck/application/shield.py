@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 from opsdeck.domain.common import utc_now
-from opsdeck.domain.errors import ExternalServiceError, NotFoundError, ValidationError
+from opsdeck.domain.errors import DomainError, ExternalServiceError, NotFoundError, ValidationError
 from opsdeck.domain.shield import (
     REQUEST_MEASURES,
     Door,
@@ -433,9 +433,14 @@ class ShieldService:
         if surface.role is SurfaceRole.DATABASE:
             raise ValidationError("A database logs no requests to look into")
         if surface.scope:
+            known = self._at(source, surface.scope)
             raise ValidationError(
                 f"'{surface.name}' lives in '{surface.scope}', which writes its own logs: "
-                "add it as a project to look into its requests"
+                + (
+                    f"turn the shield on for '{known.name}' to look into its requests"
+                    if known is not None
+                    else "add it as a project to look into its requests"
+                )
             )
 
         def read(now: datetime) -> SurfaceReport:
@@ -487,9 +492,17 @@ class ShieldService:
         if not sources:
             return []
         with ThreadPoolExecutor(max_workers=min(self._workers, len(sources))) as pool:
-            return list(pool.map(self._standing, sources))
+            return [found for found in pool.map(self._standing, sources) if found is not None]
 
-    def _standing(self, source: Source) -> Standing:
+    def _standing(self, source: Source) -> Standing | None:
+        """None for a source removed or turned off while the round ran: it
+        is left out instead of failing the others."""
+        try:
+            return self._standing_of(source)
+        except DomainError:
+            return None
+
+    def _standing_of(self, source: Source) -> Standing:
         self.stores(source.id)  # whole lists, read whatever the traffic says
         with suppress(ExternalServiceError):  # a reading that fails says so in the tab
             self.readers(source.id, ShieldWindow.H1)
@@ -515,6 +528,17 @@ class ShieldService:
             if other.id != source.id and other.kind is source.kind
             for place in other.config.values()
         }
+
+    def _at(self, source: Source, place: str) -> Source | None:
+        """Another source of this kind that is at `place`, read or not."""
+        return next(
+            (
+                other
+                for other in self._sources.list_all()
+                if other.id != source.id and other.kind is source.kind and place in other.config.values()
+            ),
+            None,
+        )
 
     def _watched(self) -> list[Source]:
         """The sources the shield reads: of a kind it has a provider for and

@@ -13,7 +13,7 @@ all the chosen items before it writes any of them.
 import base64
 import binascii
 import builtins
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -27,7 +27,7 @@ from opsdeck.domain.links import COMMAND_CARDS_REMOVED, Link, LinkRepository, is
 from opsdeck.domain.logs import LogFilter, LogFilterRepository
 from opsdeck.domain.ordering import next_position, ordered
 from opsdeck.domain.repository import Repository
-from opsdeck.domain.sources import Source, SourceKind, SourceRepository
+from opsdeck.domain.sources import Feature, Source, SourceKind, SourceRepository
 
 BUNDLE_VERSION = 2  # 2: filters carry their source; 1 had a GCP `project`
 
@@ -175,6 +175,14 @@ def decode_image_uri(uri: Any) -> tuple[bytes, str]:
 
 def encode_image_uri(content: bytes, extension: str) -> str:
     return f"data:image/{_IMAGE_MIME[extension]};base64,{base64.b64encode(content).decode()}"
+
+
+def _logs_off(source: Source) -> str:
+    return f"The logs of '{source.name}' are turned off: turn them on to import this filter"
+
+
+def _by_age(sources: list[Source]) -> list[Source]:
+    return sorted(sources, key=lambda source: (source.created_at, source.id))
 
 
 def _free_name(name: str, taken: set[str]) -> str:
@@ -356,9 +364,11 @@ class SharingService:
     def _create_source(self, wanted: Source) -> str:
         """The id of a source reading what `wanted` reads: one created by an
         earlier item of this import, or `wanted` itself, saved under a free name."""
-        for source in self._sources.list_all():
-            if source.same_place(wanted.kind, wanted.config):
-                return source.id
+        reading, turned_off = self._reading(wanted.kind, wanted.config)
+        if reading is not None:
+            return reading.id
+        if turned_off is not None:
+            raise ValidationError(_logs_off(turned_off))
         taken = {source.name.casefold() for source in self._sources.list_all()}
         source = Source.new(name=_free_name(wanted.name, taken), kind=wanted.kind, config=wanted.config)
         self._sources.save(source)
@@ -393,16 +403,29 @@ class SharingService:
 
     def _prepare_source(self, prepared: _Prepared, raw: dict[str, Any]) -> None:
         """Point the filter at the source that reads the same place, or plan
-        to create that source (validated now, saved on import)."""
+        to create that source (validated now, saved on import). A source
+        whose logs are turned off takes no filter, here as anywhere else."""
         name, kind, config = _source_of(raw)
-        for source in self._sources.list_all():
-            if source.same_place(kind, config):
-                prepared.fields["source_id"] = source.id
-                prepared.detail = source.name
-                return
+        reading, turned_off = self._reading(kind, config)
+        if reading is not None:
+            prepared.fields["source_id"] = reading.id
+            prepared.detail = reading.name
+            return
+        if turned_off is not None:
+            raise ValidationError(_logs_off(turned_off))
         prepared.new_source = Source.new(name=name, kind=kind, config=config)
         prepared.fields["source_id"] = prepared.new_source.id  # stands in until the import
         prepared.detail = f"{prepared.new_source.name} · new project"
+
+    def _reading(
+        self, kind: SourceKind | str, config: Mapping[str, str]
+    ) -> tuple[Source | None, Source | None]:
+        """Of the sources at this place, the first whose logs are read and
+        the first whose logs are turned off."""
+        here = [source for source in _by_age(self._sources.list_all()) if source.same_place(kind, config)]
+        reading = next((source for source in here if source.feeds(Feature.LOGS)), None)
+        turned_off = next((source for source in here if not source.feeds(Feature.LOGS)), None)
+        return reading, turned_off
 
     def _prepare_image(self, values: dict[str, Any], raw: dict[str, Any]) -> tuple[bytes, str] | None:
         if raw.get("image"):
