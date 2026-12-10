@@ -47,7 +47,7 @@ IAP = "Identity-Aware Proxy"
 _PRODUCTS = {
     "run": ("Cloud Run Admin API", "the Cloud Run services", "roles/run.viewer"),
     "appengine": ("App Engine Admin API", "the App Engine services", "roles/appengine.appViewer"),
-    "compute": ("Compute Engine API", "the load balancers", "roles/compute.viewer"),
+    "compute": ("Compute Engine API", "the load balancers and their policies", "roles/compute.viewer"),
     "sqladmin": ("Cloud SQL Admin API", "the Cloud SQL instances", "roles/cloudsql.viewer"),
     "storage": ("Cloud Storage API", "the Cloud Storage buckets", "roles/iam.securityReviewer"),
     "cloudresourcemanager": (
@@ -241,6 +241,29 @@ class ServiceAdminClient(GoogleRestClient):
             scopes = page.get("items")
             for scope in scopes.values() if isinstance(scopes, dict) else ():
                 found += [item for item in _get(scope, "urlMaps") or () if isinstance(item, dict)]
+            token = page.get("nextPageToken") or ""
+            if not token:
+                break
+        return found
+
+    def security_policies(self, project: str) -> list[dict]:
+        """Every Cloud Armor policy of the project, global ones first, with
+        its rules: what each matches, what it does and whether it is only
+        in preview."""
+        url = f"{COMPUTE}/projects/{project}/aggregated/securityPolicies"
+        fields = (
+            "items/*/securityPolicies(name,rules(priority,action,preview,description,"
+            "match(config/srcIpRanges,expr/expression),"
+            "rateLimitOptions(rateLimitThreshold,banDurationSec,enforceOnKey,exceedAction))),nextPageToken"
+        )
+        found: list[dict] = []
+        token = ""
+        for _ in range(MAX_PAGES):
+            params = [("fields", fields)] + ([("pageToken", token)] if token else [])
+            page = self._read(url, params, project, "compute")
+            scopes = page.get("items")
+            for scope in scopes.values() if isinstance(scopes, dict) else ():
+                found += [item for item in _get(scope, "securityPolicies") or () if isinstance(item, dict)]
             token = page.get("nextPageToken") or ""
             if not token:
                 break

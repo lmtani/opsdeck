@@ -34,6 +34,7 @@ from opsdeck.domain.shield import (
     Door,
     LoggedRequest,
     Measure,
+    Policy,
     ReadLog,
     ReadSample,
     RefusedSample,
@@ -171,6 +172,8 @@ class FakeShieldProvider(ShieldProvider):
         self.asked_doors: list = []
         self.asked_routes: list = []
         self.route_map = RouteMap()
+        self.policy_of: dict[str, Policy] = {}  # by policy name; any other could not be read
+        self.asked_policies: list = []
         self.store_list = Stores()
         self.asked_stores: list = []
         self.data_reads: list[DataRead] = []
@@ -238,6 +241,13 @@ class FakeShieldProvider(ShieldProvider):
         if self.error:
             raise self.error
         return [self.door_of.get(surface.name, Door(surface)) for surface in surfaces]
+
+    def policies(self, source, surfaces):
+        self.asked_policies.append((source.id, tuple(surfaces)))
+        return [
+            self.policy_of.get(surface.name, Policy(surface, problem="It could not be read."))
+            for surface in surfaces
+        ]
 
     def stores(self, source):
         self.asked_stores.append(source.id)

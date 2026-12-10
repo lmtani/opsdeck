@@ -22,6 +22,7 @@ from opsdeck.domain.shield import (
     DirectSample,
     Door,
     Measure,
+    Policy,
     ReadSample,
     RefusedSample,
     RequestSample,
@@ -41,6 +42,7 @@ from opsdeck.infrastructure.shield.gcp.changes import changes_filter, parse_chan
 from opsdeck.infrastructure.shield.gcp.doors import ServiceAdminClient, read_doors, read_stores
 from opsdeck.infrastructure.shield.gcp.metrics import MonitoringClient, label, points, values
 from opsdeck.infrastructure.shield.gcp.platforms import PROBES, Probe
+from opsdeck.infrastructure.shield.gcp.policies import read_policies
 from opsdeck.infrastructure.shield.gcp.reads import parse_reads, read_log, reads_filter
 from opsdeck.infrastructure.shield.gcp.refused import (
     address_filter,
@@ -271,6 +273,11 @@ class GcpShieldProvider(ShieldProvider):
         if self._admin is None:
             return [Door(surface) for surface in surfaces]
         return read_doors(self._admin, source.config["project"], surfaces, self._workers)
+
+    def policies(self, source: Source, surfaces: Sequence[Surface]) -> list[Policy]:
+        if self._admin is None:
+            return [Policy(surface, problem="The admin APIs are not read.") for surface in surfaces]
+        return read_policies(self._admin, source.config["project"], surfaces)
 
     def stores(self, source: Source) -> Stores:
         if self._admin is None:

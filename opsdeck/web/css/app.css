@@ -2865,6 +2865,7 @@ a.sh-evidence:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .sh-path { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sh-off-sub { font: 11.5px var(--font-mono); overflow-wrap: anywhere; }
 .sh-tag { padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); font: 10.5px/16px var(--font-mono); }
+.sh-tag.is-scanner { background: transparent; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 60%, transparent); }
 .sh-out { margin-left: auto; font: 11px var(--font-mono); color: var(--accent); text-decoration: none; }
 .sh-out:hover { text-decoration: underline; }
 .sh-logins { margin-top: 16px; }
@@ -3003,6 +3004,20 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .sh-way-bare { color: var(--warn); }
 .sh-cautions { margin: 4px 0 0; padding-left: 16px; font-size: 11.5px; color: var(--text-dim); }
 .sh-cautions li { padding: 1px 0; }
+.sh-rules { margin: 4px 0 0; padding: 0; list-style: none; font-size: 11.5px; }
+.sh-rules.is-capped { max-height: 232px; overflow: auto; }
+.sh-door-card h5 span { margin-left: 4px; font-family: var(--font-mono); font-size: 10.5px; }
+.sh-rule { display: grid; grid-template-columns: max-content max-content minmax(0, 1fr) max-content; gap: 8px; align-items: baseline; padding: 3px 0; border-top: 1px solid var(--border); }
+.sh-rule-name { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-dim); }
+.sh-rule-act { padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--text-dim) 14%, transparent); color: var(--text-dim); font: 10.5px/16px var(--font-mono); }
+.sh-rule.is-deny .sh-rule-act { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+.sh-rule.is-limit .sh-rule-act { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.sh-rule-what { display: flex; flex-direction: column; min-width: 0; }
+.sh-rule-what > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh-rule-match { font-family: var(--font-mono); font-size: 11px; }
+.sh-rule.is-preview .sh-rule-act, .sh-rule.is-preview .sh-rule-match { opacity: 0.55; }
+.sh-rule-preview { padding: 0 6px; border-radius: 999px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 60%, transparent); color: var(--warn); font: 10.5px/16px var(--font-mono); cursor: help; }
+.sh-previewed b { color: var(--warn); font-weight: 600; }
 .sh-around .sh-off-list { max-width: 720px; }
 .sh-more-note { margin: 6px 0 0; font: 11.5px var(--font-mono); }
 .sh-verdict.is-watch { border-left-color: var(--warn); background: color-mix(in srgb, var(--warn) 9%, transparent); }

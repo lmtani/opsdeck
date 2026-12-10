@@ -38,6 +38,7 @@ from opsdeck.domain.shield import (
     Measure,
     Reach,
     ReaderKind,
+    RuleAction,
     ShieldOverview,
     ShieldWindow,
     SignalKind,
@@ -795,6 +796,10 @@ class OffenderOut(BaseModel):
     ip: str
     count: int
     blocked: int
+    turned_away: int = 0  # answered by a sign-in in front instead of the service
+    tagged: int = 0  # asking for what scanners ask for
+    scanner: bool = False  # most of what it sent is that
+    previewed: int = 0  # a rule in preview would have denied them: they went through
     statuses: list[tuple[int, int]]  # (status, count), the most frequent first
     paths: list[tuple[str, int]]
     distinct_paths: int
@@ -854,12 +859,28 @@ class AskedOut(BaseModel):
     ips: int
     statuses: list[tuple[int, int]]
     tags: list[str]
+    turned_away: int = 0
+
+
+class WouldDenyOut(BaseModel):
+    """The requests one rule in preview would have denied; it only logs."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    policy: str
+    rule: str
+    count: int
 
 
 class BreakdownOut(BaseModel):
     """A surface's requests of one kind, summed up; `capped` = only the newest
     were read, back to `since`. `pattern` says who is behind them (`callers`,
-    `one_sender`, `scan`, `spread`), null when there were none."""
+    `one_sender`, `scan`, `scanners` = some senders scan among others who do
+    not, `spread`), null when there were none. `scanners` addresses were
+    judged scanners one by one; they sent `scanned` requests, `scanned_passed`
+    of them answered below 400 by the service itself. `turned_away` = answered
+    by a sign-in in front instead of the service; `previewed` = what each
+    rule in preview would have denied, and let through."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -878,6 +899,11 @@ class BreakdownOut(BaseModel):
     distinct_senders: int
     direct: int
     pattern: Pattern | None
+    turned_away: int = 0
+    scanners: int = 0
+    scanned: int = 0
+    scanned_passed: int = 0
+    previewed: list[WouldDenyOut] = []
 
 
 class SurfaceReportOut(BaseModel):
@@ -949,10 +975,36 @@ class RouteOut(BaseModel):
     scope: str = ""
 
 
+class PolicyRuleOut(BaseModel):
+    """One rule of a protection policy, in the provider's words; one in
+    `preview` only logs what it would do."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    action: RuleAction
+    match: str = ""
+    preview: bool = False
+    detail: str = ""
+
+
+class PolicyOut(BaseModel):
+    """How a protection policy is set up: its rules in the order they are
+    tried and what weakens it; `problem` says why it could not be read."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    surface: SurfaceOut
+    rules: list[PolicyRuleOut] = []
+    cautions: list[str] = []
+    problem: str = ""
+
+
 class DriftOut(BaseModel):
     """One fact of a door or route that is no longer what was accepted: a
-    list fact (`networks`, `cautions`) names the `items` added or removed,
-    any other its value `before` and `after`, "" being none."""
+    list fact (`networks`, `cautions`, a policy's `enforced` rules) names
+    the `items` added or removed, any other its value `before` and `after`,
+    "" being none."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -1010,9 +1062,9 @@ class ExposureOut(BaseModel):
 class EntrancesOut(BaseModel):
     """How requests get into a source: the doors of its services and the
     routes through its gateways; `unread` says why the routes of a place
-    could not be read ("" is the source's own place). `changes` are the
-    doors and routes that differ from what was accepted, the most urgent
-    first."""
+    could not be read ("" is the source's own place). `policies` are the
+    protection policies with their rules. `changes` are the doors, routes
+    and policies that differ from what was accepted, the most urgent first."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -1020,6 +1072,7 @@ class EntrancesOut(BaseModel):
     routes: list[RouteOut]
     unread: dict[str, str] = {}
     changes: list[ExposureChangeOut] = []
+    policies: list[PolicyOut] = []
 
 
 class ReaderOut(BaseModel):
@@ -1122,6 +1175,7 @@ class TrailPathOut(BaseModel):
     tags: list[str]
     surfaces: list[SurfaceOut]
     last: datetime
+    turned_away: int = 0
 
 
 class PolicyVerdictOut(BaseModel):
@@ -1130,13 +1184,15 @@ class PolicyVerdictOut(BaseModel):
     name: str
     judged: int
     denied: int
+    previewed: int = 0  # a rule in preview would have denied them
 
 
 class AddressTrailOut(BaseModel):
     """What one address sent in [start, end), each request counted once;
     `series` has one count per bucket, oldest first. `capped` = only the
     newest were read, back to `first`. `exposed` = paths scanners ask for
-    that were served."""
+    that were served. `turned_away` = answered by a sign-in in front instead
+    of a service; `passed` = answered below 400 by a service itself."""
 
     start: datetime
     end: datetime
@@ -1160,6 +1216,8 @@ class AddressTrailOut(BaseModel):
     policies: list[PolicyVerdictOut]
     country: str = ""
     network: str = ""
+    turned_away: int = 0
+    passed: int = 0
 
     @classmethod
     def from_entity(cls, trail: AddressTrail) -> "AddressTrailOut":
@@ -1186,6 +1244,8 @@ class AddressTrailOut(BaseModel):
             policies=[PolicyVerdictOut.model_validate(item) for item in trail.policies],
             country=trail.country,
             network=trail.network,
+            turned_away=trail.turned_away,
+            passed=trail.passed,
         )
 
 

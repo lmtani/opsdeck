@@ -500,6 +500,30 @@ def test_an_address_nobody_saw_leaves_an_empty_trail():
     assert len(result.series[Measure.OK]) == 72 and not any(result.outcomes.values())
 
 
+def test_the_trail_tells_the_sign_in_page_from_an_answer_of_the_service():
+    sample = RequestSample(
+        requests=(
+            failed(
+                "2026-10-31T11:00:00Z", EDGE, path="/.env", status=302, tags=("secrets",), turned_away=True
+            ),
+            failed(
+                "2026-10-31T11:00:01Z", EDGE, path="/.env", status=302, tags=("secrets",), turned_away=True
+            ),
+            failed("2026-10-31T11:00:02Z", EDGE, path="/api", status=401, turned_away=True),
+            failed("2026-10-31T11:00:03Z", EDGE, path="/", status=200),
+        )
+    )
+    result = trail(sample, ts("2026-10-31T11:00:00Z"), NOON, timedelta(minutes=20))
+    # three were below 400, but the service itself answered one
+    assert (result.outcomes[Measure.OK], result.turned_away, result.passed) == (3, 3, 1)
+    assert [(item.path, item.count, item.turned_away) for item in result.answered] == [
+        ("/.env", 2, 2),
+        ("/", 1, 0),
+    ]
+    assert [(item.path, item.turned_away) for item in result.refused] == [("/api", 1)]
+    assert result.exposed == 0
+
+
 def test_the_trail_counts_what_no_policy_judged():
     sample = RequestSample(
         requests=(
@@ -633,6 +657,83 @@ def test_one_address_a_scan_and_everyone_are_three_different_stories():
     assert (scan.pattern, scan.tags, scan.asked[0].tags) == (Pattern.SCAN, (("secrets", 5),), ("secrets",))
     spread = behind(*(asked(minute, ip=f"203.0.113.{minute}") for minute in range(10)))
     assert (spread.pattern, spread.callers, spread.outside) == (Pattern.SPREAD, (), 10)
+
+
+def scanned_among_people(**extra):
+    """One address asking for secrets while two people use the service."""
+    return behind(
+        *(
+            asked(minute, f"/.env.{minute}", 302, ip="203.0.113.66", method="GET", tags=("secrets",), **extra)
+            for minute in range(6)
+        ),
+        *(asked(10 + minute, "/", 200, ip="198.51.100.1", method="GET") for minute in range(9)),
+        *(asked(30 + minute, "/items", 200, ip="198.51.100.2", method="GET") for minute in range(5)),
+    )
+
+
+def test_senders_are_judged_one_by_one_so_that_ordinary_use_does_not_hide_a_scanner():
+    found = scanned_among_people(turned_away=True)
+    # 6 of 20 are tagged: too few for a scan, yet one sender is nothing but one
+    assert (found.pattern, found.scanners, found.scanned) == (Pattern.SCANNERS, 1, 6)
+    assert [(item.ip, item.scanner, item.tagged, item.turned_away) for item in found.senders] == [
+        ("198.51.100.1", False, 0, 0),
+        ("203.0.113.66", True, 6, 6),
+        ("198.51.100.2", False, 0, 0),
+    ]
+    # the sign-in answered every one of its requests: none reached the service
+    assert (found.turned_away, found.scanned_passed) == (6, 0)
+    assert [item.turned_away for item in found.asked if item.path.startswith("/.env")] == [1] * 6
+    # the same redirects sent by the service itself are answers of the service
+    assert scanned_among_people().scanned_passed == 6
+
+
+def test_a_scanner_the_service_answered_is_counted_as_having_passed():
+    found = behind(
+        *(
+            asked(minute, f"/wp-admin/{minute}", 200, ip="203.0.113.66", method="GET", tags=("wordpress",))
+            for minute in range(5)
+        ),
+        asked(6, "/x.php", 403, ip="203.0.113.66", method="GET", tags=("php",), blocked=True),
+        *(asked(10 + minute, "/", 200, ip=f"198.51.100.{minute}", method="GET") for minute in range(20)),
+    )
+    assert (found.scanners, found.scanned, found.scanned_passed) == (1, 6, 5)
+    # a few tagged requests among many ordinary ones do not make a sender a scanner
+    stray = behind(
+        *(asked(minute, "/.env", 404, method="GET", tags=("secrets",)) for minute in range(4)),
+        *(asked(10 + minute, "/", 200, method="GET") for minute in range(3)),
+    )
+    assert (stray.senders[0].tagged, stray.senders[0].scanner, stray.scanners) == (4, False, 0)
+
+
+def test_what_a_rule_in_preview_would_have_denied_is_counted_per_rule():
+    found = behind(
+        *(asked(minute, "/.env", 302, method="GET", policy="waf", preview="2002") for minute in range(3)),
+        asked(5, "/x.php", 302, method="GET", policy="waf", preview="2008"),
+        asked(6, "/", 200, ip="198.51.100.1", method="GET", policy="waf"),
+    )
+    assert [(item.policy, item.rule, item.count) for item in found.previewed] == [
+        ("waf", "2002", 3),
+        ("waf", "2008", 1),
+    ]
+    assert [(sender.ip, sender.previewed) for sender in found.senders] == [
+        ("203.0.113.7", 4),
+        ("198.51.100.1", 0),
+    ]
+    followed = trail(
+        RequestSample(
+            (
+                failed("2026-10-31T11:00:00Z", EDGE, status=302, policy="waf", preview="2002"),
+                failed("2026-10-31T11:01:00Z", EDGE, status=403, policy="waf", blocked=True),
+                failed("2026-10-31T11:02:00Z", EDGE, status=200, policy="waf"),
+            )
+        ),
+        ts("2026-10-31T11:00:00Z"),
+        NOON,
+        timedelta(minutes=20),
+    )
+    assert [(item.name, item.judged, item.denied, item.previewed) for item in followed.policies] == [
+        ("waf", 3, 1, 1)
+    ]
 
 
 def test_the_same_path_asked_two_ways_is_two_lines_and_only_the_top_ones_are_kept():

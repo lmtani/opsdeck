@@ -502,6 +502,75 @@ function doorHtml(state, surface) {
   );
 }
 
+// ----- how the protection policies are set up (state.policies) -------------------------
+
+// A policy's rules as the backend read them; null while unread.
+function policyOf(state, surface) {
+  const key = surfaceKey(surface);
+  return state.policies?.find((policy) => surfaceKey(policy.surface) === key) || null;
+}
+
+const PREVIEW_RULES = 4; // rules named per policy among what the preview rules matched
+
+// A rule that turns requests away, or would if it were enforced.
+const stops = (rule) => rule.action === "deny" || rule.action === "limit";
+
+// On the row: the rules that only log, or how much else is worth a look.
+function policyChip(state, surface) {
+  if (surface.role !== "protection") return "";
+  const policy = policyOf(state, surface);
+  if (!policy || policy.problem || !policy.cautions.length) return "";
+  const asleep = policy.rules.filter((rule) => stops(rule) && rule.preview).length;
+  return (
+    `<span class="sh-direct is-watch" data-hint="${asleep ? "Rules that only log" : "Worth a look"}" ` +
+    `data-hint-sub="${escapeHtml(policy.cautions.join(" "))}">` +
+    `${asleep ? `${count(asleep)} in preview` : `${policy.cautions.length} to review`}</span>`
+  );
+}
+
+function ruleHtml(rule) {
+  const preview = rule.preview
+    ? '<span class="sh-rule-preview" data-hint="In preview" data-hint-sub="It is evaluated and logged, never enforced: ' +
+      'a request it matches goes on to the next rule.">preview</span>'
+    : "";
+  return (
+    `<li class="sh-rule is-${escapeHtml(rule.action)}${rule.preview ? " is-preview" : ""}">` +
+    `<span class="sh-rule-name">${escapeHtml(rule.name)}</span>` +
+    `<span class="sh-rule-act">${escapeHtml(rule.action)}</span>` +
+    `<span class="sh-rule-what"><span class="sh-rule-match" data-tip="${escapeHtml(rule.match)}">${escapeHtml(rule.match)}</span>` +
+    `${rule.detail ? `<span class="sh-dim" data-tip="${escapeHtml(rule.detail)}">${escapeHtml(rule.detail)}</span>` : ""}</span>` +
+    `${preview}</li>`
+  );
+}
+
+// The opened row of a policy: the rules it tries, in order, and which of
+// them only log. The traffic alone cannot tell a policy that blocks nothing
+// because nothing bad came from one whose rules are all in preview.
+function policyHtml(state, surface) {
+  if (surface.role !== "protection") return "";
+  const policy = policyOf(state, surface);
+  if (!policy) return "";
+  if (policy.problem) {
+    return `<div class="sh-door-card"><h4>What it enforces</h4><p class="sh-note">Could not read its rules: ${messageHtml(policy.problem)}</p></div>`;
+  }
+  const enforced = policy.rules.filter((rule) => stops(rule) && !rule.preview).length;
+  const asleep = policy.rules.filter((rule) => stops(rule) && rule.preview).length;
+  const lead =
+    `${enforced ? plural(enforced, "rule denies or limits", "rules deny or limit") : "No rule denies or limits"} requests now` +
+    `${asleep ? `; <b>${plural(asleep, "more is", "more are")} in preview</b> and only ${asleep === 1 ? "logs" : "log"} what ${asleep === 1 ? "it" : "they"} would stop` : ""}.`;
+  const cautions = policy.cautions.map((caution) => `<li>${escapeHtml(caution)}</li>`).join("");
+  // the ones that only log come first: they are what the traffic cannot show
+  const trial = policy.rules.filter((rule) => rule.preview);
+  const live = policy.rules.filter((rule) => !rule.preview);
+  return (
+    `<div class="sh-door-card"><h4>What it enforces</h4><p class="sh-note">${lead} ` +
+    "Rules are tried from the lowest number up, and the first enforced one that matches decides.</p>" +
+    `${trial.length ? `<h5>In preview <span>${trial.length}</span></h5><ul class="sh-rules">${trial.map(ruleHtml).join("")}</ul>` : ""}` +
+    `${live.length ? `<h5>Enforced <span>${live.length}</span></h5><ul class="sh-rules is-capped">${live.map(ruleHtml).join("")}</ul>` : ""}` +
+    `${cautions ? `<h5>Worth a look</h5><ul class="sh-cautions">${cautions}</ul>` : ""}</div>`
+  );
+}
+
 // ----- the ways in through the gateways (state.routes) ---------------------------------
 
 const sameScope = (route, surface) => (route.scope || "") === (surface.scope || "");
@@ -743,6 +812,12 @@ function driftWords(change, drift) {
   if (fact === "networks") {
     return `${plural(items.length, "network", "networks")} ${shift === "opened" ? "added" : "removed"}: ${listed}`;
   }
+  if (fact === "enforced") {
+    const rules = `${items.length === 1 ? "rule" : "rules"} ${listed}`;
+    return shift === "opened"
+      ? `${rules} no longer ${items.length === 1 ? "denies or limits" : "deny or limit"} anything: put in preview, removed or turned into an allow`
+      : `${rules} now ${items.length === 1 ? "denies or limits" : "deny or limit"} requests`;
+  }
   if (fact === "cautions") {
     return shift === "opened" ? items.join(" ") : `no longer so: ${items.join(" ")}`;
   }
@@ -927,7 +1002,7 @@ function rowHtml(traffic, index, state, signals) {
     `<span class="sh-name"><span class="sh-surface" data-tip="${escapeHtml(surface.name)}">${escapeHtml(surface.name)}</span>` +
     `<span class="sh-platform"><span class="sh-where">${escapeHtml(platformLabel(surface.platform))}` +
     `${surface.scope ? ` <span class="sh-scope" data-hint="It lives in another project" data-hint-sub="This project's metrics scope also reports ${escapeHtml(surface.scope)}.">${escapeHtml(surface.scope)}</span>` : ""}</span>` +
-    `${surface.role === "service" || surface.role === "database" ? doorChip(state, surface) : ""}${routeChip(state, surface)}${directChip(state, surface)}${shiftChip(state, surface)}</span></span>` +
+    `${surface.role === "service" || surface.role === "database" ? doorChip(state, surface) : ""}${routeChip(state, surface)}${policyChip(state, surface)}${directChip(state, surface)}${shiftChip(state, surface)}</span></span>` +
     spark +
     `<span class="sh-stats">${statsHtml(traffic)}</span>` +
     flagHtml(traffic, signals) +
@@ -1099,6 +1174,38 @@ function flaggedMeasure(state, surface) {
   return signal ? SIGNAL_MEASURE[signal.kind] : undefined;
 }
 
+// "all" or the count, for a part of some requests.
+const allOr = (part, whole) => (part >= whole ? "all" : count(part));
+
+// What became of the requests the scanners sent, which is what matters about
+// a scan. The top senders say whether a sign-in stopped them all.
+function scannedSay(found) {
+  if (found.scanned_passed) {
+    return (
+      `<b>${count(found.scanned_passed)} of the scanning requests were answered by the service itself</b>: ` +
+      "follow the address to see what came back."
+    );
+  }
+  const scanners = found.senders.filter((sender) => sender.scanner);
+  const stopped =
+    scanners.length === found.scanners &&
+    scanners.every((sender) => sender.turned_away === sender.count);
+  return stopped
+    ? "<b>None of it reached the service:</b> the sign-in in front answered every one of those requests."
+    : "<b>None of it was answered by the service:</b> those requests were refused, blocked or sent to the sign-in.";
+}
+
+// The scanners by address, the top ones as buttons to follow.
+function scannersWho(found) {
+  const named = found.senders
+    .filter((sender) => sender.scanner)
+    .slice(0, 2)
+    .map((sender) => followButton(sender.ip));
+  const unnamed = found.scanners - named.length;
+  if (!named.length) return plural(found.scanners, "address", "addresses");
+  return `${named.join(" and ")}${unnamed > 0 ? ` and ${plural(unnamed, "more address", "more addresses")}` : ""}`;
+}
+
 // The one sentence a defender needs first: who is behind it, and so what to do.
 function behindVerdict(report) {
   const found = report.breakdown;
@@ -1148,39 +1255,100 @@ function behindVerdict(report) {
       client_error: " A scanner, or a client stuck asking again.",
       blocked: " The policy is turning it away.",
     };
+    if (sender.scanner) {
+      return (
+        `<b>One address is behind it, and it is scanning.</b> ${followButton(sender.ip)} sent ` +
+        `${share(sender.count).toLowerCase()} of ${them}, most of it asking for what scanners look for. ${scannedSay(found)}`
+      );
+    }
     return (
       `<b>One address is behind it.</b> ${followButton(sender.ip)} sent ${share(sender.count).toLowerCase()} of ${them}${where}.` +
       `${why[measure] || ""} Follow it to see everything it did and what was answered.`
     );
   }
+  const tags = found.tags.map(([tag]) => escapeHtml(tag)).join(", ");
   if (found.pattern === "scan") {
-    const tags = found.tags.map(([tag]) => escapeHtml(tag)).join(", ");
     return (
       `<b>A scan.</b> Many of ${them} ask for what scanners look for (${tags}), from ${senders}. ` +
-      "What matters is whether anything was answered: follow the top addresses to see."
+      (found.scanners
+        ? scannedSay(found)
+        : "What matters is whether anything was answered: follow the top addresses to see.")
     );
   }
+  if (found.pattern === "scanners") {
+    // each sender was judged by itself, so the people using the service do not hide the scan
+    const others = found.distinct_senders - found.scanners;
+    return (
+      `<b>Part of it is a scan.</b> ${scannersWho(found)} sent ${share(found.scanned).toLowerCase()} of ${them}, ` +
+      `asking for what scanners look for (${tags}). ${scannedSay(found)} ` +
+      `The rest comes from ${plural(others, "other address", "other addresses")} and looks like ordinary use.`
+    );
+  }
+  // too small a part to be the story, but worth a line: nobody else would name it
+  const aside = found.scanners
+    ? ` Among them, ${scannersWho(found)} ${found.scanners === 1 ? "is" : "are"} scanning ` +
+      `(${share(found.scanned).toLowerCase()} of ${them}). ${scannedSay(found)}`
+    : "";
   if (measure === "server_error") {
     return (
       `<b>It fails for everyone: an outage, not an attack.</b> ${senders} and none stands out${where}. ` +
-      "Next: what changed just before it started, then the service's logs."
+      `Next: what changed just before it started, then the service's logs.${aside}`
     );
   }
   if (measure === "client_error") {
     return (
       `<b>No single sender is behind it.</b> ${senders} and none stands out${where}. The top path says more: ` +
-      "a sign-in under guessing, a link that broke, or a client asking for something that is gone."
+      `a sign-in under guessing, a link that broke, or a client asking for something that is gone.${aside}`
     );
   }
   if (measure === "blocked") {
     return (
       `<b>Many senders, all turned away.</b> ${senders} and none stands out${where}: a campaign, ` +
-      "or a rule that catches real visitors. The top paths tell which."
+      `or a rule that catches real visitors. The top paths tell which.${aside}`
     );
   }
   return (
-    `<b>More of everything, from many senders.</b> ${senders} and none stands out${where}: a campaign, ` +
-    "a crawl or real demand. The top paths tell which."
+    `<b>More of everything, from many senders.</b> ${senders} and none sends most of it${where}: a campaign, ` +
+    `a crawl or real demand. The top paths tell which.${aside}`
+  );
+}
+
+// How many of some requests a sign-in in front answered instead of the service.
+function turnedAway(item) {
+  if (!item.turned_away) return "";
+  return (
+    ' · <span class="sh-said" data-hint="Answered by the sign-in, not by the service" ' +
+    'data-hint-sub="Sent to the sign-in page, or refused by it: the service never saw these requests.">' +
+    `${allOr(item.turned_away, item.count)} stopped at the sign-in</span>`
+  );
+}
+
+// What the rules in preview would have denied: they only log, so these went
+// through. Told policy by policy, the policy left unnamed on its own row.
+function previewedHtml(state, found, surface) {
+  if (!found.previewed?.length) return "";
+  const total = found.previewed.reduce((sum, item) => sum + item.count, 0);
+  const byPolicy = new Map();
+  for (const item of found.previewed) {
+    byPolicy.set(item.policy, [...(byPolicy.get(item.policy) || []), item]);
+  }
+  const told = [...byPolicy].map(([policy, items]) => {
+    const rules = items
+      .slice(0, PREVIEW_RULES)
+      .map(
+        (item) => `<span class="sh-way-name">${escapeHtml(item.rule)}</span> ×${count(item.count)}`
+      );
+    const more = items.length - rules.length;
+    if (more > 0) rules.push(`${count(more)} more`);
+    const own = surface.role === "protection" && surface.name === policy;
+    return (
+      `${items.length === 1 ? "rule" : "rules"} ${rules.join(", ")}` +
+      `${own ? "" : ` of ${routeName(state, "protection", "cloud_armor", policy, "")}`}`
+    );
+  });
+  return (
+    `<p class="sh-note sh-previewed"><b>A rule in preview would have denied ${allOr(total, found.total)} of them</b>: ` +
+    `${told.join("; ")}. A rule in preview only logs, so they went on to the next rule.</p>`
   );
 }
 
@@ -1194,7 +1362,7 @@ function askedHtml(found, measure) {
         `<span class="sh-bar${measure ? ` sh-${measure}` : ""}"><i style="width:${((asked.count / top) * 100).toFixed(1)}%"></i></span>` +
         '<span class="sh-off-body">' +
         `<span class="sh-off-head"><span class="sh-path" data-tip="${escapeHtml(asked.path)}"><span class="sh-method">${escapeHtml(asked.method)}</span> ${escapeHtml(asked.path)}</span>${tagChips(asked.tags)}</span>` +
-        `<span class="sh-off-sub">${pairs(asked.statuses.slice(0, 4))} · ${plural(asked.ips, "address", "addresses")}</span>` +
+        `<span class="sh-off-sub">${pairs(asked.statuses.slice(0, 4))}${turnedAway(asked)} · ${plural(asked.ips, "address", "addresses")}</span>` +
         "</span></li>"
     )
     .join("");
@@ -1365,8 +1533,12 @@ function behindHtml(traffic, state) {
     const reach = found.capped
       ? `<p class="sh-note">Only the newest ${count(found.total)} were read, back to ${escapeHtml(stamp(new Date(found.since)))}: the counts below are of those.</p>`
       : "";
+    const signIn = found.turned_away
+      ? `<p class="sh-note">A sign-in in front answered ${allOr(found.turned_away, found.total)} of them instead of the service ` +
+        "(sent to the sign-in page, or refused by it): those count as requests, and the service never saw them.</p>"
+      : "";
     body =
-      `<p class="sh-behind-say">${behindVerdict(entry.report)}</p>${reach}` +
+      `<p class="sh-behind-say">${behindVerdict(entry.report)}</p>${signIn}${previewedHtml(state, found, surface)}${reach}` +
       '<div class="sh-behind-cols">' +
       `${found.total ? askedHtml(found, chosen) + sendersHtml(found, sourceOf(state)) : ""}` +
       `${changedHtml(state, traffic, signal, chosen)}</div>`;
@@ -1554,7 +1726,7 @@ function detailHtml(traffic, state) {
     `<div class="sh-detail-side">${measuresHtml(traffic)}` +
     `<p class="sh-note">Usually is the median of ${escapeHtml(window.same)} over the previous ${seasons}. ` +
     `Each chart has its own scale.</p>${judgedHtml(traffic, state)}` +
-    `${doorHtml(state, traffic.surface)}${routesHtml(state, traffic.surface)}</div>` +
+    `${doorHtml(state, traffic.surface)}${policyHtml(state, traffic.surface)}${routesHtml(state, traffic.surface)}</div>` +
     directHtml(state, traffic.surface) +
     "</div>"
   );
@@ -2269,10 +2441,13 @@ function offendersHtml(digest, source) {
         '<span class="sh-off-body">' +
         `<span class="sh-off-head"><button type="button" class="sh-ip sh-follow" data-act="follow" data-address="${escapeHtml(offender.ip)}" ` +
         `data-hint="Follow this address" data-hint-sub="Every request it sent to your projects, the answered ones included.">${escapeHtml(offender.ip)}</button>` +
-        `${where ? `<span class="sh-dim">${escapeHtml(where)}</span>` : ""}${tagChips(offender.tags)}` +
+        `${where ? `<span class="sh-dim">${escapeHtml(where)}</span>` : ""}` +
+        `${offender.scanner ? `<span class="sh-tag is-scanner" data-hint="A scanner" data-hint-sub="${count(offender.tagged)} of its ${count(offender.count)} requests ask for what scanners look for.">scanner</span>` : ""}` +
+        `${tagChips(offender.tags)}` +
         `${offender.blocked ? `<span class="sh-dim">${count(offender.blocked)} blocked</span>` : ""}` +
+        `${offender.previewed ? `<span class="sh-dim sh-said" data-hint="A rule in preview would have denied them" data-hint-sub="It only logs, so they went through.">${allOr(offender.previewed, offender.count)} matched a preview rule</span>` : ""}` +
         `${url ? `<a class="sh-out" href="${escapeHtml(url)}" target="_blank" rel="noopener" data-hint="Its refused requests in the Logs Explorer">logs ↗</a>` : ""}</span>` +
-        `<span class="sh-off-sub">${pairs(offender.statuses.slice(0, 4))} · ${paths}</span>` +
+        `<span class="sh-off-sub">${pairs(offender.statuses.slice(0, 4))}${turnedAway(offender)} · ${paths}</span>` +
         `<span class="sh-off-sub sh-dim">${escapeHtml(stamp(new Date(offender.first)))}–${escapeHtml(clock(new Date(offender.last)))}` +
         `${offender.user_agent ? ` · ${escapeHtml(offender.user_agent)}` : ""}</span>` +
         "</span></li>"
@@ -2695,6 +2870,7 @@ async function loadDoors(source, round) {
     state.doors = entrances.doors;
     state.routes = entrances.routes;
     state.routesUnread = entrances.unread;
+    state.policies = entrances.policies || [];
     state.exposure = entrances.changes;
     state.doorsProblem = "";
   } catch (error) {

@@ -19,6 +19,13 @@ balancer's, Cloud Run's and App Engine's (whose other fields sit in
 balancer is in two logs; the domain's `outermost` keeps one. Only the fields
 a LoggedRequest needs are read: no headers, no query strings (they may carry
 tokens), no bodies.
+
+The balancer also says who answered (`jsonPayload.statusDetails`): the
+backend, a Cloud Armor policy that denied the request, or Identity-Aware
+Proxy, which answers in the service's place until the caller has signed in.
+And it says what a rule in preview would have done
+(`jsonPayload.previewSecurityPolicy`): such a rule denies nothing, so a
+request it would have denied went through and is told as such.
 """
 
 import re
@@ -37,6 +44,9 @@ from opsdeck.infrastructure.logs.gcp.expression import range_clause, string_lite
 
 MAX_AGENT = 200
 _DENIED = "denied_by_security_policy"
+# Identity-Aware Proxy answered at the balancer: a redirect to the sign-in page,
+# a 401 to a client that cannot follow one or a 403 to an account not allowed
+_SIGN_IN = "handled_by_identity_aware_proxy"
 
 # resource.type -> the surface its entries describe
 _SURFACES = {
@@ -208,6 +218,14 @@ def _network(number) -> str:
     return f"AS{int(number)}"
 
 
+def _rule(number) -> str:
+    """A rule as its policy names it: by its priority, which the API's JSON
+    payloads carry as a float."""
+    if isinstance(number, bool) or not isinstance(number, int | float) or number != int(number):
+        return ""
+    return str(int(number))
+
+
 def _host(url: str) -> str:
     try:
         return (urlsplit(url).hostname or "").lower()
@@ -239,6 +257,9 @@ def _request(item: dict) -> LoggedRequest | None:
     number = _get(info, "asn")
     policy = _get(extra, "enforcedSecurityPolicy", default={})
     denied = _get(policy, "outcome") == "DENY" or _get(extra, "statusDetails") == _DENIED
+    # a rule in preview is evaluated and logged, and the request goes on
+    trial = _get(extra, "previewSecurityPolicy", default={})
+    would_deny = _get(trial, "outcome") == "DENY" and not denied
     address = _text(_get(http, "remoteIp")) or _text(_get(proto, "ip"))
     agent = _text(_get(http, "userAgent")) or _text(_get(proto, "userAgent"))
     host = _text(_get(proto, "host")).lower() or _host(_text(_get(http, "requestUrl")))
@@ -255,9 +276,11 @@ def _request(item: dict) -> LoggedRequest | None:
         network=_network(number),
         blocked=denied,
         tags=request_tags(target),
-        policy=_text(_get(policy, "name")),
+        policy=_text(_get(policy, "name")) or _text(_get(trial, "name")),
         direct=own != "" and host.endswith(own),
         caller=_caller(platform, address, agent),
+        turned_away=_get(extra, "statusDetails") == _SIGN_IN,
+        preview=_rule(_get(trial, "priority")) if would_deny else "",
     )
 
 

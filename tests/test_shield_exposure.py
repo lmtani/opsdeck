@@ -8,10 +8,13 @@ from opsdeck.domain.shield import (
     DataRead,
     Door,
     Level,
+    Policy,
+    PolicyRule,
     Reach,
     ReaderKind,
     Route,
     RouteMap,
+    RuleAction,
     Surface,
     SurfaceRole,
 )
@@ -410,3 +413,53 @@ def test_the_known_readers_and_keys_come_from_the_baselines():
         kept(DOOR, GUARDED),
     ]
     assert known_readers(baselines) == ({ANA.name, JOB.name}, {"k9"})
+
+
+# ----- protection policies ----------------------------------------------------------
+
+WAF = Surface(SurfaceRole.PROTECTION, "cloud_armor", "waf")
+GUARD = Entrance.door(WAF)
+
+
+def policy(*rules, problem=""):
+    return Policy(
+        WAF,
+        tuple(PolicyRule(name, action, preview=preview) for name, action, preview in rules),
+        problem=problem,
+    )
+
+
+def test_a_policy_is_reduced_to_the_rules_it_enforces():
+    read = policy(
+        ("2000", RuleAction.DENY, True),  # in preview: it only logs
+        ("1000", RuleAction.DENY, False),
+        ("3000", RuleAction.LIMIT, False),
+        ("9999", RuleAction.ALLOW, False),
+    )
+    assert exposures((), policies=[read]) == [Exposure(GUARD, {"enforced": ("1000", "3000")})]
+    # one that could not be read says nothing, so nothing is compared
+    assert exposures((), policies=[policy(problem="No permission")]) == []
+
+
+def test_a_rule_that_stops_guarding_is_an_opening_and_one_that_starts_a_closing():
+    assert drifts({"enforced": ("1000", "2000")}, {"enforced": ("1000",)}) == (
+        Drift("enforced", Shift.OPENED, items=("2000",)),
+    )
+    assert drifts({"enforced": ("1000",)}, {"enforced": ("1000", "2000")}) == (
+        Drift("enforced", Shift.CLOSED, items=("2000",)),
+    )
+    # any other list lets more in with every item, as before
+    assert drifts({"networks": ()}, {"networks": ("203.0.113.0/24",)})[0].shift is Shift.OPENED
+    lost = differing(GUARD, {"enforced": ("1000", "2000")}, {"enforced": ("1000",)})
+    assert (lost.shift, lost.level) == (Shift.OPENED, Level.WATCH)
+    gained = differing(GUARD, {"enforced": ("1000",)}, {"enforced": ("1000", "2000")})
+    assert (gained.shift, gained.level) == (Shift.CLOSED, Level.INFO)
+
+
+def test_the_first_sight_of_a_policy_is_its_baseline_and_a_quiet_one_is_not_gone():
+    first = after([], exposures((), policies=[policy(("1000", RuleAction.DENY, False))]))
+    assert first[GUARD.key].pending is False
+    preview = after(list(first.values()), exposures((), policies=[policy(("1000", RuleAction.DENY, True))]))
+    assert (preview[GUARD.key].pending, preview[GUARD.key].current) == (True, {"enforced": ()})
+    # a policy without traffic is not read: it says nothing
+    assert after(list(preview.values()), [])[GUARD.key].current == {"enforced": ()}

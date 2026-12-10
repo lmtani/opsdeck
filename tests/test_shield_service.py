@@ -15,11 +15,14 @@ from opsdeck.domain.shield import (
     Level,
     LoggedRequest,
     Measure,
+    Policy,
+    PolicyRule,
     Reach,
     ReaderKind,
     ReadLog,
     Route,
     RouteMap,
+    RuleAction,
     ShieldWindow,
     SignalKind,
     Store,
@@ -28,6 +31,7 @@ from opsdeck.domain.shield import (
     SurfaceRole,
     Verdict,
 )
+from opsdeck.domain.shield_exposure import Drift, Shift
 from opsdeck.domain.sources import Feature, SourceKind
 from tests.fakes import (
     FakeShieldProvider,
@@ -356,6 +360,50 @@ def test_the_routes_say_what_the_gateways_in_front_of_a_service_ask(world):
     assert entrances.routes == routes and dict(entrances.unread) == dict(provider.route_map.unread)
     # databases are not a place to look for load balancers
     assert [surface.name for surface in provider.asked_routes[0][1]] == ["api", "shop", "far"]
+
+
+def test_the_policies_on_screen_are_read_with_the_doors_and_a_rule_put_in_preview_stands_out(world):
+    provider, clock, service = world
+    waf = Surface(SurfaceRole.PROTECTION, "cloud_armor", "waf")
+    provider.surfaces = [
+        traffic_of(ok=[5]),
+        traffic_of("waf", role=SurfaceRole.PROTECTION, platform="cloud_armor", ok=[5]),
+    ]
+
+    def set_up(preview):
+        return Policy(
+            waf,
+            (
+                PolicyRule("1000", RuleAction.DENY, "203.0.113.0/24"),
+                PolicyRule("2000", RuleAction.DENY, "a preconfigured rule", preview=preview),
+            ),
+        )
+
+    provider.policy_of = {"waf": set_up(preview=False)}
+    entrances = service.doors("s1", "1h")
+    assert entrances.policies == (set_up(preview=False),) and entrances.changes == ()
+    assert provider.asked_policies == [("s1", (waf,))]  # only the protection surfaces
+    provider.policy_of = {"waf": set_up(preview=True)}
+    clock.tick(minutes=11)
+    (opened,) = service.doors("s1", "1h").changes
+    assert (opened.entrance.surface, opened.level, opened.drifts) == (
+        waf,
+        Level.WATCH,
+        (Drift("enforced", Shift.OPENED, items=("2000",)),),
+    )
+    # the badge counts it, and accepting it takes the rules as they are
+    standing = next(item for item in service.standing() if item.source_id == "s1")
+    assert (standing.alerts, standing.watches) == (0, 1)
+    assert service.accept("s1", [opened.key]) == ()
+
+
+def test_a_policy_that_cannot_be_read_is_told_and_compared_with_nothing(world):
+    provider, _, service = world
+    waf = Surface(SurfaceRole.PROTECTION, "cloud_armor", "waf")
+    provider.surfaces = [traffic_of("waf", role=SurfaceRole.PROTECTION, platform="cloud_armor", ok=[5])]
+    entrances = service.doors("s1", "1h")
+    assert entrances.policies == (Policy(waf, problem="It could not be read."),)
+    assert entrances.changes == ()
 
 
 def test_a_surface_living_in_a_place_another_source_watches_is_left_to_it(world):
