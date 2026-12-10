@@ -897,6 +897,46 @@ def test_shield_says_what_is_behind_a_surfaces_requests(world):
     assert everything["breakdown"]["senders"][0]["ip"] == "203.0.113.7"
 
 
+def test_shield_says_who_answered_and_which_senders_scan(world):
+    source = add_source(world)["id"]
+    edge = Surface(SurfaceRole.GATEWAY, "load_balancer", "edge")
+    world.shield.sent = [
+        LoggedRequest(
+            ts(f"2026-10-31T11:{minute:02d}:00Z"),
+            edge,
+            "203.0.113.66",
+            "GET",
+            f"/.env.{minute}",
+            302,
+            tags=("secrets",),
+            turned_away=True,
+        )
+        for minute in range(5)
+    ] + [
+        LoggedRequest(ts(f"2026-10-31T11:{30 + minute}:00Z"), edge, "198.51.100.1", "GET", "/", 200)
+        for minute in range(10)
+    ]
+    surface = {"role": "gateway", "platform": "load_balancer", "name": "edge"}
+    found = world.client.get(
+        f"/api/shield/sources/{source}/behind", params={**surface, "window": "1h"}
+    ).json()["breakdown"]
+    assert (found["pattern"], found["scanners"], found["scanned"], found["scanned_passed"]) == (
+        "scanners",
+        1,
+        5,
+        0,
+    )
+    assert found["turned_away"] == 5
+    assert [
+        (item["ip"], item["scanner"], item["tagged"], item["turned_away"]) for item in found["senders"]
+    ] == [("198.51.100.1", False, 0, 0), ("203.0.113.66", True, 5, 5)]
+    assert {item["turned_away"] for item in found["asked"] if item["tags"]} == {1}
+    trail = world.client.get("/api/shield/addresses/203.0.113.66", params={"window": "1h"}).json()
+    trail = trail["sources"][0]["trail"]
+    assert (trail["outcomes"]["ok"], trail["turned_away"], trail["passed"]) == (5, 5, 0)
+    assert trail["answered"][0]["turned_away"] == 1
+
+
 def test_shield_refuses_to_look_behind_what_logs_no_requests(world):
     source = add_source(world)["id"]
     url = f"/api/shield/sources/{source}/behind"

@@ -709,6 +709,36 @@ def test_requests_are_read_from_each_platforms_own_shape():
     )
 
 
+def test_a_request_the_sign_in_answered_is_told_from_one_the_backend_answered():
+    def entry(status, details):
+        return {
+            **BALANCER_ENTRY,
+            "httpRequest": {**BALANCER_ENTRY["httpRequest"], "status": status},
+            "jsonPayload": {
+                "statusDetails": details,
+                "enforcedSecurityPolicy": {"name": "waf", "outcome": "ACCEPT"},
+            },
+        }
+
+    sent, refused, backend = parse_requests(
+        [
+            entry(302, "handled_by_identity_aware_proxy"),  # sent to the sign-in page
+            entry(403, "handled_by_identity_aware_proxy"),  # signed in, not allowed
+            entry(302, "response_sent_by_backend"),  # the application's own redirect
+        ]
+    )
+    assert (sent.turned_away, sent.status, sent.blocked) == (True, 302, False)
+    assert (refused.turned_away, backend.turned_away) == (True, False)
+    # a policy's denial is not the sign-in's, and the other platforms' logs do not say
+    denied, run_, gae = parse_requests([BALANCER_ENTRY, RUN_ENTRY, APP_ENGINE_ENTRY])
+    assert (denied.blocked, denied.turned_away, run_.turned_away, gae.turned_away) == (
+        True,
+        False,
+        False,
+        False,
+    )
+
+
 def test_refused_logins_are_read_from_mysql_and_postgres_lines():
     def line(text, at="2026-10-31T11:00:00Z"):
         labels = {"database_id": "proj-x:orders"}

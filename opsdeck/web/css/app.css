@@ -2865,6 +2865,7 @@ a.sh-evidence:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .sh-path { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sh-off-sub { font: 11.5px var(--font-mono); overflow-wrap: anywhere; }
 .sh-tag { padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); font: 10.5px/16px var(--font-mono); }
+.sh-tag.is-scanner { background: transparent; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 60%, transparent); }
 .sh-out { margin-left: auto; font: 11px var(--font-mono); color: var(--accent); text-decoration: none; }
 .sh-out:hover { text-decoration: underline; }
 .sh-logins { margin-top: 16px; }

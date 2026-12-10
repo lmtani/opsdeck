@@ -19,6 +19,10 @@ balancer's, Cloud Run's and App Engine's (whose other fields sit in
 balancer is in two logs; the domain's `outermost` keeps one. Only the fields
 a LoggedRequest needs are read: no headers, no query strings (they may carry
 tokens), no bodies.
+
+The balancer also says who answered (`jsonPayload.statusDetails`): the
+backend, a Cloud Armor policy that denied the request, or Identity-Aware
+Proxy, which answers in the service's place until the caller has signed in.
 """
 
 import re
@@ -37,6 +41,9 @@ from opsdeck.infrastructure.logs.gcp.expression import range_clause, string_lite
 
 MAX_AGENT = 200
 _DENIED = "denied_by_security_policy"
+# Identity-Aware Proxy answered at the balancer: a redirect to the sign-in page,
+# a 401 to a client that cannot follow one or a 403 to an account not allowed
+_SIGN_IN = "handled_by_identity_aware_proxy"
 
 # resource.type -> the surface its entries describe
 _SURFACES = {
@@ -258,6 +265,7 @@ def _request(item: dict) -> LoggedRequest | None:
         policy=_text(_get(policy, "name")),
         direct=own != "" and host.endswith(own),
         caller=_caller(platform, address, agent),
+        turned_away=_get(extra, "statusDetails") == _SIGN_IN,
     )
 
 

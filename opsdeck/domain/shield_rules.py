@@ -336,11 +336,15 @@ TOP = 12
 
 @dataclass(frozen=True)
 class Offender:
-    """One address among the refused requests."""
+    """One address among some requests: the refused ones, a surface's, the
+    ones that reached a service by its own address."""
 
     ip: str
     count: int
     blocked: int  # how many of them a protection policy denied
+    turned_away: int  # how many a sign-in in front answered instead of the service
+    tagged: int  # how many ask for what scanners ask for
+    scanner: bool  # most of what it sent is that (`is_scanner`)
     statuses: tuple[tuple[int, int], ...]  # (status, count), the most frequent first
     paths: tuple[tuple[str, int], ...]  # its most requested paths
     distinct_paths: int
@@ -402,13 +406,28 @@ def _tags_of(requests: Iterable[LoggedRequest]) -> tuple[str, ...]:
     return tuple(tag for tag, _ in _ranked(seen))
 
 
+SCANNER_MIN = 5  # fewer tagged requests than this may be one stray link, not a scanner
+
+
+def is_scanner(count: int, tagged: int) -> bool:
+    """Whether an address that sent `count` requests, `tagged` of them asking
+    for what scanners ask for, is a scanner: several such requests, and they
+    are most of what it sent. Judged address by address, so that the people
+    using a service at the same time do not hide it."""
+    return tagged >= SCANNER_MIN and tagged >= count * SCANNED
+
+
 def _offender(ip: str, requests: list[LoggedRequest]) -> Offender:
     paths = Counter(request.path for request in requests)
     agents = Counter(request.user_agent for request in requests if request.user_agent)
+    tagged = sum(1 for request in requests if request.tags)
     return Offender(
         ip=ip,
         count=len(requests),
         blocked=sum(1 for request in requests if request.blocked),
+        turned_away=sum(1 for request in requests if request.turned_away),
+        tagged=tagged,
+        scanner=is_scanner(len(requests), tagged),
         statuses=_ranked(Counter(request.status for request in requests)),
         paths=_ranked(paths)[:3],
         distinct_paths=len(paths),
@@ -495,6 +514,12 @@ def served(request: LoggedRequest) -> bool:
     return not request.blocked and SUCCESSES <= request.status < REDIRECTS
 
 
+def passed(request: LoggedRequest) -> bool:
+    """The service itself answered it below 400: no policy denied it and no
+    sign-in in front answered in its place."""
+    return outcome(request) is Measure.OK and not request.turned_away
+
+
 @dataclass(frozen=True)
 class TrailPath:
     """One path an address asked for, among its answered or its refused requests."""
@@ -505,6 +530,7 @@ class TrailPath:
     tags: tuple[str, ...]
     surfaces: tuple[Surface, ...]  # where it arrived, the most frequent first
     last: datetime
+    turned_away: int = 0  # how many a sign-in in front answered instead of the service
 
 
 @dataclass(frozen=True)
@@ -523,7 +549,10 @@ class AddressTrail:
     `first` is the oldest request read: with `capped`, older ones exist.
     `exposed` counts the paths scanners ask for that were served (a 2xx),
     which is what to look at first; a deny rule does not stop the `direct`
-    requests, which no policy sees."""
+    requests, which no policy sees. `turned_away` counts the requests a
+    sign-in in front answered instead of a service, and `passed` the ones a
+    service itself answered below 400: an address sent to the sign-in page
+    every time was answered and got nowhere."""
 
     start: datetime
     end: datetime
@@ -547,6 +576,8 @@ class AddressTrail:
     policies: tuple[PolicyVerdict, ...]
     country: str
     network: str
+    turned_away: int = 0
+    passed: int = 0
 
 
 def _trail_path(path: str, requests: list[LoggedRequest]) -> TrailPath:
@@ -558,6 +589,7 @@ def _trail_path(path: str, requests: list[LoggedRequest]) -> TrailPath:
         tags=_tags_of(requests),
         surfaces=tuple(surface for surface, _ in surfaces),
         last=max(request.at for request in requests),
+        turned_away=sum(1 for request in requests if request.turned_away),
     )
 
 
@@ -616,6 +648,8 @@ def trail(sample: RequestSample, start: datetime, end: datetime, bucket: timedel
         policies=tuple(PolicyVerdict(name, count, denied[name]) for name, count in _ranked(judged)),
         country=next((request.country for request in requests if request.country), ""),
         network=next((request.network for request in requests if request.network), ""),
+        turned_away=sum(1 for request in requests if request.turned_away),
+        passed=sum(1 for request in requests if passed(request)),
     )
 
 
@@ -710,6 +744,7 @@ def direct_digest(sample: DirectSample, start: datetime, end: datetime) -> Direc
 
 MOSTLY = 0.8  # with this share, the platform's callers or one address are the whole story
 SCANNED = 0.5  # with this share of them asking for what scanners ask for, it is a scan
+NOTABLE = 0.2  # with this share of them sent by scanners, the scanners are part of the story
 ASKED = 8
 
 
@@ -719,6 +754,7 @@ class Pattern(StrEnum):
     CALLERS = "callers"  # the platform's own machinery: a job of the project's own
     ONE_SENDER = "one_sender"  # one address
     SCAN = "scan"  # many of them ask for what scanners ask for
+    SCANNERS = "scanners"  # some senders are scanners, among others who are not
     SPREAD = "spread"  # many senders and none stands out: it happens to everyone
 
 
@@ -732,6 +768,7 @@ class Asked:
     ips: int  # distinct addresses asking for it
     statuses: tuple[tuple[int, int], ...]
     tags: tuple[str, ...]
+    turned_away: int = 0  # how many a sign-in in front answered instead of the service
 
 
 @dataclass(frozen=True)
@@ -741,7 +778,11 @@ class Breakdown:
     scheduler, a task queue), by the name it gives; the rest came from
     `outside`, and `senders` are the addresses that sent the most of those.
     `since` is the oldest request read: with `capped`, older ones exist.
-    `pattern` is None when there was nothing to read."""
+    `pattern` is None when there was nothing to read. Every outside address
+    is judged by itself (`is_scanner`): `scanners` of them are scanners, which
+    sent `scanned` requests, `scanned_passed` of them answered below 400 by
+    the service itself. `turned_away` counts the requests of anyone that a
+    sign-in in front answered instead of the service."""
 
     start: datetime
     end: datetime
@@ -758,9 +799,15 @@ class Breakdown:
     distinct_senders: int
     direct: int  # how many came by the service's own address, past every gateway
     pattern: Pattern | None
+    turned_away: int = 0
+    scanners: int = 0
+    scanned: int = 0
+    scanned_passed: int = 0
 
 
-def _pattern(requests: Sequence[LoggedRequest], outside: int, top_sender: int) -> Pattern | None:
+def _pattern(
+    requests: Sequence[LoggedRequest], outside: int, top_sender: int, scanned: int
+) -> Pattern | None:
     total = len(requests)
     if not total:
         return None
@@ -770,6 +817,8 @@ def _pattern(requests: Sequence[LoggedRequest], outside: int, top_sender: int) -
         return Pattern.ONE_SENDER
     if sum(1 for request in requests if request.tags) >= total * SCANNED:
         return Pattern.SCAN
+    if scanned >= total * NOTABLE:
+        return Pattern.SCANNERS
     return Pattern.SPREAD
 
 
@@ -791,6 +840,7 @@ def breakdown(sample: RequestSample, start: datetime, end: datetime) -> Breakdow
                 ips=len({item.ip for item in items}),
                 statuses=_ranked(Counter(item.status for item in items)),
                 tags=_tags_of(items),
+                turned_away=sum(1 for item in items if item.turned_away),
             )
             for (method, path), items in by_ask.items()
         ),
@@ -800,6 +850,8 @@ def breakdown(sample: RequestSample, start: datetime, end: datetime) -> Breakdow
         (_offender(ip, items) for ip, items in by_ip.items()), key=lambda item: (-item.count, item.ip)
     )
     outside = sum(sender.count for sender in senders)
+    scanners = [sender for sender in senders if sender.scanner]
+    scanned = sum(sender.count for sender in scanners)
     return Breakdown(
         start=start,
         end=end,
@@ -815,7 +867,11 @@ def breakdown(sample: RequestSample, start: datetime, end: datetime) -> Breakdow
         senders=tuple(senders[:SENDERS]),
         distinct_senders=len(senders),
         direct=sum(1 for request in requests if request.direct),
-        pattern=_pattern(requests, outside, senders[0].count if senders else 0),
+        pattern=_pattern(requests, outside, senders[0].count if senders else 0, scanned),
+        turned_away=sum(1 for request in requests if request.turned_away),
+        scanners=len(scanners),
+        scanned=scanned,
+        scanned_passed=sum(1 for sender in scanners for request in by_ip[sender.ip] if passed(request)),
     )
 
 

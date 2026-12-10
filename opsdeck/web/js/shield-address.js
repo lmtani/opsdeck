@@ -36,6 +36,10 @@ export function createAddressPanel(view) {
     return paths
       .map((item) => {
         const exposed = answered && item.tags.length && item.statuses.some(([s]) => SERVED(s));
+        // a redirect to the sign-in page is below 400 and hands nothing over
+        const signIn = item.turned_away
+          ? ` · ${item.turned_away >= item.count ? "all" : count(item.turned_away)} stopped at the sign-in`
+          : "";
         const where = item.surfaces
           .slice(0, 2)
           .map((surface) => `${platformLabel(surface.platform)} ${surface.name}`)
@@ -47,7 +51,7 @@ export function createAddressPanel(view) {
           '<span class="sh-off-body">' +
           `<span class="sh-off-head"><span class="sh-path" data-tip="${escapeHtml(item.path)}">${escapeHtml(item.path)}</span>${tagChips(item.tags)}</span>` +
           `<span class="sh-off-sub"><span class="sh-statuses">${pairs(item.statuses.slice(0, 4))}</span>` +
-          `<span class="sh-dim"> · ${escapeHtml(where)} · last ${escapeHtml(stamp(new Date(item.last)))}</span></span>` +
+          `<span class="sh-dim">${signIn} · ${escapeHtml(where)} · last ${escapeHtml(stamp(new Date(item.last)))}</span></span>` +
           "</span></li>"
         );
       })
@@ -170,13 +174,25 @@ export function createAddressPanel(view) {
         `${exposed === 1 ? "It is" : "They are"} first under Answered: check what came back, since some apps answer 200 to any path.</p>`
       );
     }
-    if (answered) {
+    const turned = sum((trail) => trail.turned_away || 0);
+    const passed = sum((trail) => trail.passed ?? trail.outcomes.ok ?? 0);
+    const signIn = turned
+      ? ` A sign-in in front answered ${turned >= total ? "all" : count(turned)} of them instead of a service.`
+      : "";
+    if (passed) {
       return (
-        `<p class="sh-verdict"><b>${count(answered)} of its ${plural(total, "request")}${cut} were answered</b>, ` +
-        "none on a path scanners ask for.</p>"
+        `<p class="sh-verdict"><b>${count(passed)} of its ${plural(total, "request")}${cut} were answered by a service</b>, ` +
+        `none on a path scanners ask for.${signIn}</p>`
       );
     }
-    return `<p class="sh-verdict is-calm"><b>Nothing was answered:</b> all ${plural(total, "request")}${cut} were refused or blocked.</p>`;
+    if (answered) {
+      // below 400, yet every one of those was the sign-in page
+      return (
+        `<p class="sh-verdict is-calm"><b>Nothing got past the sign-in:</b> of its ${plural(total, "request")}${cut}, ` +
+        `${count(turned)} were answered by the sign-in in front, sent to sign in or refused, and no service answered any.</p>`
+      );
+    }
+    return `<p class="sh-verdict is-calm"><b>Nothing was answered:</b> all ${plural(total, "request")}${cut} were refused or blocked.${signIn}</p>`;
   }
 
   function render() {

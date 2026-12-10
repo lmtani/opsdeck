@@ -487,7 +487,10 @@ class SecurityChange:
 @dataclass(frozen=True)
 class LoggedRequest:
     """One request, as a layer that logged it saw it: answered, refused (4xx,
-    5xx) or denied by a protection policy."""
+    5xx) or denied by a protection policy. `turned_away` says a sign-in in
+    front of the service answered it instead of the service, whatever status
+    it gave: a redirect to the sign-in page is below 400 and hands nothing
+    over."""
 
     at: datetime
     surface: Surface
@@ -503,6 +506,7 @@ class LoggedRequest:
     policy: str = ""  # the protection policy that judged it, when one did
     direct: bool = False  # it reached a service by the service's own address, past every gateway
     caller: str = ""  # the platform's own machinery it says it is: a scheduler, a task queue
+    turned_away: bool = False  # a sign-in in front answered it: the service never saw it
 
 
 @dataclass(frozen=True)

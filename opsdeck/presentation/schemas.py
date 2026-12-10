@@ -795,6 +795,9 @@ class OffenderOut(BaseModel):
     ip: str
     count: int
     blocked: int
+    turned_away: int = 0  # answered by a sign-in in front instead of the service
+    tagged: int = 0  # asking for what scanners ask for
+    scanner: bool = False  # most of what it sent is that
     statuses: list[tuple[int, int]]  # (status, count), the most frequent first
     paths: list[tuple[str, int]]
     distinct_paths: int
@@ -854,12 +857,17 @@ class AskedOut(BaseModel):
     ips: int
     statuses: list[tuple[int, int]]
     tags: list[str]
+    turned_away: int = 0
 
 
 class BreakdownOut(BaseModel):
     """A surface's requests of one kind, summed up; `capped` = only the newest
     were read, back to `since`. `pattern` says who is behind them (`callers`,
-    `one_sender`, `scan`, `spread`), null when there were none."""
+    `one_sender`, `scan`, `scanners` = some senders scan among others who do
+    not, `spread`), null when there were none. `scanners` addresses were
+    judged scanners one by one; they sent `scanned` requests, `scanned_passed`
+    of them answered below 400 by the service itself. `turned_away` = answered
+    by a sign-in in front instead of the service."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -878,6 +886,10 @@ class BreakdownOut(BaseModel):
     distinct_senders: int
     direct: int
     pattern: Pattern | None
+    turned_away: int = 0
+    scanners: int = 0
+    scanned: int = 0
+    scanned_passed: int = 0
 
 
 class SurfaceReportOut(BaseModel):
@@ -1122,6 +1134,7 @@ class TrailPathOut(BaseModel):
     tags: list[str]
     surfaces: list[SurfaceOut]
     last: datetime
+    turned_away: int = 0
 
 
 class PolicyVerdictOut(BaseModel):
@@ -1136,7 +1149,8 @@ class AddressTrailOut(BaseModel):
     """What one address sent in [start, end), each request counted once;
     `series` has one count per bucket, oldest first. `capped` = only the
     newest were read, back to `first`. `exposed` = paths scanners ask for
-    that were served."""
+    that were served. `turned_away` = answered by a sign-in in front instead
+    of a service; `passed` = answered below 400 by a service itself."""
 
     start: datetime
     end: datetime
@@ -1160,6 +1174,8 @@ class AddressTrailOut(BaseModel):
     policies: list[PolicyVerdictOut]
     country: str = ""
     network: str = ""
+    turned_away: int = 0
+    passed: int = 0
 
     @classmethod
     def from_entity(cls, trail: AddressTrail) -> "AddressTrailOut":
@@ -1186,6 +1202,8 @@ class AddressTrailOut(BaseModel):
             policies=[PolicyVerdictOut.model_validate(item) for item in trail.policies],
             country=trail.country,
             network=trail.network,
+            turned_away=trail.turned_away,
+            passed=trail.passed,
         )
 
 

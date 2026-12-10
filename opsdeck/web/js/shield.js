@@ -1099,6 +1099,38 @@ function flaggedMeasure(state, surface) {
   return signal ? SIGNAL_MEASURE[signal.kind] : undefined;
 }
 
+// "all" or the count, for a part of some requests.
+const allOr = (part, whole) => (part >= whole ? "all" : count(part));
+
+// What became of the requests the scanners sent, which is what matters about
+// a scan. The top senders say whether a sign-in stopped them all.
+function scannedSay(found) {
+  if (found.scanned_passed) {
+    return (
+      `<b>${count(found.scanned_passed)} of the scanning requests were answered by the service itself</b>: ` +
+      "follow the address to see what came back."
+    );
+  }
+  const scanners = found.senders.filter((sender) => sender.scanner);
+  const stopped =
+    scanners.length === found.scanners &&
+    scanners.every((sender) => sender.turned_away === sender.count);
+  return stopped
+    ? "<b>None of it reached the service:</b> the sign-in in front answered every one of those requests."
+    : "<b>None of it was answered by the service:</b> those requests were refused, blocked or sent to the sign-in.";
+}
+
+// The scanners by address, the top ones as buttons to follow.
+function scannersWho(found) {
+  const named = found.senders
+    .filter((sender) => sender.scanner)
+    .slice(0, 2)
+    .map((sender) => followButton(sender.ip));
+  const unnamed = found.scanners - named.length;
+  if (!named.length) return plural(found.scanners, "address", "addresses");
+  return `${named.join(" and ")}${unnamed > 0 ? ` and ${plural(unnamed, "more address", "more addresses")}` : ""}`;
+}
+
 // The one sentence a defender needs first: who is behind it, and so what to do.
 function behindVerdict(report) {
   const found = report.breakdown;
@@ -1148,39 +1180,71 @@ function behindVerdict(report) {
       client_error: " A scanner, or a client stuck asking again.",
       blocked: " The policy is turning it away.",
     };
+    if (sender.scanner) {
+      return (
+        `<b>One address is behind it, and it is scanning.</b> ${followButton(sender.ip)} sent ` +
+        `${share(sender.count).toLowerCase()} of ${them}, most of it asking for what scanners look for. ${scannedSay(found)}`
+      );
+    }
     return (
       `<b>One address is behind it.</b> ${followButton(sender.ip)} sent ${share(sender.count).toLowerCase()} of ${them}${where}.` +
       `${why[measure] || ""} Follow it to see everything it did and what was answered.`
     );
   }
+  const tags = found.tags.map(([tag]) => escapeHtml(tag)).join(", ");
   if (found.pattern === "scan") {
-    const tags = found.tags.map(([tag]) => escapeHtml(tag)).join(", ");
     return (
       `<b>A scan.</b> Many of ${them} ask for what scanners look for (${tags}), from ${senders}. ` +
-      "What matters is whether anything was answered: follow the top addresses to see."
+      (found.scanners
+        ? scannedSay(found)
+        : "What matters is whether anything was answered: follow the top addresses to see.")
     );
   }
+  if (found.pattern === "scanners") {
+    // each sender was judged by itself, so the people using the service do not hide the scan
+    const others = found.distinct_senders - found.scanners;
+    return (
+      `<b>Part of it is a scan.</b> ${scannersWho(found)} sent ${share(found.scanned).toLowerCase()} of ${them}, ` +
+      `asking for what scanners look for (${tags}). ${scannedSay(found)} ` +
+      `The rest comes from ${plural(others, "other address", "other addresses")} and looks like ordinary use.`
+    );
+  }
+  // too small a part to be the story, but worth a line: nobody else would name it
+  const aside = found.scanners
+    ? ` Among them, ${scannersWho(found)} ${found.scanners === 1 ? "is" : "are"} scanning ` +
+      `(${share(found.scanned).toLowerCase()} of ${them}). ${scannedSay(found)}`
+    : "";
   if (measure === "server_error") {
     return (
       `<b>It fails for everyone: an outage, not an attack.</b> ${senders} and none stands out${where}. ` +
-      "Next: what changed just before it started, then the service's logs."
+      `Next: what changed just before it started, then the service's logs.${aside}`
     );
   }
   if (measure === "client_error") {
     return (
       `<b>No single sender is behind it.</b> ${senders} and none stands out${where}. The top path says more: ` +
-      "a sign-in under guessing, a link that broke, or a client asking for something that is gone."
+      `a sign-in under guessing, a link that broke, or a client asking for something that is gone.${aside}`
     );
   }
   if (measure === "blocked") {
     return (
       `<b>Many senders, all turned away.</b> ${senders} and none stands out${where}: a campaign, ` +
-      "or a rule that catches real visitors. The top paths tell which."
+      `or a rule that catches real visitors. The top paths tell which.${aside}`
     );
   }
   return (
-    `<b>More of everything, from many senders.</b> ${senders} and none stands out${where}: a campaign, ` +
-    "a crawl or real demand. The top paths tell which."
+    `<b>More of everything, from many senders.</b> ${senders} and none sends most of it${where}: a campaign, ` +
+    `a crawl or real demand. The top paths tell which.${aside}`
+  );
+}
+
+// How many of some requests a sign-in in front answered instead of the service.
+function turnedAway(item) {
+  if (!item.turned_away) return "";
+  return (
+    ' · <span class="sh-said" data-hint="Answered by the sign-in, not by the service" ' +
+    'data-hint-sub="Sent to the sign-in page, or refused by it: the service never saw these requests.">' +
+    `${allOr(item.turned_away, item.count)} stopped at the sign-in</span>`
   );
 }
 
@@ -1194,7 +1258,7 @@ function askedHtml(found, measure) {
         `<span class="sh-bar${measure ? ` sh-${measure}` : ""}"><i style="width:${((asked.count / top) * 100).toFixed(1)}%"></i></span>` +
         '<span class="sh-off-body">' +
         `<span class="sh-off-head"><span class="sh-path" data-tip="${escapeHtml(asked.path)}"><span class="sh-method">${escapeHtml(asked.method)}</span> ${escapeHtml(asked.path)}</span>${tagChips(asked.tags)}</span>` +
-        `<span class="sh-off-sub">${pairs(asked.statuses.slice(0, 4))} · ${plural(asked.ips, "address", "addresses")}</span>` +
+        `<span class="sh-off-sub">${pairs(asked.statuses.slice(0, 4))}${turnedAway(asked)} · ${plural(asked.ips, "address", "addresses")}</span>` +
         "</span></li>"
     )
     .join("");
@@ -1365,8 +1429,12 @@ function behindHtml(traffic, state) {
     const reach = found.capped
       ? `<p class="sh-note">Only the newest ${count(found.total)} were read, back to ${escapeHtml(stamp(new Date(found.since)))}: the counts below are of those.</p>`
       : "";
+    const signIn = found.turned_away
+      ? `<p class="sh-note">A sign-in in front answered ${allOr(found.turned_away, found.total)} of them instead of the service ` +
+        "(sent to the sign-in page, or refused by it): those count as requests, and the service never saw them.</p>"
+      : "";
     body =
-      `<p class="sh-behind-say">${behindVerdict(entry.report)}</p>${reach}` +
+      `<p class="sh-behind-say">${behindVerdict(entry.report)}</p>${signIn}${reach}` +
       '<div class="sh-behind-cols">' +
       `${found.total ? askedHtml(found, chosen) + sendersHtml(found, sourceOf(state)) : ""}` +
       `${changedHtml(state, traffic, signal, chosen)}</div>`;
@@ -2269,10 +2337,12 @@ function offendersHtml(digest, source) {
         '<span class="sh-off-body">' +
         `<span class="sh-off-head"><button type="button" class="sh-ip sh-follow" data-act="follow" data-address="${escapeHtml(offender.ip)}" ` +
         `data-hint="Follow this address" data-hint-sub="Every request it sent to your projects, the answered ones included.">${escapeHtml(offender.ip)}</button>` +
-        `${where ? `<span class="sh-dim">${escapeHtml(where)}</span>` : ""}${tagChips(offender.tags)}` +
+        `${where ? `<span class="sh-dim">${escapeHtml(where)}</span>` : ""}` +
+        `${offender.scanner ? `<span class="sh-tag is-scanner" data-hint="A scanner" data-hint-sub="${count(offender.tagged)} of its ${count(offender.count)} requests ask for what scanners look for.">scanner</span>` : ""}` +
+        `${tagChips(offender.tags)}` +
         `${offender.blocked ? `<span class="sh-dim">${count(offender.blocked)} blocked</span>` : ""}` +
         `${url ? `<a class="sh-out" href="${escapeHtml(url)}" target="_blank" rel="noopener" data-hint="Its refused requests in the Logs Explorer">logs ↗</a>` : ""}</span>` +
-        `<span class="sh-off-sub">${pairs(offender.statuses.slice(0, 4))} · ${paths}</span>` +
+        `<span class="sh-off-sub">${pairs(offender.statuses.slice(0, 4))}${turnedAway(offender)} · ${paths}</span>` +
         `<span class="sh-off-sub sh-dim">${escapeHtml(stamp(new Date(offender.first)))}–${escapeHtml(clock(new Date(offender.last)))}` +
         `${offender.user_agent ? ` · ${escapeHtml(offender.user_agent)}` : ""}</span>` +
         "</span></li>"
