@@ -88,11 +88,17 @@ export function createAddressPanel(view) {
     const blocks = found.commands
       .map(({ policy, command }) => {
         const verdict = trail.policies.find((item) => item.name === policy);
-        const did = verdict
-          ? verdict.denied === verdict.judged
-            ? `already denied all ${count(verdict.judged)}`
-            : `denied ${count(verdict.denied)} of ${count(verdict.judged)}`
-          : "";
+        let did = "";
+        if (verdict) {
+          did =
+            verdict.denied === verdict.judged
+              ? `already denied all ${count(verdict.judged)}`
+              : `denied ${count(verdict.denied)} of ${count(verdict.judged)}`;
+          // a rule in preview only logs: what it matched went through
+          if (verdict.previewed) {
+            did += ` · a rule in preview would have denied ${count(verdict.previewed)} more`;
+          }
+        }
         return (
           `<p class="sh-policy"><b>${escapeHtml(policy)}</b> <span class="sh-dim">${did}</span></p>` +
           `<button type="button" class="sh-command" data-copy="${escapeHtml(command)}" data-hint="Copy the command" data-hint-sub="OpsDeck never runs it.">` +

@@ -254,6 +254,51 @@ class Route:
     scope: str = ""  # the place it lives in, like a surface's
 
 
+class RuleAction(StrEnum):
+    """What a rule of a protection policy does with a request it matches."""
+
+    DENY = "deny"
+    ALLOW = "allow"
+    LIMIT = "limit"  # lets requests through up to a rate, then turns them away
+    OTHER = "other"  # anything else: a redirect, a challenge
+
+
+@dataclass(frozen=True)
+class PolicyRule:
+    """One rule of a protection policy, in the provider's words: the `name`
+    it goes by within the policy, what it matches and, in `detail`, what else
+    the provider says about it (its limit, its description). A rule in
+    `preview` only logs what it would do: nothing is turned away by it."""
+
+    name: str
+    action: RuleAction
+    match: str = ""
+    preview: bool = False
+    detail: str = ""
+
+    @property
+    def guards(self) -> bool:
+        """It turns requests away now: it denies or limits, and is enforced."""
+        return self.action in (RuleAction.DENY, RuleAction.LIMIT) and not self.preview
+
+
+@dataclass(frozen=True)
+class Policy:
+    """A protection policy as it is set up, whatever its traffic: its rules
+    in the order they are tried and, as `cautions`, what weakens it, each one
+    a sentence in the provider's words. `problem` says why it could not be
+    read."""
+
+    surface: Surface
+    rules: tuple[PolicyRule, ...] = ()
+    cautions: tuple[str, ...] = ()
+    problem: str = ""
+
+    @property
+    def read(self) -> bool:
+        return not self.problem
+
+
 @dataclass(frozen=True)
 class Store:
     """One place files are kept (a bucket), whatever its traffic: its door
@@ -490,7 +535,8 @@ class LoggedRequest:
     5xx) or denied by a protection policy. `turned_away` says a sign-in in
     front of the service answered it instead of the service, whatever status
     it gave: a redirect to the sign-in page is below 400 and hands nothing
-    over."""
+    over. `preview` names the rule in preview that would have denied it, as
+    the rule goes by in the policy that judged it: the request went through."""
 
     at: datetime
     surface: Surface
@@ -507,6 +553,7 @@ class LoggedRequest:
     direct: bool = False  # it reached a service by the service's own address, past every gateway
     caller: str = ""  # the platform's own machinery it says it is: a scheduler, a task queue
     turned_away: bool = False  # a sign-in in front answered it: the service never saw it
+    preview: str = ""  # the rule that would have denied it, were it not in preview
 
 
 @dataclass(frozen=True)
@@ -626,6 +673,12 @@ class ShieldProvider(ABC):
         Door per surface, in the same order, with nothing set where it could
         not be read. What
         the gateways in front ask is not the provider's to say: the routes do."""
+
+    @abstractmethod
+    def policies(self, source: Source, surfaces: Sequence[Surface]) -> list[Policy]:
+        """How each of these protection policies is set up: one Policy per
+        surface, in the same order, with a `problem` where it could not be
+        read. Never an error."""
 
     @abstractmethod
     def stores(self, source: Source) -> Stores:

@@ -705,6 +705,37 @@ def test_a_scanner_the_service_answered_is_counted_as_having_passed():
     assert (stray.senders[0].tagged, stray.senders[0].scanner, stray.scanners) == (4, False, 0)
 
 
+def test_what_a_rule_in_preview_would_have_denied_is_counted_per_rule():
+    found = behind(
+        *(asked(minute, "/.env", 302, method="GET", policy="waf", preview="2002") for minute in range(3)),
+        asked(5, "/x.php", 302, method="GET", policy="waf", preview="2008"),
+        asked(6, "/", 200, ip="198.51.100.1", method="GET", policy="waf"),
+    )
+    assert [(item.policy, item.rule, item.count) for item in found.previewed] == [
+        ("waf", "2002", 3),
+        ("waf", "2008", 1),
+    ]
+    assert [(sender.ip, sender.previewed) for sender in found.senders] == [
+        ("203.0.113.7", 4),
+        ("198.51.100.1", 0),
+    ]
+    followed = trail(
+        RequestSample(
+            (
+                failed("2026-10-31T11:00:00Z", EDGE, status=302, policy="waf", preview="2002"),
+                failed("2026-10-31T11:01:00Z", EDGE, status=403, policy="waf", blocked=True),
+                failed("2026-10-31T11:02:00Z", EDGE, status=200, policy="waf"),
+            )
+        ),
+        ts("2026-10-31T11:00:00Z"),
+        NOON,
+        timedelta(minutes=20),
+    )
+    assert [(item.name, item.judged, item.denied, item.previewed) for item in followed.policies] == [
+        ("waf", 3, 1, 1)
+    ]
+
+
 def test_the_same_path_asked_two_ways_is_two_lines_and_only_the_top_ones_are_kept():
     found = behind(
         asked(1, "/items", 500, method="GET"),

@@ -17,10 +17,12 @@ from opsdeck.domain.shield import (
     Door,
     Level,
     Measure,
+    Policy,
     Reach,
     ReaderKind,
     Route,
     RouteMap,
+    RuleAction,
     ShieldFrame,
     ShieldWindow,
     Store,
@@ -41,6 +43,7 @@ from opsdeck.infrastructure.shield.gcp.doors import (
 )
 from opsdeck.infrastructure.shield.gcp.metrics import MonitoringClient, points
 from opsdeck.infrastructure.shield.gcp.platforms import PROBES
+from opsdeck.infrastructure.shield.gcp.policies import policy_from, read_policies
 from opsdeck.infrastructure.shield.gcp.provider import GcpShieldProvider, seasons_ttl
 from opsdeck.infrastructure.shield.gcp.reads import home, parse_reads, read_log, reads_filter
 from opsdeck.infrastructure.shield.gcp.refused import (
@@ -737,6 +740,34 @@ def test_a_request_the_sign_in_answered_is_told_from_one_the_backend_answered():
         False,
         False,
     )
+
+
+def test_a_request_a_rule_in_preview_would_have_denied_names_the_rule():
+    def entry(payload):
+        return {**BALANCER_ENTRY, "jsonPayload": payload}
+
+    accepted = {"name": "waf", "outcome": "ACCEPT", "priority": 2147483647.0}
+    trial = {"name": "waf", "outcome": "DENY", "priority": 2002.0, "preview": True}
+    went_through, quiet, denied, unjudged = parse_requests(
+        [
+            entry({"enforcedSecurityPolicy": accepted, "previewSecurityPolicy": trial}),
+            entry(
+                {"enforcedSecurityPolicy": accepted, "previewSecurityPolicy": {**trial, "outcome": "ACCEPT"}}
+            ),
+            # an enforced rule denied it first: the preview one let nothing through
+            entry(
+                {
+                    "statusDetails": "denied_by_security_policy",
+                    "enforcedSecurityPolicy": {"name": "waf", "outcome": "DENY"},
+                    "previewSecurityPolicy": trial,
+                }
+            ),
+            entry({"previewSecurityPolicy": trial}),
+        ]
+    )
+    assert (went_through.preview, went_through.policy, went_through.blocked) == ("2002", "waf", False)
+    assert (quiet.preview, denied.preview, denied.blocked) == ("", "", True)
+    assert (unjudged.preview, unjudged.policy) == ("2002", "waf")  # the preview names the policy too
 
 
 def test_refused_logins_are_read_from_mysql_and_postgres_lines():
@@ -1552,6 +1583,123 @@ def test_routes_are_read_per_project_and_an_unreadable_one_says_why():
         "europe-west1/networkEndpointGroups",
         "us-east1/networkEndpointGroups",
     ]
+
+
+# ----- how the Cloud Armor policies are set up ---------------------------------------
+
+WAF = Surface(SurfaceRole.PROTECTION, "cloud_armor", "waf")
+
+
+def armor_rule(priority, action="deny(403)", ranges=None, expression="", **extra):
+    match = (
+        {"expr": {"expression": expression}} if expression else {"config": {"srcIpRanges": ranges or ["*"]}}
+    )
+    return {"priority": priority, "action": action, "match": match, **extra}
+
+
+THROTTLE = armor_rule(
+    2147483646,
+    "throttle",
+    description="Default rate limiting rule",
+    rateLimitOptions={
+        "rateLimitThreshold": {"count": 500, "intervalSec": 60},
+        "enforceOnKey": "IP",
+        "exceedAction": "deny(403)",
+    },
+)
+ALLOW_REST = armor_rule(2147483647, "allow", preview=False)
+WAF_POLICY = {
+    "name": "waf",
+    "rules": [
+        ALLOW_REST,  # the API does not promise an order
+        armor_rule(2002, expression="evaluatePreconfiguredWaf('lfi-v33-stable')", preview=True),
+        armor_rule(1000, ranges=["203.0.113.7/32", "198.51.100.0/24"], description="Known attackers"),
+        armor_rule(1010, ranges=[f"203.0.113.{n}/32" for n in range(10)]),
+        THROTTLE,
+    ],
+}
+
+
+def test_a_policy_is_its_rules_in_the_order_they_are_tried():
+    found = policy_from(WAF, WAF_POLICY)
+    assert [(rule.name, rule.action, rule.preview, rule.guards) for rule in found.rules] == [
+        ("1000", RuleAction.DENY, False, True),
+        ("1010", RuleAction.DENY, False, True),
+        ("2002", RuleAction.DENY, True, False),
+        ("2147483646", RuleAction.LIMIT, False, True),
+        ("2147483647", RuleAction.ALLOW, False, False),
+    ]
+    assert [(rule.match, rule.detail) for rule in found.rules] == [
+        ("203.0.113.7/32, 198.51.100.0/24", "Known attackers"),
+        ("10 address ranges", ""),
+        ("evaluatePreconfiguredWaf('lfi-v33-stable')", ""),
+        ("any address", "500 requests per 60 s per IP, then deny(403); Default rate limiting rule"),
+        ("any address", "the default rule"),
+    ]
+    (asleep,) = found.cautions
+    assert found.read and asleep == (
+        "1 of its 4 rules that deny or limit are in preview: "
+        "they log what they would stop and let it through."
+    )
+
+
+def test_a_policy_says_what_weakens_it():
+    def cautions(*rules):
+        return policy_from(WAF, {"name": "waf", "rules": list(rules)}).cautions
+
+    assert cautions(ALLOW_REST) == (
+        "None of its rules denies or limits anything: every request goes through.",
+    )
+    asleep, unlimited = cautions(armor_rule(1000, preview=True), ALLOW_REST)
+    assert asleep.startswith("Every rule of it that denies or limits is in preview")
+    assert unlimited == "No rule limits how often one address may ask."
+    # a limit in preview limits nothing; one enforced does, and a list that denies the rest needs none
+    assert cautions(armor_rule(1000), {**THROTTLE, "preview": True}, ALLOW_REST)[-1] == unlimited
+    assert cautions(armor_rule(1000), THROTTLE, ALLOW_REST) == ()
+    assert cautions(armor_rule(1000, "allow", ranges=["203.0.113.0/24"]), armor_rule(2147483647)) == ()
+    # an action the shield has no word for is told as the policy writes it
+    (redirect,) = policy_from(WAF, {"rules": [armor_rule(5, "redirect")]}).rules
+    assert (redirect.action, redirect.detail, redirect.guards) == (RuleAction.OTHER, "redirect", False)
+
+
+def test_policies_are_read_where_they_live_and_an_unreadable_project_says_why():
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        if "/projects/proj-z/" in request.url.path:
+            return httpx.Response(
+                403, json={"error": {"message": "Required 'compute.securityPolicies.list'"}}
+            )
+        regional = {**WAF_POLICY, "rules": [ALLOW_REST]}  # a regional policy of the same name
+        return httpx.Response(
+            200,
+            json={
+                "items": {
+                    "global": {"securityPolicies": [WAF_POLICY]},
+                    "regions/us-east1": {"securityPolicies": [regional]},
+                    "regions/us-west1": {"warning": {"code": "NO_RESULTS_ON_PAGE"}},
+                }
+            },
+        )
+
+    far = Surface(SurfaceRole.PROTECTION, "cloud_armor", "far", "proj-z")
+    gone = Surface(SurfaceRole.PROTECTION, "cloud_armor", "old")
+    other = Surface(SurfaceRole.PROTECTION, "some_waf", "x")
+    found = read_policies(admin(handler), "proj-x", [WAF, far, gone, other])
+    assert [len(item.rules) for item in found] == [5, 0, 0, 0]  # the global policy keeps the name
+    assert "No permission to read" in found[1].problem and "roles/compute.viewer" in found[1].problem
+    assert found[2].problem == "No Cloud Armor policy by this name is in the project now."
+    assert found[3].problem == "The shield reads no rules of 'some_waf'."
+    assert asked == [
+        "/compute/v1/projects/proj-x/aggregated/securityPolicies",
+        "/compute/v1/projects/proj-z/aggregated/securityPolicies",
+    ]
+
+
+def test_the_provider_reads_policies_only_with_an_admin_client():
+    reader, _, _ = provider({})
+    assert reader.policies(SOURCE, [WAF]) == [Policy(WAF, problem="The admin APIs are not read.")]
 
 
 # ----- who reads the buckets ---------------------------------------------------------------------

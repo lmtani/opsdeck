@@ -41,10 +41,13 @@ from opsdeck.domain.shield import (
     Door,
     Level,
     LoggedRequest,
+    Policy,
+    PolicyRule,
     Reach,
     ReaderKind,
     Route,
     RouteMap,
+    RuleAction,
     SecurityChange,
     Store,
     Stores,
@@ -989,7 +992,7 @@ def test_shield_follows_an_address_across_the_sources(world):
     assert trail["surfaces"] == [
         [{"role": "gateway", "platform": "load_balancer", "name": "edge", "scope": ""}, 3]
     ]
-    assert trail["policies"] == [{"name": "waf", "judged": 3, "denied": 1}]
+    assert trail["policies"] == [{"name": "waf", "judged": 3, "denied": 1, "previewed": 0}]
     assert found["commands"] == [{"policy": "waf", "command": "block 9.9.9.9 in waf of p"}]
 
 
@@ -1088,7 +1091,108 @@ def test_shield_tells_how_each_service_lets_requests_in_and_the_routes_to_it(wor
         ],
         "unread": {"other": "No permission to read the load balancers of project 'other'."},
         "changes": [],
+        "policies": [],
     }
+
+
+def test_shield_tells_how_a_policy_is_set_up_and_what_its_preview_rules_let_through(world):
+    source = add_source(world)["id"]
+    waf = Surface(SurfaceRole.PROTECTION, "cloud_armor", "waf")
+    world.shield.surfaces = [traffic_of("waf", role=SurfaceRole.PROTECTION, platform="cloud_armor", ok=[5])]
+    world.shield.policy_of = {
+        "waf": Policy(
+            waf,
+            (
+                PolicyRule("1000", RuleAction.DENY, "203.0.113.0/24", detail="Known attackers"),
+                PolicyRule("2000", RuleAction.DENY, "evaluatePreconfiguredWaf('lfi')", preview=True),
+                PolicyRule("2147483647", RuleAction.ALLOW, "any address"),
+            ),
+            ("1 of its 2 rules that deny or limit are in preview.",),
+        )
+    }
+    doors = f"/api/shield/sources/{source}/doors"
+    assert world.client.get(doors, params={"window": "1h"}).json()["policies"] == [
+        {
+            "surface": {"role": "protection", "platform": "cloud_armor", "name": "waf", "scope": ""},
+            "rules": [
+                {
+                    "name": "1000",
+                    "action": "deny",
+                    "match": "203.0.113.0/24",
+                    "preview": False,
+                    "detail": "Known attackers",
+                },
+                {
+                    "name": "2000",
+                    "action": "deny",
+                    "match": "evaluatePreconfiguredWaf('lfi')",
+                    "preview": True,
+                    "detail": "",
+                },
+                {
+                    "name": "2147483647",
+                    "action": "allow",
+                    "match": "any address",
+                    "preview": False,
+                    "detail": "",
+                },
+            ],
+            "cautions": ["1 of its 2 rules that deny or limit are in preview."],
+            "problem": "",
+        }
+    ]
+    world.shield.sent = [
+        LoggedRequest(
+            ts(f"2026-10-31T11:{minute:02d}:00Z"),
+            waf,
+            "203.0.113.66",
+            "GET",
+            "/.env",
+            302,
+            tags=("secrets",),
+            policy="waf",
+            preview="2000" if minute < 3 else "",
+        )
+        for minute in range(4)
+    ]
+    surface = {"role": "protection", "platform": "cloud_armor", "name": "waf"}
+    found = world.client.get(
+        f"/api/shield/sources/{source}/behind", params={**surface, "window": "1h"}
+    ).json()["breakdown"]
+    assert found["previewed"] == [{"policy": "waf", "rule": "2000", "count": 3}]
+    assert found["senders"][0]["previewed"] == 3
+    trail = world.client.get("/api/shield/addresses/203.0.113.66", params={"window": "1h"}).json()
+    assert trail["sources"][0]["trail"]["policies"] == [
+        {"name": "waf", "judged": 4, "denied": 0, "previewed": 3}
+    ]
+
+
+def test_shield_warns_when_a_policy_stops_enforcing_a_rule(world):
+    source = add_source(world)["id"]
+    waf = Surface(SurfaceRole.PROTECTION, "cloud_armor", "waf")
+    world.shield.surfaces = [traffic_of("waf", role=SurfaceRole.PROTECTION, platform="cloud_armor", ok=[5])]
+
+    def rules(preview):
+        return (
+            PolicyRule("1000", RuleAction.DENY, "203.0.113.0/24"),
+            PolicyRule("2000", RuleAction.DENY, "evaluatePreconfiguredWaf('lfi')", preview=preview),
+        )
+
+    doors = f"/api/shield/sources/{source}/doors"
+    world.shield.policy_of = {"waf": Policy(waf, rules(preview=False))}
+    assert world.client.get(doors, params={"window": "1h"}).json()["changes"] == []
+    world.shield.policy_of = {"waf": Policy(waf, rules(preview=True))}
+    world.now += timedelta(minutes=11)
+    (change,) = world.client.get(doors, params={"window": "1h"}).json()["changes"]
+    assert (change["key"], change["shift"], change["level"]) == (
+        "door||protection|cloud_armor|waf",
+        "opened",
+        "watch",
+    )
+    assert change["drifts"] == [
+        {"fact": "enforced", "shift": "opened", "before": "", "after": "", "items": ["2000"]}
+    ]
+    assert change["facts"] == {"enforced": ["1000"]}
 
 
 def test_shield_lists_the_buckets_whatever_their_traffic(world):

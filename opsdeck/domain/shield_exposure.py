@@ -1,5 +1,5 @@
-"""Whether a source lets more in than it used to: every door and every route
-is reduced to the few facts worth comparing over time, the facts the user last
+"""Whether a source lets more in than it used to: every door, every route
+and every protection policy is reduced to the few facts worth comparing over time, the facts the user last
 accepted are kept as a baseline, and a later reading that differs is a change
 to look at until it is accepted.
 
@@ -27,6 +27,7 @@ from opsdeck.domain.shield import (
     DataRead,
     Door,
     Level,
+    Policy,
     Reach,
     ReaderKind,
     RouteMap,
@@ -50,7 +51,10 @@ _RANKED: dict[str, dict[str, int]] = {
     "gateway": {Access.SIGN_IN: 0, Access.OPEN: 1},
 }
 _GUARDS = ("policy", "sign_in")  # a value stands guard; "" = nothing does
-_LISTS = ("networks", "cautions", "keys")  # every item lets more in, or weakens what is there
+# List facts: every item lets more in or weakens what is there, so one added
+# is an opening, except in the lists below, whose items stand guard: there
+# the opening is an item removed.
+_GUARD_LISTS = ("enforced",)
 
 
 class EntranceKind(StrEnum):
@@ -162,8 +166,9 @@ class Baseline:
 @dataclass(frozen=True)
 class Drift:
     """One fact that is no longer what was accepted. A list fact names the
-    `items` added (an opening) or removed (a closing); any other its value
-    `before` and `after`, "" being none."""
+    `items` added (an opening) or removed (a closing), the other way around
+    for a list of what stands guard (a policy's enforced rules); any other
+    its value `before` and `after`, "" being none."""
 
     fact: str
     shift: Shift
@@ -242,18 +247,30 @@ def exposures(
     routes: RouteMap = _NO_ROUTES,
     places: Iterable[str] = (),
     listed: Iterable[str] = (),
+    policies: Iterable[Policy] = (),
 ) -> list[Exposure]:
     """What a reading found: every door that could be read and, of each of
     `places` whose routes could, the place itself and its routes. `listed`
     are the places whose stores were all listed: each of them, and every
     store there even when its permissions could not be read, since what
-    could be read still counts and a store missing from the list is gone."""
+    could be read still counts and a store missing from the list is gone.
+    Of each of `policies` that could be read, the rules it enforces: one
+    that stops turning requests away (put in preview, removed, turned into
+    an allow) lets more in. What a rule matches is not compared."""
     whole = set(listed)
     found = [
         Exposure(Entrance.door(door.surface), _door_facts(door))
         for door in doors
         if door.access or (door.surface.role is SurfaceRole.STORAGE and door.surface.scope in whole)
     ]
+    found.extend(
+        Exposure(
+            Entrance.door(policy.surface),
+            {"enforced": tuple(sorted(rule.name for rule in policy.rules if rule.guards))},
+        )
+        for policy in policies
+        if policy.read
+    )
     found.extend(Exposure(Entrance.place(place, STORES)) for place in sorted(whole))
     read = {place for place in places if place not in routes.unread}
     found.extend(Exposure(Entrance.place(place)) for place in sorted(read))
@@ -325,10 +342,13 @@ def drifts(accepted: Facts, current: Facts) -> tuple[Drift, ...]:
             now = (after,) if isinstance(after, str) else after
             added = tuple(item for item in now if item not in was)
             removed = tuple(item for item in was if item not in now)
+            more, less = (
+                (Shift.CLOSED, Shift.OPENED) if fact in _GUARD_LISTS else (Shift.OPENED, Shift.CLOSED)
+            )
             if added:
-                found.append(Drift(fact, Shift.OPENED, items=added))
+                found.append(Drift(fact, more, items=added))
             if removed:
-                found.append(Drift(fact, Shift.CLOSED, items=removed))
+                found.append(Drift(fact, less, items=removed))
         else:
             found.append(Drift(fact, _scalar(fact, before, after), before, after))
     return tuple(found)

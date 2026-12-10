@@ -19,6 +19,7 @@ from opsdeck.domain.shield import (
     Door,
     Level,
     Measure,
+    Policy,
     Route,
     RouteMap,
     SecurityChange,
@@ -110,13 +111,15 @@ class Entrances:
     """How requests get into a source's services: each service's door, with
     what its gateways ask, and the routes through the gateways. `unread` says
     why the routes of a place could not be read ("" is the source's own).
-    `changes` are the doors and routes that differ from what was accepted,
-    whichever window found them."""
+    `policies` say how each protection policy is set up: its rules and what
+    weakens it. `changes` are the doors, routes and policies that differ from
+    what was accepted, whichever window found them."""
 
     doors: tuple[Door, ...] = ()
     routes: tuple[Route, ...] = ()
     unread: Mapping[str, str] = field(default_factory=dict)
     changes: tuple[ExposureChange, ...] = ()
+    policies: tuple[Policy, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -286,8 +289,9 @@ class ShieldService:
 
     def doors(self, source_id: str, window: ShieldWindow | str) -> Entrances:
         """How requests get into what the window's overview shows: the door of
-        each service and database and the routes through the gateways, which also say what
-        the gateways in front of a service ask. They change rarely, so one
+        each service and database, the routes through the gateways, which also say what
+        the gateways in front of a service ask, and the rules of each
+        protection policy. They change rarely, so one
         reading is kept for `doors_interval` and shared by every window
         showing the same surfaces. Each new reading is compared with the
         source's baselines, and what differs from them comes along."""
@@ -298,21 +302,24 @@ class ShieldService:
             surface for surface in surfaces if surface.role in (SurfaceRole.SERVICE, SurfaceRole.DATABASE)
         )
         fronts = tuple(surface for surface in surfaces if surface.role is not SurfaceRole.DATABASE)
+        guards = tuple(surface for surface in surfaces if surface.role is SurfaceRole.PROTECTION)
         if not doored and not fronts:
             return Entrances(changes=self._changes(source))
 
         def read(now: datetime) -> Entrances:
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=3) as pool:
                 asked = pool.submit(provider.routes, source, fronts) if fronts else None
+                judged = pool.submit(provider.policies, source, guards) if guards else None
                 doors = provider.doors(source, doored) if doored else []
                 routes = asked.result() if asked else RouteMap()
+                policies = tuple(judged.result()) if judged else ()
             # only a service has gateways in front of it
             doors = [
                 fronted(door, routes) if door.surface.role is SurfaceRole.SERVICE else door for door in doors
             ]
             places = {""} | {surface.scope for surface in fronts} if fronts else set()
-            self._observe(source, exposures(doors, routes, places), now)
-            return Entrances(tuple(doors), tuple(routes.routes), dict(routes.unread))
+            self._observe(source, exposures(doors, routes, places, policies=policies), now)
+            return Entrances(tuple(doors), tuple(routes.routes), dict(routes.unread), policies=policies)
 
         key = ("doors", source.id, frozenset(surfaces))
         return replace(self._kept_or_read(key, read, self._doors_interval), changes=self._changes(source))

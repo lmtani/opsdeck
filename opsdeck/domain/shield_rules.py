@@ -345,6 +345,7 @@ class Offender:
     turned_away: int  # how many a sign-in in front answered instead of the service
     tagged: int  # how many ask for what scanners ask for
     scanner: bool  # most of what it sent is that (`is_scanner`)
+    previewed: int  # how many a rule in preview would have denied: they went through
     statuses: tuple[tuple[int, int], ...]  # (status, count), the most frequent first
     paths: tuple[tuple[str, int], ...]  # its most requested paths
     distinct_paths: int
@@ -428,6 +429,7 @@ def _offender(ip: str, requests: list[LoggedRequest]) -> Offender:
         turned_away=sum(1 for request in requests if request.turned_away),
         tagged=tagged,
         scanner=is_scanner(len(requests), tagged),
+        previewed=sum(1 for request in requests if request.preview),
         statuses=_ranked(Counter(request.status for request in requests)),
         paths=_ranked(paths)[:3],
         distinct_paths=len(paths),
@@ -535,11 +537,14 @@ class TrailPath:
 
 @dataclass(frozen=True)
 class PolicyVerdict:
-    """What one protection policy did with an address's requests."""
+    """What one protection policy did with an address's requests: `denied`
+    of the ones it `judged`, and `previewed` more that a rule in preview would
+    have denied, which went through."""
 
     name: str
     judged: int
     denied: int
+    previewed: int = 0
 
 
 @dataclass(frozen=True)
@@ -615,6 +620,7 @@ def trail(sample: RequestSample, start: datetime, end: datetime, bucket: timedel
     exposed = {path for path, items in answered.items() if any(item.tags and served(item) for item in items)}
     judged = Counter(request.policy for request in requests if request.policy)
     denied = Counter(request.policy for request in requests if request.policy and request.blocked)
+    previewed = Counter(request.policy for request in requests if request.policy and request.preview)
     return AddressTrail(
         start=start,
         end=end,
@@ -645,7 +651,9 @@ def trail(sample: RequestSample, start: datetime, end: datetime, bucket: timedel
         direct=sum(1 for request in requests if request.direct),
         agents=_ranked(Counter(request.user_agent for request in requests if request.user_agent))[:3],
         surfaces=_ranked(Counter(request.surface for request in requests)),
-        policies=tuple(PolicyVerdict(name, count, denied[name]) for name, count in _ranked(judged)),
+        policies=tuple(
+            PolicyVerdict(name, count, denied[name], previewed[name]) for name, count in _ranked(judged)
+        ),
         country=next((request.country for request in requests if request.country), ""),
         network=next((request.network for request in requests if request.network), ""),
         turned_away=sum(1 for request in requests if request.turned_away),
@@ -772,6 +780,16 @@ class Asked:
 
 
 @dataclass(frozen=True)
+class WouldDeny:
+    """The requests one rule in preview would have denied: it only logs, so
+    they went through. `rule` is its name in `policy`."""
+
+    policy: str
+    rule: str
+    count: int
+
+
+@dataclass(frozen=True)
 class Breakdown:
     """A surface's requests of one kind over [start, end), summed up: what was
     asked for and by whom. `callers` are the platform's own machinery (a
@@ -782,7 +800,8 @@ class Breakdown:
     is judged by itself (`is_scanner`): `scanners` of them are scanners, which
     sent `scanned` requests, `scanned_passed` of them answered below 400 by
     the service itself. `turned_away` counts the requests of anyone that a
-    sign-in in front answered instead of the service."""
+    sign-in in front answered instead of the service, and `previewed` the
+    ones each rule in preview would have denied, the busiest rule first."""
 
     start: datetime
     end: datetime
@@ -803,6 +822,7 @@ class Breakdown:
     scanners: int = 0
     scanned: int = 0
     scanned_passed: int = 0
+    previewed: tuple[WouldDeny, ...] = ()
 
 
 def _pattern(
@@ -852,6 +872,7 @@ def breakdown(sample: RequestSample, start: datetime, end: datetime) -> Breakdow
     outside = sum(sender.count for sender in senders)
     scanners = [sender for sender in senders if sender.scanner]
     scanned = sum(sender.count for sender in scanners)
+    previewed = Counter((request.policy, request.preview) for request in requests if request.preview)
     return Breakdown(
         start=start,
         end=end,
@@ -872,6 +893,7 @@ def breakdown(sample: RequestSample, start: datetime, end: datetime) -> Breakdow
         scanners=len(scanners),
         scanned=scanned,
         scanned_passed=sum(1 for sender in scanners for request in by_ip[sender.ip] if passed(request)),
+        previewed=tuple(WouldDeny(policy, rule, count) for (policy, rule), count in _ranked(previewed)),
     )
 
 
