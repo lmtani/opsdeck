@@ -1,13 +1,12 @@
-"""Logs context: log sources, the saved queries that run against them and the
-entries they return.
+"""Logs context: the saved queries that run against sources and the entries
+they return.
 
-A source is one place logs are read from (today a Google Cloud project);
-its `kind` picks the LogProvider that talks to it, and the filters saved on
-it are written in that provider's query language.
+A source's `kind` picks the LogProvider that talks to it, and the filters
+saved on it are written in that provider's query language.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
@@ -15,19 +14,10 @@ from enum import StrEnum
 from opsdeck.domain.common import new_id, utc_now
 from opsdeck.domain.errors import ValidationError
 from opsdeck.domain.repository import Repository
+from opsdeck.domain.sources import Source, SourceCheck
 
 MAX_LIMIT = 500
 MAX_NAME = 80
-
-
-class LogSourceKind(StrEnum):
-    GCP = "gcp"  # Google Cloud Logging, one project per source
-
-
-# the configuration each kind needs, all required text
-SOURCE_CONFIG: dict[LogSourceKind, tuple[str, ...]] = {
-    LogSourceKind.GCP: ("project",),
-}
 
 
 class Freshness(StrEnum):
@@ -57,74 +47,11 @@ def _clean(text: str | None) -> str:
     return (text or "").strip()
 
 
-def _kind(value) -> LogSourceKind:
-    try:
-        return LogSourceKind(value)
-    except ValueError:
-        raise ValidationError(f"Unknown kind of log source: '{value}'") from None
-
-
 def _check_name(name: str) -> None:
     if not name.strip():
         raise ValidationError("Name is required")
     if len(name) > MAX_NAME:
         raise ValidationError(f"Name must be at most {MAX_NAME} characters")
-
-
-def _config(kind: LogSourceKind, config: Mapping[str, str] | None) -> dict[str, str]:
-    """The kind's configuration, trimmed; anything else is dropped."""
-    given = config or {}
-    return {
-        key: _clean(value) if isinstance(value := given.get(key), str) else "" for key in SOURCE_CONFIG[kind]
-    }
-
-
-def _check_config(kind: LogSourceKind, config: Mapping[str, str]) -> None:
-    for key in SOURCE_CONFIG[kind]:
-        value = config.get(key)
-        if not isinstance(value, str) or not value.strip():
-            raise ValidationError(f"{key.capitalize()} is required")
-    unknown = set(config) - set(SOURCE_CONFIG[kind])
-    if unknown:
-        raise ValidationError(f"Unknown setting '{sorted(unknown)[0]}'")
-
-
-@dataclass
-class LogSource:
-    """Where logs are read from: a kind of backend plus its configuration (for
-    GCP, the project). Filters point at one; its kind cannot change after
-    creation, since their expressions are written in that kind's language.
-    """
-
-    id: str
-    name: str
-    kind: LogSourceKind
-    config: dict[str, str]
-    created_at: datetime = field(default_factory=utc_now)
-
-    def __post_init__(self):
-        self.kind = _kind(self.kind)
-        _check_config(self.kind, self.config)
-        _check_name(self.name)
-
-    @classmethod
-    def new(cls, name: str, kind: LogSourceKind | str, config: Mapping[str, str]) -> "LogSource":
-        source_kind = _kind(kind)
-        return cls(id=new_id(), name=_clean(name), kind=source_kind, config=_config(source_kind, config))
-
-    def update(self, name: str, config: Mapping[str, str]) -> None:
-        """Rename and replace the configuration; id, kind and created_at stay."""
-        clean_name, clean_config = _clean(name), _config(self.kind, config)
-        replace(self, name=clean_name, config=clean_config)  # validates before anything changes
-        self.name, self.config = clean_name, clean_config
-
-    def same_place(self, kind: LogSourceKind | str, config: Mapping[str, str]) -> bool:
-        """Whether `kind` + `config` describe this very source (imports reuse it)."""
-        try:
-            other = _kind(kind)
-        except ValidationError:
-            return False
-        return other is self.kind and _config(other, config) == self.config
 
 
 type RefinementValue = str | int | float | bool
@@ -235,7 +162,7 @@ def _fields(name, source_id, expression, freshness, limit, description, line_for
 
 @dataclass
 class LogFilter:
-    """A saved query on a log source, re-run with one click.
+    """A saved query on a source, re-run with one click.
 
     Invariants: a name, a source and a limit within 1..MAX_LIMIT (that the
     source exists is the service's to check). Build with `new`, edit with
@@ -260,7 +187,7 @@ class LogFilter:
         self.watch = bool(self.watch)
         _check_name(self.name)
         if not self.source_id.strip():
-            raise ValidationError("A log source is required")
+            raise ValidationError("A project is required")
         _check_limit(self.limit)
 
     @classmethod
@@ -367,31 +294,18 @@ class LogEntry:
     fields: dict = field(default_factory=dict)  # full raw provider record, for line formatting
 
 
-@dataclass(frozen=True)
-class SourceCheck:
-    """Whether a source can be read. `message` says why not, or, when it can,
-    what looks off (e.g. no entries lately: maybe the wrong project)."""
-
-    ok: bool
-    message: str = ""
-
-
 class LogFilterRepository(Repository[LogFilter]):
     """Saved filters, by id."""
 
 
-class LogSourceRepository(Repository[LogSource]):
-    """Log sources, by id."""
-
-
 class LogProvider(ABC):
-    """Reads log entries from one kind of backend (one per LogSourceKind)."""
+    """Reads log entries from one kind of backend (one per SourceKind)."""
 
     def is_available(self) -> bool:
         """Whether the backend is ready to serve queries (health check)."""
         return True
 
-    def check(self, source: LogSource) -> SourceCheck:
+    def check(self, source: Source) -> SourceCheck:
         """Whether this source can be read, by actually reading from it."""
         return SourceCheck(ok=True)
 
@@ -401,21 +315,21 @@ class LogProvider(ABC):
         backend's language: what a refined view saves as a new filter."""
 
     @abstractmethod
-    def query(self, source: LogSource, query: LogQuery) -> list[LogEntry]:
+    def query(self, source: Source, query: LogQuery) -> list[LogEntry]:
         """The newest `limit` entries: within the query's time range when it
         has one (else its freshness), of its bands when it names some."""
 
     @abstractmethod
-    def describe(self, source: LogSource, query: LogQuery) -> str:
+    def describe(self, source: Source, query: LogQuery) -> str:
         """Human-readable equivalent command, shown in the UI for copy/paste;
         like `console_url`, it reads the same time range and bands as `query`."""
 
     @abstractmethod
-    def count(self, source: LogSource, query: LogQuery, start: datetime, end: datetime, cap: int) -> LogCount:
+    def count(self, source: Source, query: LogQuery, start: datetime, end: datetime, cap: int) -> LogCount:
         """Entries per severity band with a timestamp in [start, end), the
         query's freshness ignored. A backend that has to read the entries
         stops after `cap` of them and flags the count as capped."""
 
-    def console_url(self, source: LogSource, query: LogQuery) -> str:
+    def console_url(self, source: Source, query: LogQuery) -> str:
         """The query in the backend's own web console; empty when there is none."""
         return ""

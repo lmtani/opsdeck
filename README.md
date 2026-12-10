@@ -60,6 +60,8 @@ gcloud auth application-default login
 
 **Shield**: the same credentials, with `roles/monitoring.viewer` on those projects as well (the tab reads Cloud Monitoring metrics; the Cloud Monitoring API must be enabled in the projects and in the quota project of the credentials). To say how each service lets requests in it also reads their configuration, which takes `roles/run.viewer` for Cloud Run, `roles/appengine.appViewer` for App Engine, `roles/cloudsql.viewer` for Cloud SQL `roles/compute.viewer` for the load balancers in front of them (where Cloud Armor policies are attached and Identity-Aware Proxy is usually switched on) and `roles/iam.securityReviewer` to list the Cloud Storage buckets and read who may read them (it reads permissions, no data). Who reads the files comes from the Cloud Storage Data Access audit log, which a project must turn on (Data Read for Cloud Storage) and which takes `roles/logging.privateLogViewer` to read; without them the rest of the tab works and those services show a `?` or say what could not be read.
 
+Add the projects with the **projects** button of the top bar: saving one reads a little from it and says, for Logs and for Shield, what can be read and which of these roles are missing.
+
 ## Docker Compose
 
 Runs the released image, `ghcr.io/lmtani/opsdeck` (amd64 and arm64), with its own MySQL.

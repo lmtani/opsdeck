@@ -7,7 +7,7 @@ import pytest
 
 from opsdeck.application.github import GithubFeedService
 from opsdeck.application.links import ImageService, LinkService
-from opsdeck.application.logs import LogFilterService, LogSourceService
+from opsdeck.application.logs import LogFilterService
 from opsdeck.application.sharing import (
     Bundle,
     ImportAction,
@@ -16,6 +16,7 @@ from opsdeck.application.sharing import (
     ItemType,
     SharingService,
 )
+from opsdeck.application.sources import SourceService
 from opsdeck.domain.errors import NotFoundError, ValidationError
 from tests.fakes import (
     FakeImageStore,
@@ -34,7 +35,7 @@ def make_deck():
     images = ImageService(FakeImageStore())
     return SimpleNamespace(
         links=LinkService(links),
-        sources=LogSourceService(sources, filters),
+        sources=SourceService(sources, filters),
         filters=LogFilterService(filters, sources),
         feeds=GithubFeedService(feeds),
         images=images,
@@ -214,7 +215,7 @@ def test_a_missing_source_is_created_once_under_a_free_name(deck):
         ]
     )
     checks = deck.sharing.check(bundle)
-    assert [check.detail for check in checks] == ["Prod · new log source"] * 2
+    assert [check.detail for check in checks] == ["Prod · new project"] * 2
     deck.sharing.import_bundle(bundle, [create(ItemType.FILTER, 0), create(ItemType.FILTER, 1)])
 
     created = [source for source in deck.sources.list_sources() if source.config == {"project": "proj-prod"}]
@@ -222,16 +223,34 @@ def test_a_missing_source_is_created_once_under_a_free_name(deck):
     assert {f.source_id for f in deck.filters.list_filters()} == {created[0].id}
 
 
+def test_a_filter_is_not_imported_onto_a_source_whose_logs_are_off(deck):
+    quiet = deck.sources.create_source("Quiet", "gcp", {"project": "proj-prod"}, off=["logs"])
+    bundle = Bundle(log_filters=[{"name": "errors", "source": source_item("Prod", "proj-prod")}])
+    [check] = deck.sharing.check(bundle)
+    assert check.status is ImportStatus.INVALID
+    assert check.error == "The logs of 'Quiet' are turned off: turn them on to import this filter"
+    with pytest.raises(ValidationError, match="logs of 'Quiet' are turned off"):
+        deck.sharing.import_bundle(bundle, [create(ItemType.FILTER)])
+    assert deck.filters.list_filters() == [] and len(deck.sources.list_sources()) == 1
+
+    # another source at the same place, with its logs on, takes the filter
+    reading = gcp(deck, "proj-prod", "Production")
+    [check] = deck.sharing.check(bundle)
+    assert (check.status, check.detail) == (ImportStatus.NEW, "Production")
+    deck.sharing.import_bundle(bundle, [create(ItemType.FILTER)])
+    assert deck.filters.list_filters()[0].source_id == reading != quiet.id
+
+
 @pytest.mark.parametrize(
     ("item", "error"),
     [
-        ({"name": "a"}, "The filter has no log source"),
-        ({"name": "a", "source": "proj"}, "The filter has no log source"),
+        ({"name": "a"}, "The filter has no project"),
+        ({"name": "a", "source": "proj"}, "The filter has no project"),
         (
             {"name": "a", "source": {"name": "x", "kind": "gcp"}},
-            "The filter's log source needs a name, a kind and a config",
+            "The filter's project needs a name, a kind and a config",
         ),
-        ({"name": "a", "source": source_item("x", "p", kind="aws")}, "Unknown kind of log source: 'aws'"),
+        ({"name": "a", "source": source_item("x", "p", kind="aws")}, "Unknown kind of project: 'aws'"),
     ],
 )
 def test_a_filter_with_a_bad_source_is_invalid(deck, item, error):

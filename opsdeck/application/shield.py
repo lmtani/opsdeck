@@ -13,8 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 from opsdeck.domain.common import utc_now
-from opsdeck.domain.errors import ExternalServiceError, NotFoundError, ValidationError
-from opsdeck.domain.logs import LogSource, LogSourceKind, LogSourceRepository
+from opsdeck.domain.errors import DomainError, ExternalServiceError, NotFoundError, ValidationError
 from opsdeck.domain.shield import (
     REQUEST_MEASURES,
     Door,
@@ -65,6 +64,7 @@ from opsdeck.domain.shield_rules import (
     signal_measure,
     trail,
 )
+from opsdeck.domain.sources import Feature, Source, SourceKind, SourceRepository
 
 KEPT_MAX = 256  # readings kept at most; the expired ones go when it is reached
 # Reads at most to meet a source's readers the first time: each one reads past
@@ -151,7 +151,7 @@ class BlockCommand:
 class SourceTrail:
     """What an address did in one source, or why that could not be read."""
 
-    source: LogSource
+    source: Source
     trail: AddressTrail | None = None
     commands: tuple[BlockCommand, ...] = ()
     problem: str = ""
@@ -181,7 +181,7 @@ def _request_measure(value: Measure | str | None) -> Measure | None:
 
 
 def _with_evidence(
-    provider: ShieldProvider, source: LogSource, frame: ShieldFrame, now: datetime, signal: Signal
+    provider: ShieldProvider, source: Source, frame: ShieldFrame, now: datetime, signal: Signal
 ) -> Signal:
     """The signal with the place where the provider's console shows what its
     surface logged over the stretch that stands out: what a defender opens
@@ -206,8 +206,8 @@ class ShieldService:
 
     def __init__(
         self,
-        providers: Mapping[LogSourceKind, ShieldProvider],
-        sources: LogSourceRepository,
+        providers: Mapping[SourceKind, ShieldProvider],
+        sources: SourceRepository,
         baselines: BaselineRepository,
         clock: Callable[[], datetime] = utc_now,
         min_interval: timedelta = timedelta(seconds=60),
@@ -362,7 +362,7 @@ class ShieldService:
         found = self._kept_or_read(("readers", source.id, chosen), read)
         return Readers(found, self._changes(source))
 
-    def _meet_readers(self, source: LogSource, provider: ShieldProvider, now: datetime) -> None:
+    def _meet_readers(self, source: Source, provider: ShieldProvider, now: datetime) -> None:
         """The first list of a source's readers: everyone who read over the
         last `readers_span`, each round reading past the ones already met."""
         start = now - self._readers_span
@@ -396,14 +396,14 @@ class ShieldService:
             self._baselines.delete(source.id, [key for key, item in accepted.items() if item is None])
         return self._changes(source)
 
-    def _observe(self, source: LogSource, seen: Sequence[Exposure], now: datetime) -> None:
+    def _observe(self, source: Source, seen: Sequence[Exposure], now: datetime) -> None:
         # one reading at a time: two windows of a source may be read at once
         with self._observing:
             found = observe(source.id, self._baselines.of_source(source.id), seen, now)
             self._baselines.save(found.saved)
             self._baselines.delete(source.id, found.deleted)
 
-    def _changes(self, source: LogSource) -> tuple[ExposureChange, ...]:
+    def _changes(self, source: Source) -> tuple[ExposureChange, ...]:
         return tuple(pending(self._baselines.of_source(source.id)))
 
     def direct(self, source_id: str, window: ShieldWindow | str) -> DirectDigest:
@@ -433,9 +433,14 @@ class ShieldService:
         if surface.role is SurfaceRole.DATABASE:
             raise ValidationError("A database logs no requests to look into")
         if surface.scope:
+            known = self._at(source, surface.scope)
             raise ValidationError(
                 f"'{surface.name}' lives in '{surface.scope}', which writes its own logs: "
-                "add it as a log source to look into its requests"
+                + (
+                    f"turn the shield on for '{known.name}' to look into its requests"
+                    if known is not None
+                    else "add it as a project to look into its requests"
+                )
             )
 
         def read(now: datetime) -> SurfaceReport:
@@ -452,9 +457,9 @@ class ShieldService:
         the refused never show. A source that cannot be read says why."""
         ip = client_address(address)
         chosen = shield_window(window)
-        sources = [source for source in self._sources.list_all() if source.kind in self._providers]
+        sources = self._watched()
 
-        def read(source: LogSource) -> SourceTrail:
+        def read(source: Source) -> SourceTrail:
             try:
                 return self._kept_or_read(
                     ("address", source.id, ip, chosen), lambda now: self._trail(source, ip, chosen, now)
@@ -467,7 +472,7 @@ class ShieldService:
         with ThreadPoolExecutor(max_workers=min(self._workers, len(sources))) as pool:
             return AddressReport(ip, chosen, tuple(pool.map(read, sources)))
 
-    def _trail(self, source: LogSource, address: str, window: ShieldWindow, now: datetime) -> SourceTrail:
+    def _trail(self, source: Source, address: str, window: ShieldWindow, now: datetime) -> SourceTrail:
         provider = self._providers[source.kind]
         start = now - window.span
         sample = provider.requests_from(source, address, start, now, self._address_limit)
@@ -481,15 +486,23 @@ class ShieldService:
     def standing(self) -> list[Standing]:
         """Every source over the last hour, for the badge and the notifications.
         A source that cannot be read says why instead of failing the others."""
-        everyone = self._sources.list_all()
-        self._baselines.keep_sources([source.id for source in everyone])
-        sources = [source for source in everyone if source.kind in self._providers]
+        # a source turned off keeps its baselines: turned on again, it is no news
+        self._baselines.keep_sources([source.id for source in self._sources.list_all()])
+        sources = self._watched()
         if not sources:
             return []
         with ThreadPoolExecutor(max_workers=min(self._workers, len(sources))) as pool:
-            return list(pool.map(self._standing, sources))
+            return [found for found in pool.map(self._standing, sources) if found is not None]
 
-    def _standing(self, source: LogSource) -> Standing:
+    def _standing(self, source: Source) -> Standing | None:
+        """None for a source removed or turned off while the round ran: it
+        is left out instead of failing the others."""
+        try:
+            return self._standing_of(source)
+        except DomainError:
+            return None
+
+    def _standing_of(self, source: Source) -> Standing:
         self.stores(source.id)  # whole lists, read whatever the traffic says
         with suppress(ExternalServiceError):  # a reading that fails says so in the tab
             self.readers(source.id, ShieldWindow.H1)
@@ -501,28 +514,50 @@ class ShieldService:
             self.doors(source.id, ShieldWindow.H1)
         return Standing(source.id, signals=overview.signals, exposure=self._openings(source))
 
-    def _openings(self, source: LogSource) -> tuple[ExposureChange, ...]:
+    def _openings(self, source: Source) -> tuple[ExposureChange, ...]:
         return tuple(item for item in self._changes(source) if item.level is not Level.INFO)
 
-    def _watched_elsewhere(self, source: LogSource) -> set[str]:
+    def _watched_elsewhere(self, source: Source) -> set[str]:
         """The places the other sources of this kind watch. A provider may
         report surfaces living outside the source's own place (`Surface.scope`);
         one that another source watches is shown there, where its logs are
         read too, instead of twice."""
         return {
             place
-            for other in self._sources.list_all()
+            for other in self._watched()
             if other.id != source.id and other.kind is source.kind
             for place in other.config.values()
         }
 
-    def _source(self, source_id: str) -> tuple[LogSource, ShieldProvider]:
+    def _at(self, source: Source, place: str) -> Source | None:
+        """Another source of this kind that is at `place`, read or not."""
+        return next(
+            (
+                other
+                for other in self._sources.list_all()
+                if other.id != source.id and other.kind is source.kind and place in other.config.values()
+            ),
+            None,
+        )
+
+    def _watched(self) -> list[Source]:
+        """The sources the shield reads: of a kind it has a provider for and
+        not turned off for it."""
+        return [
+            source
+            for source in self._sources.list_all()
+            if source.kind in self._providers and source.feeds(Feature.SHIELD)
+        ]
+
+    def _source(self, source_id: str) -> tuple[Source, ShieldProvider]:
         source = self._sources.get(source_id)
         if source is None:
-            raise NotFoundError(f"Log source '{source_id}' not found")
+            raise NotFoundError(f"Project '{source_id}' not found")
         provider = self._providers.get(source.kind)
         if provider is None:
-            raise ValidationError(f"The shield cannot read log sources of kind '{source.kind}'")
+            raise ValidationError(f"The shield cannot read projects of kind '{source.kind}'")
+        if not source.feeds(Feature.SHIELD):
+            raise ValidationError(f"The shield is turned off for '{source.name}'")
         return source, provider
 
     def _kept_or_read[T](

@@ -16,13 +16,13 @@ from opsdeck.application.logs import (
     LogFilterService,
     LogQueryService,
     LogResult,
-    LogSourceService,
     LogWatchService,
     WatchStatus,
 )
 from opsdeck.application.settings import SettingsService
 from opsdeck.application.sharing import ImportChoice, SharingService
 from opsdeck.application.shield import ShieldService
+from opsdeck.application.sources import SourceService
 from opsdeck.application.updates import UpdateService
 from opsdeck.domain.errors import ExternalServiceError, NotFoundError, ValidationError
 from opsdeck.domain.github import EventSubject, FeedSpec
@@ -37,7 +37,7 @@ class Services:
     def __init__(
         self,
         links: LinkService,
-        sources: LogSourceService,
+        sources: SourceService,
         filters: LogFilterService,
         logs: LogQueryService,
         watch: LogWatchService,
@@ -145,27 +145,29 @@ def create_app(services: Services, web_dir: Path, images_dir: Path) -> FastAPI:
     def delete_link(link_id: str):
         services.links.delete_link(link_id)
 
-    # ----- Log sources ---------------------------------------------------
+    # ----- Sources -------------------------------------------------------
 
-    @app.get("/api/log-sources", response_model=list[schemas.LogSourceOut])
+    @app.get("/api/sources", response_model=list[schemas.SourceOut])
     def list_sources():
-        return [schemas.LogSourceOut.model_validate(item) for item in services.sources.list_sources()]
+        return [schemas.SourceOut.model_validate(item) for item in services.sources.list_sources()]
 
-    @app.post("/api/log-sources/check", response_model=schemas.SourceCheckOut)
+    @app.post("/api/sources/check", response_model=schemas.SourceCheckOut)
     def check_source(body: schemas.SourceCheckIn):
-        return schemas.SourceCheckOut.model_validate(services.sources.check_source(body.kind, body.config))
+        """Whether each feature could read such a source, without saving it."""
+        report = services.sources.check_source(body.kind, body.config, body.off)
+        return schemas.SourceCheckOut.model_validate(report)
 
-    @app.post("/api/log-sources", response_model=schemas.LogSourceOut, status_code=201)
-    def create_source(body: schemas.LogSourceIn):
-        created = services.sources.create_source(body.name, body.kind, body.config)
-        return schemas.LogSourceOut.model_validate(created)
+    @app.post("/api/sources", response_model=schemas.SourceOut, status_code=201)
+    def create_source(body: schemas.SourceIn):
+        created = services.sources.create_source(body.name, body.kind, body.config, body.off)
+        return schemas.SourceOut.model_validate(created)
 
-    @app.put("/api/log-sources/{source_id}", response_model=schemas.LogSourceOut)
-    def update_source(source_id: str, body: schemas.LogSourceUpdate):
-        updated = services.sources.update_source(source_id, body.name, body.config)
-        return schemas.LogSourceOut.model_validate(updated)
+    @app.put("/api/sources/{source_id}", response_model=schemas.SourceOut)
+    def update_source(source_id: str, body: schemas.SourceUpdate):
+        updated = services.sources.update_source(source_id, body.name, body.config, body.off)
+        return schemas.SourceOut.model_validate(updated)
 
-    @app.delete("/api/log-sources/{source_id}", status_code=204)
+    @app.delete("/api/sources/{source_id}", status_code=204)
     def delete_source(source_id: str):
         services.sources.delete_source(source_id)
 

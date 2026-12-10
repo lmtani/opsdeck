@@ -1,4 +1,4 @@
-// Shield view: what faces the internet in each log source's project, drawn
+// Shield view: what faces the internet in each project (sources.js), drawn
 // outside-in (protection, gateways, services, databases), with what stands
 // out against the usual, the changes to access and defenses, who is being
 // refused and who reads the files of its buckets. The backend decides what a
@@ -11,6 +11,14 @@ import { createNotifier, notificationsBlocked, notificationsSupported } from "./
 import { createPoller } from "./poller.js";
 import { createAddressPanel } from "./shield-address.js";
 import { createShieldMap } from "./shield-map.js";
+import {
+  getSources,
+  openProjects,
+  openSourceModal,
+  setFeature,
+  sourceById,
+  sourcesFor,
+} from "./sources.js";
 import { setupTooltips, tooltipContent } from "./tooltip.js";
 import { escapeHtml, LOCALE, messageHtml, toast } from "./ui.js";
 
@@ -1295,9 +1303,21 @@ function behindHtml(traffic, state) {
   const { surface } = traffic;
   if (surface.role === "database") return "";
   if (surface.scope) {
+    // a project of the list that the Shield is off for: adding it again would only repeat it
+    const known = getSources().find((item) => Object.values(item.config).includes(surface.scope));
+    if (known) {
+      return (
+        '<div class="sh-behind is-idle"><p class="sh-note">Its requests are logged in ' +
+        `${escapeHtml(known.name)}, a project the Shield is off for. ` +
+        `<button type="button" class="sh-jump" data-act="shield-on" data-project="${escapeHtml(known.id)}">Turn it on</button>` +
+        " to see what is behind them.</p></div>"
+      );
+    }
     return (
       '<div class="sh-behind is-idle"><p class="sh-note">Its requests are logged in ' +
-      `${escapeHtml(surface.scope)}, which is not a log source here: add it under Logs to see what is behind them.</p></div>`
+      `${escapeHtml(surface.scope)}, which is not a project here. ` +
+      `<button type="button" class="sh-jump" data-act="add-project" data-place="${escapeHtml(surface.scope)}">Add it</button>` +
+      " to see what is behind them.</p></div>"
     );
   }
   const entry = state.behind?.get(surfaceKey(surface));
@@ -2502,6 +2522,17 @@ function renderBell() {
 
 function renderAll() {
   document.getElementById("shield-empty").hidden = sources.length > 0;
+  // projects there are, all of them with the Shield off: lead to the switch
+  const muted = sources.length === 0 && getSources().length > 0;
+  document.getElementById("shield-empty-title").textContent = muted
+    ? "The Shield is off for every project"
+    : "Nothing to watch yet";
+  document.getElementById("shield-empty-text").textContent = muted
+    ? "Turn Shield on for a project to watch what it exposes to the internet and who gets in."
+    : "The Shield watches what your projects expose to the internet and who gets in.";
+  document.getElementById("shield-empty-btn").textContent = muted
+    ? "Open projects"
+    : "Add a project";
   document.querySelector("#view-shield .view-actions").hidden = sources.length === 0;
   const container = document.getElementById("shield-projects");
   const wanted = new Set(sources.map((source) => source.id));
@@ -2965,6 +2996,15 @@ function onProjectsClick(event) {
   const source = sources.find((item) => item.id === section.dataset.source);
   if (!source) return;
   const act = event.target.closest("[data-act]")?.dataset.act;
+  if (act === "add-project") {
+    openSourceModal(null, { project: event.target.closest("[data-place]").dataset.place });
+    return;
+  }
+  if (act === "shield-on") {
+    const known = sourceById(event.target.closest("[data-project]").dataset.project);
+    if (known) setFeature(known, "shield", true); // the view follows `sources:change`
+    return;
+  }
   if (act === "fold") {
     const folded = new Set(stored(FOLDED_KEY, []));
     if (folded.has(source.id)) folded.delete(source.id);
@@ -3133,13 +3173,9 @@ async function toggleBell() {
   poller?.schedule();
 }
 
-async function loadSources() {
-  try {
-    sources = await api.listSources();
-  } catch (error) {
-    toast(`Could not load the log sources: ${error.message}`, "error");
-    return;
-  }
+// The projects the Shield watches, from the list sources.js keeps.
+function takeSources() {
+  sources = sourcesFor("shield");
   for (const id of [...projects.keys()]) {
     if (!sources.some((source) => source.id === id)) projects.delete(id);
   }
@@ -3208,7 +3244,8 @@ export async function initShield() {
   });
   document.getElementById("shield-trace-btn").addEventListener("click", () => addressPanel.open());
   document.getElementById("shield-empty-btn").addEventListener("click", () => {
-    document.querySelector('.tab[data-view="logs"]')?.click();
+    if (getSources().length) openProjects();
+    else openSourceModal();
   });
   const list = document.getElementById("shield-projects");
   list.addEventListener("click", onProjectsClick);
@@ -3234,10 +3271,13 @@ export async function initShield() {
     if (visible && mode === "map" && mapRoom() !== mapWidth) renderAll();
     if (visible && sources.length && Date.now() - lastRefresh > STALE_MS) refresh();
   });
-  // a source added, renamed or removed in the Logs tab
-  document.addEventListener("logs:sources", async () => {
-    await loadSources();
+  // a project added, renamed, removed or turned off for the Shield
+  document.addEventListener("sources:change", () => {
+    const before = sources.map((source) => `${source.id}|${source.config?.project}`).join();
+    takeSources();
+    if (sources.map((source) => `${source.id}|${source.config?.project}`).join() === before) return;
     if (visible) refresh();
+    if (polling) refreshStanding();
   });
   document.addEventListener("polling:change", (event) => {
     polling = event.detail;
@@ -3271,6 +3311,6 @@ export async function initShield() {
   } catch {
     /* settings unavailable: stay live, at the default pace */
   }
-  await loadSources();
+  takeSources();
   if (polling) refreshStanding();
 }

@@ -7,6 +7,7 @@ import { initLinks } from "./links.js";
 import { initLogs } from "./logs.js";
 import { initShare } from "./share.js";
 import { initShield } from "./shield.js";
+import { initSources, setProjectsHealth } from "./sources.js";
 import { initTheme } from "./theme.js";
 import { LOCALE, setupConfirmModal, setupModalDismissal, toast } from "./ui.js";
 import { initUpdate } from "./update.js";
@@ -92,12 +93,10 @@ function showStatus(id, ok, title) {
 async function checkHealth() {
   try {
     const health = await api.health();
-    // null: no log source yet, so there is nothing to report
-    document.getElementById("logs-status").hidden = health.logs === null;
-    showStatus(
-      "logs-status",
+    // null: no project yet, so there is nothing to report
+    setProjectsHealth(
       health.logs,
-      health.logs ? "Log sources can be queried" : "Some log source cannot be queried"
+      health.logs === false ? "The credentials that read the projects are missing" : ""
     );
     showStatus(
       "github-status",
@@ -106,7 +105,7 @@ async function checkHealth() {
     );
     setGithubAvailability(health.github);
   } catch {
-    showStatus("logs-status", false, "Backend unavailable");
+    setProjectsHealth(false, "Backend unavailable");
     showStatus("github-status", false, "Backend unavailable");
   }
 }
@@ -130,9 +129,14 @@ async function start() {
   const announceTab = setupTabs();
   setupClock();
   checkHealth();
-  document.addEventListener("logs:sources", checkHealth);
+  document.addEventListener("sources:change", checkHealth);
 
   await initTheme();
+  try {
+    await initSources(); // the projects first: Logs and Shield read them
+  } catch (error) {
+    toast(`Could not load the projects: ${error.message}`, "error");
+  }
   try {
     await Promise.all([initLinks(), initLogs(), initGithub(), initShield()]);
   } catch (error) {

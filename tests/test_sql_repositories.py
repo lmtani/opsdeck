@@ -16,17 +16,18 @@ from sqlalchemy.engine import make_url
 
 from opsdeck.domain.github import EventKind, GithubFeed
 from opsdeck.domain.links import Link
-from opsdeck.domain.logs import Freshness, LogFilter, LogSource
+from opsdeck.domain.logs import Freshness, LogFilter
 from opsdeck.domain.settings import AppSettings
 from opsdeck.domain.shield import Surface, SurfaceRole
 from opsdeck.domain.shield_exposure import Baseline, Entrance
+from opsdeck.domain.sources import Feature, Source
 from opsdeck.infrastructure.persistence.sql import (
     SqlBaselineRepository,
     SqlGithubFeedRepository,
     SqlLinkRepository,
     SqlLogFilterRepository,
-    SqlLogSourceRepository,
     SqlSettingsRepository,
+    SqlSourceRepository,
     create_database_engine,
     run_migrations,
 )
@@ -35,7 +36,7 @@ from opsdeck.infrastructure.persistence.sql.tables import metadata
 from tests.fakes import ts
 
 MYSQL_URL = os.environ.get("OPSDECK_TEST_MYSQL_URL", "")
-LEGACY = {"links", "log_sources", "log_filters", "github_feeds", "settings"}
+LEGACY = {"links", "sources", "log_filters", "github_feeds", "settings"}
 
 
 def _drop_mysql_database(url: str) -> None:
@@ -56,7 +57,7 @@ def engine(request, tmp_path):
     else:
         url = f"sqlite:///{tmp_path / 'nested' / 'opsdeck.db'}"
     engine = create_database_engine(url)
-    assert run_migrations(engine) == ["0001", "0002", "0003"]
+    assert run_migrations(engine) == ["0001", "0002", "0003", "0004"]
     yield engine
     engine.dispose()
     if request.param == "mysql":
@@ -67,7 +68,7 @@ def test_migrations_build_exactly_the_declared_schema(engine):
     assert run_migrations(engine) == []  # nothing pending the second time
     with engine.connect() as connection:
         assert compare_metadata(MigrationContext.configure(connection), metadata) == []
-        assert MigrationContext.configure(connection).get_current_revision() == "0003"
+        assert MigrationContext.configure(connection).get_current_revision() == "0004"
 
 
 def test_a_database_of_the_plain_sql_migrations_is_adopted(tmp_path):
@@ -77,6 +78,13 @@ def test_a_database_of_the_plain_sql_migrations_is_adopted(tmp_path):
     # the tables those migrations built; the later ones are for the migrations to add
     metadata.create_all(engine, tables=[table for table in metadata.sorted_tables if table.name in LEGACY])
     with engine.begin() as connection:
+        # the sources were the logs' own table, feeding every feature
+        connection.execute(text("ALTER TABLE sources DROP COLUMN features_off"))
+        connection.execute(text("ALTER TABLE sources RENAME TO log_sources"))
+        connection.execute(
+            text("INSERT INTO log_sources (id, name, kind, config) VALUES (:id, 'prod', 'gcp', :config)"),
+            {"id": "s" * 32, "config": '{"project": "p"}'},
+        )
         # the baseline links table still had the command card columns
         connection.execute(text("ALTER TABLE links ADD COLUMN kind VARCHAR(16) NOT NULL DEFAULT 'url'"))
         connection.execute(text("ALTER TABLE links ADD COLUMN command VARCHAR(1024) NOT NULL DEFAULT ''"))
@@ -90,8 +98,9 @@ def test_a_database_of_the_plain_sql_migrations_is_adopted(tmp_path):
             {"id": "k" * 32},
         )
 
-    assert run_migrations(engine) == ["0002", "0003"]
+    assert run_migrations(engine) == ["0002", "0003", "0004"]
     assert [link.title for link in SqlLinkRepository(engine).list_all()] == ["kept"]
+    assert [(source.name, source.off) for source in SqlSourceRepository(engine).list_all()] == [("prod", [])]
     assert "schema_migrations" not in inspect(engine).get_table_names()
 
 
@@ -109,7 +118,7 @@ def test_command_cards_are_deleted_with_their_columns(tmp_path, caplog):
                 {"id": id_ * 32, "title": title, "kind": kind},
             )
     with caplog.at_level("WARNING", logger="opsdeck.migrations"):
-        assert run_migrations(engine) == ["0002", "0003"]
+        assert run_migrations(engine) == ["0002", "0003", "0004"]
     assert "IGV" in caplog.text
     assert [link.title for link in SqlLinkRepository(engine).list_all()] == ["Console"]
     assert {"kind", "command"}.isdisjoint(c["name"] for c in inspect(engine).get_columns("links"))
@@ -144,8 +153,14 @@ def test_links_save_updates_in_place_and_delete_reports_a_hit(engine):
 
 
 def test_filters_and_sources_roundtrip(engine):
-    sources, filters = SqlLogSourceRepository(engine), SqlLogFilterRepository(engine)
-    source = LogSource.new(name="Prod", kind="gcp", config={"project": "proj-é"})
+    sources, filters = SqlSourceRepository(engine), SqlLogFilterRepository(engine)
+    source = Source.new(name="Prod", kind="gcp", config={"project": "proj-é"})
+    sources.save(source)
+    assert sources.get(source.id) == source and source.off == []
+    source.update("Prod", source.config, off=["shield", "logs"])
+    sources.save(source)
+    assert sources.get(source.id).off == [Feature.LOGS, Feature.SHIELD]
+    source.update("Prod", source.config, off=[])
     sources.save(source)
     assert sources.get(source.id) == source
 

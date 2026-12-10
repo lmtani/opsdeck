@@ -8,9 +8,9 @@ concrete implementations — and the only place that reads the environment
   directory by default, MySQL with DASHBOARD_DB_URL or DASHBOARD_DB_HOST.
   The data directory (that file and the uploaded images) is the user's data
   directory, or OPSDECK_DATA_DIR.
-- logs: one provider per kind of log source; GCP sources read Cloud Logging
+- logs: one provider per kind of source; GCP sources read Cloud Logging
   through its API client with Application Default Credentials.
-- shield: one provider per kind of log source; GCP sources read Cloud
+- shield: one provider per kind of source; GCP sources read Cloud
   Monitoring over REST with the same credentials, and their logs through the
   log provider.
 - github: REST/GraphQL API with GITHUB_TOKEN or, locally, the
@@ -32,19 +32,21 @@ from opsdeck.application.backup import BackupService
 from opsdeck.application.deploys import DeployService
 from opsdeck.application.github import GithubActivityService, GithubFeedService
 from opsdeck.application.links import ImageService, LinkService
-from opsdeck.application.logs import LogFilterService, LogQueryService, LogSourceService, LogWatchService
+from opsdeck.application.logs import LogFilterService, LogQueryService, LogWatchService
 from opsdeck.application.settings import SettingsService
 from opsdeck.application.sharing import SharingService
 from opsdeck.application.shield import ShieldService
+from opsdeck.application.sources import SourceService
 from opsdeck.application.updates import UpdateService
 from opsdeck.config import Settings
 from opsdeck.domain.deploys import DeployFeed
 from opsdeck.domain.github import GithubFeedRepository
 from opsdeck.domain.links import LinkRepository
-from opsdeck.domain.logs import LogFilterRepository, LogProvider, LogSourceKind, LogSourceRepository
+from opsdeck.domain.logs import LogFilterRepository, LogProvider
 from opsdeck.domain.settings import SettingsRepository
 from opsdeck.domain.shield import ShieldProvider
 from opsdeck.domain.shield_exposure import BaselineRepository
+from opsdeck.domain.sources import Feature, SourceKind, SourceRepository
 from opsdeck.infrastructure.github import GithubApiProvider, GithubReleaseFeed, resolve_github_token
 from opsdeck.infrastructure.host import LocalImageStore
 from opsdeck.infrastructure.logs.gcp import CloudLoggingApiProvider
@@ -53,8 +55,8 @@ from opsdeck.infrastructure.persistence.sql import (
     SqlGithubFeedRepository,
     SqlLinkRepository,
     SqlLogFilterRepository,
-    SqlLogSourceRepository,
     SqlSettingsRepository,
+    SqlSourceRepository,
     create_database_engine,
     run_migrations,
 )
@@ -99,7 +101,7 @@ def adopt_legacy_data(target: Path, legacy: Path = _LEGACY_DATA_DIR) -> bool:
 class _Repositories:
     links: LinkRepository
     filters: LogFilterRepository
-    sources: LogSourceRepository
+    sources: SourceRepository
     settings: SettingsRepository
     feeds: GithubFeedRepository
     baselines: BaselineRepository
@@ -115,16 +117,16 @@ def _build_repositories(data_dir: Path, settings: Settings) -> _Repositories:
     return _Repositories(
         links=SqlLinkRepository(engine),
         filters=SqlLogFilterRepository(engine),
-        sources=SqlLogSourceRepository(engine),
+        sources=SqlSourceRepository(engine),
         settings=SqlSettingsRepository(engine),
         feeds=SqlGithubFeedRepository(engine),
         baselines=SqlBaselineRepository(engine),
     )
 
 
-def _build_log_providers(settings: Settings) -> dict[LogSourceKind, CloudLoggingApiProvider]:
+def _build_log_providers(settings: Settings) -> dict[SourceKind, CloudLoggingApiProvider]:
     """One provider per kind; the GCP one is also the kind's DeployFeed."""
-    return {LogSourceKind.GCP: CloudLoggingApiProvider(credentials_file=settings.gcp_credentials_file)}
+    return {SourceKind.GCP: CloudLoggingApiProvider(credentials_file=settings.gcp_credentials_file)}
 
 
 def prepare_data_dir(settings: Settings) -> Path:
@@ -143,17 +145,19 @@ def build_services(data_dir: Path, settings: Settings) -> Services:
     github_provider = GithubApiProvider(token_source=lambda: resolve_github_token(settings.github_token))
     images = ImageService(LocalImageStore(data_dir / "images"))
     log_providers = _build_log_providers(settings)
-    providers: dict[LogSourceKind, LogProvider] = dict(log_providers)
-    deploy_feeds: dict[LogSourceKind, DeployFeed] = dict(log_providers)
+    providers: dict[SourceKind, LogProvider] = dict(log_providers)
+    deploy_feeds: dict[SourceKind, DeployFeed] = dict(log_providers)
     # the shield of GCP sources reads their logs through the same provider
-    shields: dict[LogSourceKind, ShieldProvider] = {
-        LogSourceKind.GCP: GcpShieldProvider(
-            MonitoringClient(), log_providers[LogSourceKind.GCP].read_entries, admin=ServiceAdminClient()
+    shields: dict[SourceKind, ShieldProvider] = {
+        SourceKind.GCP: GcpShieldProvider(
+            MonitoringClient(), log_providers[SourceKind.GCP].read_entries, admin=ServiceAdminClient()
         )
     }
     return Services(
         links=LinkService(repositories.links),
-        sources=LogSourceService(repositories.sources, repositories.filters, providers),
+        sources=SourceService(
+            repositories.sources, repositories.filters, {Feature.LOGS: providers, Feature.SHIELD: shields}
+        ),
         filters=LogFilterService(repositories.filters, repositories.sources),
         logs=LogQueryService(providers, repositories.sources, repositories.filters, deploy_feeds),
         watch=LogWatchService(providers, repositories.sources, repositories.filters),

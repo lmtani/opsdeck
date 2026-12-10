@@ -2,7 +2,7 @@
 over its results so an error that starts right after a deploy stands out.
 
 A DeployTarget names a deployable thing (a Cloud Run service or job, an App
-Engine service); the DeployFeed of a log source's kind says which targets a
+Engine service); the DeployFeed of a source's kind says which targets a
 query's entries came from and which deploys those targets had in a window.
 """
 
@@ -13,7 +13,8 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 
 from opsdeck.domain.errors import ValidationError
-from opsdeck.domain.logs import LogEntry, LogSource
+from opsdeck.domain.logs import LogEntry
+from opsdeck.domain.sources import Source
 
 MAX_TARGETS = 20
 MAX_SPAN = timedelta(days=8)  # the longest window a filter shows is 7 days
@@ -132,12 +133,12 @@ def merge_promotions(deploys: Sequence[Deploy]) -> list[Deploy]:
 
 
 class DeployFeed(ABC):
-    """The deploys of one kind of log source (one per LogSourceKind)."""
+    """The deploys of one kind of source (one per SourceKind)."""
 
     @abstractmethod
     def targets(self, entries: Sequence[LogEntry]) -> list[DeployTarget]:
         """The deployable things these entries came from, without repeats."""
 
     @abstractmethod
-    def deploys(self, source: LogSource, window: DeployWindow) -> list[Deploy]:
+    def deploys(self, source: Source, window: DeployWindow) -> list[Deploy]:
         """The deploys of the window's targets that finished inside it, newest first."""

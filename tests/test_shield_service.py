@@ -1,13 +1,13 @@
 """ShieldService over a fake provider: frames, the kept readings that bound
 the load on the backends, and one source's failure not hiding the others."""
 
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 
 from opsdeck.application.shield import ShieldService
 from opsdeck.domain.errors import NotFoundError, ShieldError, ValidationError
-from opsdeck.domain.logs import LogSourceKind
 from opsdeck.domain.shield import (
     Access,
     DataRead,
@@ -28,6 +28,7 @@ from opsdeck.domain.shield import (
     SurfaceRole,
     Verdict,
 )
+from opsdeck.domain.sources import Feature, SourceKind
 from tests.fakes import (
     FakeShieldProvider,
     InMemoryBaselineRepository,
@@ -56,7 +57,7 @@ class Clock:
 def world():
     provider, clock = FakeShieldProvider(), Clock()
     service = ShieldService(
-        {LogSourceKind.GCP: provider},
+        {SourceKind.GCP: provider},
         InMemorySourceRepository([SOURCE, OTHER]),
         InMemoryBaselineRepository(),
         clock=clock,
@@ -279,7 +280,7 @@ def test_only_surfaces_that_log_requests_here_can_be_looked_into(world):
     api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
     with pytest.raises(ValidationError, match="logs no requests"):
         service.behind("s1", database, None, "6h")
-    with pytest.raises(ValidationError, match="lives in 'proj-z'"):
+    with pytest.raises(ValidationError, match=r"lives in 'proj-z'.*add it as a project"):
         service.behind("s1", elsewhere, None, "6h")
     for measure in ("connections", "refused", "nonsense"):
         with pytest.raises(ValidationError, match="must be one of ok, client_error"):
@@ -543,6 +544,50 @@ def test_a_kind_without_a_shield_is_refused_and_left_out_of_standing():
     assert service.standing() == []
 
 
+def test_a_source_turned_off_for_the_shield_is_left_out():
+    provider = FakeShieldProvider()
+    quiet = gcp_source("proj-quiet", id_="s3")
+    quiet.off = [Feature.SHIELD]
+    service = ShieldService(
+        {SourceKind.GCP: provider}, InMemorySourceRepository([SOURCE, quiet]), InMemoryBaselineRepository()
+    )
+    assert [item.source_id for item in service.standing()] == ["s1"]
+    assert [trail.source.id for trail in service.address("9.9.9.9", "1h").sources] == ["s1"]
+    with pytest.raises(ValidationError, match="turned off for 'proj-quiet'"):
+        service.overview("s3", "1h")
+    # a surface living in its place is shown here, since nobody else watches it
+    provider.surfaces = [traffic_of(ok=[100], scope="proj-quiet")]
+    assert len(service.overview("s1", "6h").surfaces) == 1
+
+
+def test_a_source_turned_off_or_removed_during_a_round_is_left_out_of_standing():
+    class Changing(InMemorySourceRepository):
+        """Lists the sources as the round found them and answers each as it is by now."""
+
+        def get(self, source_id):
+            found = super().get(source_id)
+            if source_id == "s3":
+                return replace(found, off=[Feature.SHIELD])
+            return None if source_id == "s4" else found
+
+    sources = Changing([SOURCE, gcp_source("proj-quiet", id_="s3"), gcp_source("proj-gone", id_="s4")])
+    service = ShieldService({SourceKind.GCP: FakeShieldProvider()}, sources, InMemoryBaselineRepository())
+    assert [item.source_id for item in service.standing()] == ["s1"]
+
+
+def test_a_surface_living_in_a_source_the_shield_is_off_for_says_to_turn_it_on():
+    quiet = gcp_source("proj-quiet", name="Quiet", id_="s3")
+    quiet.off = [Feature.SHIELD]
+    service = ShieldService(
+        {SourceKind.GCP: FakeShieldProvider()},
+        InMemorySourceRepository([SOURCE, quiet]),
+        InMemoryBaselineRepository(),
+    )
+    elsewhere = Surface(SurfaceRole.SERVICE, "cloud_run", "api", "proj-quiet")
+    with pytest.raises(ValidationError, match="turn the shield on for 'Quiet'"):
+        service.behind("s1", elsewhere, None, "6h")
+
+
 def data_read(reader, ago, kind=ReaderKind.PERSON, answered=True, key="", item="runs/a.txt"):
     at = ts("2026-10-31T12:00:30Z") - ago
     return DataRead(at, "raw", reader, kind, answered, key=key, item=item, id=f"{reader}-{at.isoformat()}")
@@ -551,7 +596,7 @@ def data_read(reader, ago, kind=ReaderKind.PERSON, answered=True, key="", item="
 def test_the_first_readers_are_met_over_the_last_week_and_a_new_one_is_a_watch():
     provider, clock = FakeShieldProvider(), Clock()
     service = ShieldService(
-        {LogSourceKind.GCP: provider},
+        {SourceKind.GCP: provider},
         InMemorySourceRepository([SOURCE]),
         InMemoryBaselineRepository(),
         clock=clock,

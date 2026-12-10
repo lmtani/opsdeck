@@ -28,7 +28,7 @@ from opsdeck.domain.github import (
     ReviewState,
     SubjectType,
 )
-from opsdeck.domain.logs import Freshness, LogSourceKind, Refinement, SeverityBand, TimeRange
+from opsdeck.domain.logs import Freshness, Refinement, SeverityBand, TimeRange
 from opsdeck.domain.settings import EVERY_CHOICES
 from opsdeck.domain.shield import (
     Access,
@@ -47,6 +47,7 @@ from opsdeck.domain.shield import (
 )
 from opsdeck.domain.shield_exposure import EntranceKind, Shift
 from opsdeck.domain.shield_rules import AddressTrail, Pattern
+from opsdeck.domain.sources import Feature, SourceKind
 
 
 class LinkIn(BaseModel):
@@ -70,28 +71,42 @@ class ReorderIn(BaseModel):
     ids: list[str]
 
 
-class LogSourceUpdate(BaseModel):
+class SourceUpdate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     config: dict[str, str] = Field(default_factory=dict)  # per kind; gcp: {"project": ...}
+    off: list[Feature] | None = None  # the features that leave it out; None keeps them
 
 
-class LogSourceIn(LogSourceUpdate):
-    kind: LogSourceKind = LogSourceKind.GCP
+class SourceIn(SourceUpdate):
+    kind: SourceKind = SourceKind.GCP
+    off: list[Feature] = Field(default_factory=list)
 
 
 class SourceCheckIn(BaseModel):
-    kind: LogSourceKind = LogSourceKind.GCP
+    kind: SourceKind = SourceKind.GCP
     config: dict[str, str] = Field(default_factory=dict)
+    off: list[Feature] = Field(default_factory=list)  # features not to ask
+
+
+class FeatureCheckOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    feature: Feature
+    ok: bool
+    message: str = ""  # why not, or what looks off when it can be read
+    notes: list[str] = []  # the parts of it that could not be read, and what to grant
 
 
 class SourceCheckOut(BaseModel):
+    """Whether a source can be read, one answer per feature that reads it."""
+
     model_config = ConfigDict(from_attributes=True)
 
     ok: bool
-    message: str = ""  # why not, or what looks off when it can be read
+    checks: list[FeatureCheckOut]
 
 
-class LogSourceOut(LogSourceIn):
+class SourceOut(SourceIn):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
@@ -287,7 +302,7 @@ class ImageOut(BaseModel):
 
 class HealthOut(BaseModel):
     status: str = "ok"
-    logs: bool | None  # every kind of log source in use can be queried; None without sources
+    logs: bool | None  # every kind of source in use can be queried; None without sources
     github: bool = False  # GitHub credentials are configured
 
 
@@ -608,7 +623,7 @@ class BackupSummaryOut(BaseModel):
 
     created_at: datetime | None
     links: int
-    log_sources: int
+    sources: int
     log_filters: int
     github_feeds: int
     images: int

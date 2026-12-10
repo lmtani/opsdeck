@@ -13,9 +13,10 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from opsdeck.domain.github import GithubFeed, GithubFeedRepository
 from opsdeck.domain.links import Link, LinkRepository
-from opsdeck.domain.logs import LogFilter, LogFilterRepository, LogSource, LogSourceRepository
+from opsdeck.domain.logs import LogFilter, LogFilterRepository
 from opsdeck.domain.settings import AppSettings, SettingsRepository
 from opsdeck.domain.shield_exposure import Baseline, BaselineRepository
+from opsdeck.domain.sources import Source, SourceRepository
 from opsdeck.infrastructure.persistence.rows import (
     baseline_to_row,
     feed_to_row,
@@ -98,25 +99,27 @@ class SqlLogFilterRepository(_TableRepository[LogFilter], LogFilterRepository):
         super().__init__(engine, tables.log_filters, filter_to_row, row_to_filter)
 
 
-def _source_to_sql(source: LogSource) -> dict:
+def _split(text: str | None) -> list[str]:
+    return [item for item in (text or "").split(",") if item]
+
+
+def _source_to_sql(source: Source) -> dict:
     row = source_to_row(source)
     row["config"] = json.dumps(row["config"], ensure_ascii=False, sort_keys=True)
+    row["features_off"] = ",".join(row["features_off"])
     return row
 
 
-def _source_from_sql(row: dict) -> LogSource:
-    return row_to_source({**row, "config": json.loads(row["config"] or "{}")})
+def _source_from_sql(row: dict) -> Source:
+    config = json.loads(row["config"] or "{}")
+    return row_to_source({**row, "config": config, "features_off": _split(row["features_off"])})
 
 
-class SqlLogSourceRepository(_TableRepository[LogSource], LogSourceRepository):
-    """config is a JSON object in a text column."""
+class SqlSourceRepository(_TableRepository[Source], SourceRepository):
+    """config is a JSON object in a text column, features_off comma-separated text."""
 
     def __init__(self, engine: Engine):
-        super().__init__(engine, tables.log_sources, _source_to_sql, _source_from_sql)
-
-
-def _split(text: str | None) -> list[str]:
-    return [item for item in (text or "").split(",") if item]
+        super().__init__(engine, tables.sources, _source_to_sql, _source_from_sql)
 
 
 def _feed_to_sql(feed: GithubFeed) -> dict:

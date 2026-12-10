@@ -28,6 +28,7 @@ from opsdeck.domain.shield import (
     Surface,
     SurfaceRole,
 )
+from opsdeck.domain.sources import SourceCheck
 from opsdeck.infrastructure.shield.gcp.changes import changes_filter, parse_changes
 from opsdeck.infrastructure.shield.gcp.doors import (
     ServiceAdminClient,
@@ -1694,3 +1695,55 @@ def test_reads_that_cannot_be_read_are_a_problem_that_says_what_to_grant():
     assert sample.log.logged is None and "roles/iam.securityReviewer" in sample.log.detail
     without_admin = GcpShieldProvider(FakeMetrics({}), lambda *_: [])
     assert without_admin.reads(SOURCE, END - timedelta(hours=1), END, 10).log.logged is None
+
+
+# ----- whether a source can be read ----------------------------------------------------
+
+
+class RefusingMetrics(FakeMetrics):
+    def time_series(self, *args, **kwargs):
+        raise ShieldError("No permission to read the metrics of project 'proj-x'.")
+
+
+def test_a_check_fails_without_the_metrics_and_notes_what_else_cannot_be_read():
+    asked = []
+
+    def handler(request):
+        asked.append(request.url.host + request.url.path)
+        if "run.googleapis.com" in request.url.host or request.url.path.startswith("/storage/"):
+            return httpx.Response(403, json={"error": {"message": "denied"}})
+        if "sqladmin" in request.url.host:  # nothing there: an API that is off hides nothing
+            return httpx.Response(403, json={"error": {"message": "Cloud SQL Admin API has not been used"}})
+        if "appengine" in request.url.host:
+            return httpx.Response(404, json={"error": {"message": "no app"}})
+        return httpx.Response(200, json={})
+
+    def read_entries(source, filter_, limit):
+        raise LogProviderError("No permission to read the logs of project 'proj-x'.")
+
+    metrics = FakeMetrics({})
+    found = GcpShieldProvider(metrics, read_entries, admin=admin(handler)).check(SOURCE)
+
+    assert found.ok and found.message == ""
+    assert found.notes == (
+        "The Cloud Run services cannot be read: grant roles/run.viewer",
+        "The Cloud Storage buckets cannot be read: grant roles/iam.securityReviewer",
+        "Who reads the buckets cannot be read: grant roles/logging.privateLogViewer",
+    )
+    assert len(metrics.calls) == 1 and len(asked) == 6  # one small read each
+    # everything readable, with or without the admin APIs: nothing to note
+    assert GcpShieldProvider(FakeMetrics({}), lambda *_: []).check(SOURCE) == SourceCheck(ok=True)
+
+    refused = GcpShieldProvider(RefusingMetrics({}), lambda *_: [], admin=admin(handler))
+    asked.clear()
+    assert refused.check(SOURCE) == SourceCheck(
+        ok=False, message="No permission to read the metrics of project 'proj-x'."
+    )
+    assert asked == []  # nothing else is read once the metrics are refused
+
+
+def test_a_check_refuses_what_is_not_a_project_id_before_any_read():
+    metrics = FakeMetrics({})
+    found = GcpShieldProvider(metrics, lambda *_: []).check(gcp_source("My Project"))
+    assert not found.ok and "not a Google Cloud project ID" in found.message
+    assert metrics.calls == []

@@ -13,14 +13,13 @@ from opsdeck.domain.logs import (
     LogCount,
     LogFilter,
     LogQuery,
-    LogSource,
-    LogSourceKind,
     Refinement,
     SeverityBand,
     TimeRange,
     severity_band,
 )
 from opsdeck.domain.settings import EVERY_CHOICES, AppSettings
+from opsdeck.domain.sources import Feature, Source, SourceKind
 from tests.fakes import ts
 
 # ----- links -----------------------------------------------------------------
@@ -113,24 +112,40 @@ def test_refinement_needs_a_field_and_a_scalar_value(path, value):
         Refinement(path=path, value=value)
 
 
-def test_log_source_invariants():
-    source = LogSource.new(name=" Prod ", kind="gcp", config={"project": " p ", "extra": "dropped"})
-    assert (source.name, source.kind, source.config) == ("Prod", LogSourceKind.GCP, {"project": "p"})
+def test_source_invariants():
+    source = Source.new(name=" Prod ", kind="gcp", config={"project": " p ", "extra": "dropped"})
+    assert (source.name, source.kind, source.config) == ("Prod", SourceKind.GCP, {"project": "p"})
     assert source.same_place("gcp", {"project": "p "}) and not source.same_place("gcp", {"project": "q"})
     assert not source.same_place("splunk", {"project": "p"})
 
     with pytest.raises(ValidationError, match="Unknown setting"):
-        LogSource(id="x", name="n", kind=LogSourceKind.GCP, config={"project": "p", "zone": "z"})
+        Source(id="x", name="n", kind=SourceKind.GCP, config={"project": "p", "zone": "z"})
     with pytest.raises(ValidationError, match="Project is required"):
-        LogSource.new(name="n", kind="gcp", config={"project": 42})
+        Source.new(name="n", kind="gcp", config={"project": 42})
     with pytest.raises(ValidationError, match="Unknown kind"):
-        LogSource.new(name="n", kind="aws", config={})
+        Source.new(name="n", kind="aws", config={})
 
     source.update(name=" Production ", config={"project": "p2"})
-    assert (source.name, source.config, source.kind) == ("Production", {"project": "p2"}, LogSourceKind.GCP)
+    assert (source.name, source.config, source.kind) == ("Production", {"project": "p2"}, SourceKind.GCP)
     with pytest.raises(ValidationError):
         source.update(name=" ", config={"project": "p3"})
     assert (source.name, source.config) == ("Production", {"project": "p2"})
+
+
+def test_a_source_feeds_every_feature_it_is_not_turned_off_for():
+    source = Source.new(name="Prod", kind="gcp", config={"project": "p"})
+    assert source.off == [] and all(source.feeds(feature) for feature in Feature)
+    source.update(name="Prod", config={"project": "p"}, off=["shield", Feature.SHIELD])
+    assert source.off == [Feature.SHIELD] and source.feeds(Feature.LOGS)
+    assert not source.feeds(Feature.SHIELD)
+    source.update(name="Prod", config={"project": "p"})  # not named: kept
+    assert source.off == [Feature.SHIELD]
+    for wrong in (["pubsub"], "shield"):
+        with pytest.raises(ValidationError):
+            source.update(name="Prod", config={"project": "p"}, off=wrong)
+        with pytest.raises(ValidationError):
+            Source(id="x", name="n", kind=SourceKind.GCP, config={"project": "p"}, off=wrong)
+    assert source.off == [Feature.SHIELD]
 
 
 # ----- github ----------------------------------------------------------------

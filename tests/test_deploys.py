@@ -18,7 +18,8 @@ from opsdeck.domain.deploys import (
     merge_promotions,
 )
 from opsdeck.domain.errors import NotFoundError, ValidationError
-from opsdeck.domain.logs import LogEntry, LogSource, LogSourceKind
+from opsdeck.domain.logs import LogEntry
+from opsdeck.domain.sources import Source, SourceKind
 from opsdeck.infrastructure.logs.gcp.deploys import deploy_targets, deploys_filter, parse_deploys
 from tests.fakes import FakeDeployFeed, InMemorySourceRepository, ts
 
@@ -250,11 +251,11 @@ def test_the_filter_reads_the_audit_log_of_each_platform():
 
 def test_the_service_reads_the_feed_of_the_source_kind():
     sources = InMemorySourceRepository()
-    source = LogSource.new("prod", LogSourceKind.GCP, {"project": "proj"})
+    source = Source.new("prod", SourceKind.GCP, {"project": "proj"})
     sources.save(source)
     deploy = Deploy(API, ts("2026-10-30T12:00:00Z"), DeployKind.DEPLOY)
     feed = FakeDeployFeed([deploy])
-    service = DeployService({LogSourceKind.GCP: feed}, sources)
+    service = DeployService({SourceKind.GCP: feed}, sources)
     start = ts("2026-10-30T00:00:00Z")
     assert service.deploys(source.id, [API, API], start, start + timedelta(days=1)) == [deploy]
     assert feed.windows[0].targets == (API,)

@@ -12,6 +12,10 @@ export const eyeIcon = (size = 13) =>
       '<circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/>'
   );
 
+// Checking what can be read of a project.
+export const pulseIcon = (size = 13) =>
+  svg(size, '<path d="M2.5 12h4.5l2.5-6.5 5 13 2.5-6.5h4.5"/>');
+
 export const bellIcon = (size = 13) =>
   svg(
     size,
