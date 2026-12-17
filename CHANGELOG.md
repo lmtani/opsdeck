@@ -2,6 +2,36 @@
 
 Every release of OpsDeck, from its Conventional Commits. Install with `uv tool install git+https://github.com/lmtani/opsdeck@stable` and update with `uv tool upgrade opsdeck`; images are at `ghcr.io/lmtani/opsdeck`.
 
+## 0.5.0 (2026-12-17)
+
+### Features
+
+- **shield:** Show how each measure was judged and keep one incident from hiding the next ([60679a5](https://github.com/lmtani/opsdeck/commit/60679a53133c8b7ff81d03d6b8e166ce341c476d))
+- **projects:** Give projects their own place, a switch per view and an access check ([f08e65e](https://github.com/lmtani/opsdeck/commit/f08e65e6f59c5910c8e8297a67e1086a3112f331))
+- **shield:** Say who answered each request and judge senders one by one ([178e9f2](https://github.com/lmtani/opsdeck/commit/178e9f248a28ed32105457a0e50488369856b4f9))
+- **shield:** Read each protection policy's rules and what its preview rules let through ([8a7f3b9](https://github.com/lmtani/opsdeck/commit/8a7f3b96b64eaa672003c39bd8065b34a3ab0ec4))
+- **alerts:** Show what every project's alert policies say in one tab ([d1975cf](https://github.com/lmtani/opsdeck/commit/d1975cf31f1c1c0044d315029031aa416e77574c))
+- **alerts:** Show how the policy behind an incident is set ([ddb287f](https://github.com/lmtani/opsdeck/commit/ddb287f392a27383a30b78d5cda7e05de6eacc17))
+- **alerts:** Say who created a policy and who changed it last ([f40f76b](https://github.com/lmtani/opsdeck/commit/f40f76ba68f3458f529f5f9f54a3aa6253ac80b7))
+
+### Bug fixes
+
+- **projects:** Keep a project with its logs off consistent everywhere ([6808604](https://github.com/lmtani/opsdeck/commit/6808604f0aede4ac2c4b88761d640a4c03cc423f))
+- **alerts:** Keep readings, details and notifications true to what was read ([0048767](https://github.com/lmtani/opsdeck/commit/004876787bd52214b38d56d3148912fa97494df9))
+
+### Documentation
+
+- Pin examples to 0.5.0 ([33409c8](https://github.com/lmtani/opsdeck/commit/33409c869bfb1c016df2ddfdb5030d995007561f))
+
+### Maintenance
+
+- Run the macOS package check by hand instead of on every pull request ([4debb8e](https://github.com/lmtani/opsdeck/commit/4debb8ea4e4281b6d69719c53532cf1e7b7891c9))
+
+### Dependencies
+
+- Bump astral-sh/setup-uv ([3f84c94](https://github.com/lmtani/opsdeck/commit/3f84c949266211d03ac492139941695b6054d209))
+- Bump the python group with 3 updates ([96b14b2](https://github.com/lmtani/opsdeck/commit/96b14b2839633c3fbc92eff4bc8486f868c5cfb8))
+
 ## 0.4.0 (2026-12-08)
 
 ### Features
