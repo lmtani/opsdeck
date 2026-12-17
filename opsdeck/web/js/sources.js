@@ -29,6 +29,11 @@ export const FEATURES = [
     label: "Shield",
     what: "Watches what it exposes to the internet and who gets in.",
   },
+  {
+    key: "alerts",
+    label: "Alerts",
+    what: "Shows what its alert policies say is wrong, now and lately.",
+  },
 ];
 
 let sources = [];

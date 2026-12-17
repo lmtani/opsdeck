@@ -8,6 +8,7 @@ from fastapi import Body, FastAPI, Request, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from opsdeck.application.alerts import AlertService
 from opsdeck.application.backup import BackupService
 from opsdeck.application.deploys import DeployService
 from opsdeck.application.github import GithubActivityService, GithubFeedService
@@ -24,6 +25,7 @@ from opsdeck.application.sharing import ImportChoice, SharingService
 from opsdeck.application.shield import ShieldService
 from opsdeck.application.sources import SourceService
 from opsdeck.application.updates import UpdateService
+from opsdeck.domain.alerts import AlertWindow
 from opsdeck.domain.errors import ExternalServiceError, NotFoundError, ValidationError
 from opsdeck.domain.github import EventSubject, FeedSpec
 from opsdeck.domain.logs import LogQuery
@@ -50,6 +52,7 @@ class Services:
         updates: UpdateService,
         deploys: DeployService,
         shield: ShieldService,
+        alerts: AlertService,
     ):
         self.links = links
         self.sources = sources
@@ -57,6 +60,7 @@ class Services:
         self.logs = logs
         self.deploys = deploys
         self.shield = shield
+        self.alerts = alerts
         self.watch = watch
         self.settings = settings
         self.images = images
@@ -333,6 +337,26 @@ def create_app(services: Services, web_dir: Path, images_dir: Path) -> FastAPI:
     def shield_address(address: str, window: ShieldWindow = ShieldWindow.H6):
         """What one IP address did over the window in every source."""
         return schemas.AddressReportOut.from_entity(services.shield.address(address, window))
+
+    # ----- Alerts -------------------------------------------------------
+
+    @app.get("/api/alerts/standing", response_model=list[schemas.AlertsStandingOut])
+    def alerts_standing():
+        """What is open in every source right now, for the badge."""
+        return [schemas.AlertsStandingOut.model_validate(item) for item in services.alerts.standing()]
+
+    @app.get("/api/alerts/sources/{source_id}", response_model=schemas.AlertsOverviewOut)
+    def alerts_overview(source_id: str, window: AlertWindow = AlertWindow.D7):
+        """What is open in a source and what each policy did over the window."""
+        return schemas.AlertsOverviewOut.from_entity(services.alerts.overview(source_id, window))
+
+    @app.get(
+        "/api/alerts/sources/{source_id}/incidents/{incident_id}", response_model=schemas.IncidentReportOut
+    )
+    def alerts_incident(source_id: str, incident_id: str, window: AlertWindow = AlertWindow.D7):
+        """One incident with its policy and the policy's guide, filled for it."""
+        report = services.alerts.incident(source_id, incident_id, window)
+        return schemas.IncidentReportOut.from_entity(report)
 
     # ----- GitHub feeds -------------------------------------------------
 

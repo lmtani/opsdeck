@@ -37,6 +37,7 @@
         <span class="tab-sep" aria-hidden="true"></span>
         <button type="button" class="tab" data-view="logs">Logs<span class="tab-badge" id="logs-tab-badge" hidden></span></button>
         <button type="button" class="tab" data-view="shield">Shield<span class="tab-badge" id="shield-tab-badge" hidden></span></button>
+        <button type="button" class="tab" data-view="alerts">Alerts<span class="tab-badge" id="alerts-tab-badge" hidden></span></button>
       </nav>
       <div class="projects" id="projects">
         <button type="button" class="projects-btn" id="projects-btn" aria-haspopup="true" aria-expanded="false" aria-controls="projects-pop">
@@ -50,7 +51,7 @@
             <button type="button" class="btn btn-ghost btn-sm" id="project-new-btn">+ Add</button>
           </div>
           <div class="projects-list" id="projects-list"></div>
-          <p class="projects-note">Every project feeds Logs and Shield. Turn a view off to leave a project out of it.</p>
+          <p class="projects-note">Every project feeds Logs, Shield and Alerts. Turn a view off to leave a project out of it.</p>
         </div>
       </div>
     </div>
@@ -141,6 +142,32 @@
         <h2 id="shield-empty-title">Nothing to watch yet</h2>
         <p id="shield-empty-text">The Shield watches what your projects expose to the internet and who gets in.</p>
         <button type="button" class="btn btn-primary" id="shield-empty-btn">Add a project</button>
+      </div>
+    </section>
+
+    <!-- ======================= ALERTS ======================= -->
+    <section class="view" id="view-alerts" hidden>
+      <div class="view-head">
+        <div>
+          <h1 class="view-title">Alerts</h1>
+          <p class="view-sub" id="alerts-sub"></p>
+        </div>
+        <div class="view-actions">
+          <button type="button" class="btn btn-ghost btn-sm sh-bell" id="alerts-bell-btn" aria-pressed="false"></button>
+          <div class="gh-seg" role="group" aria-label="History" id="alerts-window"></div>
+          <button type="button" class="btn btn-ghost btn-sm" id="alerts-refresh-btn">↻ Refresh</button>
+        </div>
+      </div>
+      <div class="poll-line sh-poll" id="alerts-poll-line" hidden><i></i></div>
+
+      <section class="al-open" id="alerts-open" aria-live="polite" aria-label="Open now"></section>
+      <section class="al-timeline" id="alerts-timeline" aria-label="Timeline"></section>
+
+      <div class="empty" id="alerts-empty" hidden>
+        <div class="empty-mark">◬</div>
+        <h2 id="alerts-empty-title">No project to read yet</h2>
+        <p id="alerts-empty-text">Alerts shows what is firing in your projects right now and what fired lately.</p>
+        <button type="button" class="btn btn-primary" id="alerts-empty-btn">Add a project</button>
       </div>
     </section>
 

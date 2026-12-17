@@ -31,6 +31,10 @@ class ShieldError(ExternalServiceError):
     """A backend the shield reads (metrics, logs, service settings) failed."""
 
 
+class AlertsError(ExternalServiceError):
+    """The backend that keeps the alert policies and their incidents failed."""
+
+
 class GithubError(ExternalServiceError):
     """The GitHub API failed, rejected the token or is rate limited."""
 

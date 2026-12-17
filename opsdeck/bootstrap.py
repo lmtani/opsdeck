@@ -13,6 +13,9 @@ concrete implementations — and the only place that reads the environment
 - shield: one provider per kind of source; GCP sources read Cloud
   Monitoring over REST with the same credentials, and their logs through the
   log provider.
+- alerts: one provider per kind of source; GCP sources read Cloud
+  Monitoring's incidents and alert policies over REST with the same
+  credentials.
 - github: REST/GraphQL API with GITHUB_TOKEN or, locally, the
   token of the `gh` CLI login.
 - updates: the latest GitHub release of OpsDeck itself, unless
@@ -28,6 +31,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from platformdirs import user_data_path
 
+from opsdeck.application.alerts import AlertService
 from opsdeck.application.backup import BackupService
 from opsdeck.application.deploys import DeployService
 from opsdeck.application.github import GithubActivityService, GithubFeedService
@@ -39,6 +43,7 @@ from opsdeck.application.shield import ShieldService
 from opsdeck.application.sources import SourceService
 from opsdeck.application.updates import UpdateService
 from opsdeck.config import Settings
+from opsdeck.domain.alerts import AlertProvider
 from opsdeck.domain.deploys import DeployFeed
 from opsdeck.domain.github import GithubFeedRepository
 from opsdeck.domain.links import LinkRepository
@@ -47,6 +52,7 @@ from opsdeck.domain.settings import SettingsRepository
 from opsdeck.domain.shield import ShieldProvider
 from opsdeck.domain.shield_exposure import BaselineRepository
 from opsdeck.domain.sources import Feature, SourceKind, SourceRepository
+from opsdeck.infrastructure.alerts.gcp import AlertingClient, GcpAlertProvider
 from opsdeck.infrastructure.github import GithubApiProvider, GithubReleaseFeed, resolve_github_token
 from opsdeck.infrastructure.host import LocalImageStore
 from opsdeck.infrastructure.logs.gcp import CloudLoggingApiProvider
@@ -153,16 +159,20 @@ def build_services(data_dir: Path, settings: Settings) -> Services:
             MonitoringClient(), log_providers[SourceKind.GCP].read_entries, admin=ServiceAdminClient()
         )
     }
+    alerts: dict[SourceKind, AlertProvider] = {SourceKind.GCP: GcpAlertProvider(AlertingClient())}
     return Services(
         links=LinkService(repositories.links),
         sources=SourceService(
-            repositories.sources, repositories.filters, {Feature.LOGS: providers, Feature.SHIELD: shields}
+            repositories.sources,
+            repositories.filters,
+            {Feature.LOGS: providers, Feature.SHIELD: shields, Feature.ALERTS: alerts},
         ),
         filters=LogFilterService(repositories.filters, repositories.sources),
         logs=LogQueryService(providers, repositories.sources, repositories.filters, deploy_feeds),
         watch=LogWatchService(providers, repositories.sources, repositories.filters),
         deploys=DeployService(deploy_feeds, repositories.sources),
         shield=ShieldService(shields, repositories.sources, repositories.baselines),
+        alerts=AlertService(alerts, repositories.sources),
         settings=SettingsService(repositories.settings),
         images=images,
         github_feeds=GithubFeedService(repositories.feeds),

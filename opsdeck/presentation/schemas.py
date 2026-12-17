@@ -8,13 +8,16 @@ contributions) are built explicitly.
 
 from collections.abc import Sequence
 from dataclasses import asdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from opsdeck.application.alerts import AlertsOverview, IncidentReport
 from opsdeck.application.sharing import Bundle, ImportAction, ImportStatus, ItemType
 from opsdeck.application.shield import AddressReport
+from opsdeck.domain.alerts import AlertPolicy, AlertWindow, Combiner, Condition, ConditionKind, Severity
+from opsdeck.domain.alerts_rules import PolicyActivity
 from opsdeck.domain.deploys import DeployKind, DeployPlatform, DeployTarget
 from opsdeck.domain.errors import ValidationError
 from opsdeck.domain.github import (
@@ -283,6 +286,7 @@ class SettingsModel(BaseModel):
     github_every: int = 300
     feed_refresh_every: int = 60
     shield_every: int = 300
+    alerts_every: int = 120
     every_choices: dict[str, list[int]] = Field(default_factory=_every_choices)
 
 
@@ -295,6 +299,7 @@ class SettingsUpdate(BaseModel):
     github_every: int | None = None
     feed_refresh_every: int | None = None
     shield_every: int | None = None
+    alerts_every: int | None = None
 
 
 class ImageOut(BaseModel):
@@ -1296,4 +1301,181 @@ class StandingOut(BaseModel):
     watches: int = 0
     signals: list[SignalOut] = []  # the most urgent first
     exposure: list[ExposureChangeOut] = []  # the doors and routes that let more in than accepted
+    problem: str = ""
+
+
+# ----- Alerts ---------------------------------------------------------
+
+
+class IncidentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    policy_id: str
+    policy: str
+    severity: Severity
+    opened_at: datetime
+    closed_at: datetime | None = None
+    open: bool
+    resource: str = ""  # the kind of thing it fired on, in the provider's words
+    subject: str = ""  # that thing's name
+    labels: dict[str, str] = {}
+    measure: str = ""
+    url: str = ""
+
+
+class PolicyActivityOut(BaseModel):
+    policy_id: str
+    policy: str
+    severity: Severity
+    count: int
+    open: int
+    seconds_open: int  # within the window
+    last_opened_at: datetime
+    restless: bool
+    incidents: list[IncidentOut]  # the newest first
+
+    @classmethod
+    def from_entity(cls, found: PolicyActivity) -> "PolicyActivityOut":
+        return cls(
+            policy_id=found.policy_id,
+            policy=found.policy,
+            severity=found.severity,
+            count=found.count,
+            open=found.open,
+            seconds_open=int(found.time_open.total_seconds()),
+            last_opened_at=found.last_opened_at,
+            restless=found.restless,
+            incidents=[IncidentOut.model_validate(item) for item in found.incidents],
+        )
+
+
+class PolicyCountOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    total: int
+    disabled: int
+    silent: int  # enabled, notifying nobody
+
+
+class AlertsOverviewOut(BaseModel):
+    source_id: str
+    window: AlertWindow
+    start: datetime
+    end: datetime
+    open: list[IncidentOut]  # the most urgent first, however old
+    activity: list[PolicyActivityOut]
+    policies: PolicyCountOut | None = None  # None: could not be read, see policies_problem
+    policies_problem: str = ""
+    capped: bool = False
+
+    @classmethod
+    def from_entity(cls, overview: AlertsOverview) -> "AlertsOverviewOut":
+        return cls(
+            source_id=overview.source.id,
+            window=overview.window,
+            start=overview.start,
+            end=overview.end,
+            open=[IncidentOut.model_validate(item) for item in overview.open],
+            activity=[PolicyActivityOut.from_entity(item) for item in overview.activity],
+            policies=PolicyCountOut.model_validate(overview.policies) if overview.policies else None,
+            policies_problem=overview.policies_problem,
+            capped=overview.capped,
+        )
+
+
+def _seconds(span: timedelta | None) -> int | None:
+    return None if span is None else int(span.total_seconds())
+
+
+class ConditionOut(BaseModel):
+    name: str
+    measure: str = ""
+    rule: str = ""
+    kind: ConditionKind = ConditionKind.OTHER
+    test: str = ""  # what the measure is compared with: "> 10"
+    held_seconds: int | None = None  # how long the rule must hold; 0: at the first point
+    window_seconds: int | None = None  # the stretch each point sums up
+    summary: str = ""  # how it is summed up, in the provider's words
+
+    @classmethod
+    def from_entity(cls, condition: Condition) -> "ConditionOut":
+        return cls(
+            name=condition.name,
+            measure=condition.measure,
+            rule=condition.rule,
+            kind=condition.kind,
+            test=condition.test,
+            held_seconds=_seconds(condition.held),
+            window_seconds=_seconds(condition.window),
+            summary=condition.summary,
+        )
+
+
+class AlertPolicyOut(BaseModel):
+    id: str
+    name: str
+    enabled: bool
+    severity: Severity
+    conditions: list[ConditionOut] = []
+    combiner: Combiner = Combiner.ANY
+    channels: int = 0
+    notifies: list[str] = []  # the channels by name; empty when they could not be read
+    # None: the policy does not set it and the provider's default applies
+    auto_close_seconds: int | None = None
+    notify_limit_seconds: int | None = None
+    repeat_seconds: int | None = None
+    created_by: str = ""  # as the provider names who wrote it; "" when it does not say
+    created_at: datetime | None = None
+    changed_by: str = ""
+    changed_at: datetime | None = None
+    url: str = ""
+
+    @classmethod
+    def from_entity(cls, policy: AlertPolicy) -> "AlertPolicyOut":
+        return cls(
+            id=policy.id,
+            name=policy.name,
+            enabled=policy.enabled,
+            severity=policy.severity,
+            conditions=[ConditionOut.from_entity(item) for item in policy.conditions],
+            combiner=policy.combiner,
+            channels=policy.channels,
+            notifies=list(policy.notifies),
+            auto_close_seconds=_seconds(policy.auto_close),
+            notify_limit_seconds=_seconds(policy.notify_limit),
+            repeat_seconds=_seconds(policy.repeat),
+            created_by=policy.created_by,
+            created_at=policy.created_at,
+            changed_by=policy.changed_by,
+            changed_at=policy.changed_at,
+            url=policy.url,
+        )
+
+
+class IncidentReportOut(BaseModel):
+    incident: IncidentOut
+    policy: AlertPolicyOut | None = None
+    condition: ConditionOut | None = None  # the one that fired, when that can be told
+    guide: str = ""  # the policy's documentation, filled for this incident (Markdown)
+    fired: int = 1  # times the policy fired in the window
+    policies_problem: str = ""
+
+    @classmethod
+    def from_entity(cls, report: IncidentReport) -> "IncidentReportOut":
+        return cls(
+            incident=IncidentOut.model_validate(report.incident),
+            policy=AlertPolicyOut.from_entity(report.policy) if report.policy else None,
+            condition=ConditionOut.from_entity(report.condition) if report.condition else None,
+            guide=report.guide,
+            fired=report.fired,
+            policies_problem=report.policies_problem,
+        )
+
+
+class AlertsStandingOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    source_id: str
+    open: list[IncidentOut] = []  # the most urgent first
     problem: str = ""
