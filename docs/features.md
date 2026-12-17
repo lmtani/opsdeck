@@ -180,7 +180,13 @@ What the Cloud Monitoring alert policies of your projects say, without opening o
 
 **Open now** lists the incidents that are open, of every project, the most severe first and then the newest: the policy, what it fired on (the subscription, the service, the instance), the project and for how long. The number on the tab is the size of this list. When it is empty, one line says that nothing is firing; a project that could not be read says why, without hiding the others.
 
-Click an incident to open it in place: when it opened and closed, the resource with its labels, the condition and the metric it measures, how many channels the policy notifies, how often the same policy fired in the window, and **what the policy says**: the documentation its author wrote, with the placeholders filled for this incident. A policy without documentation says so, which is the cue to write one. From there, two links open the incident and the policy in the Google Cloud console.
+Click an incident to open it in place: when it opened and closed, the resource with its labels, how often the same policy fired in the window, and **what the policy says**: the documentation its author wrote, with the placeholders filled for this incident. A policy without documentation says so, which is the cue to write one. From there, two links open the incident and the policy in the Google Cloud console.
+
+Under the incident, **How the policy is set** shows the settings that decide when the policy speaks and when it goes quiet, which is where an alert that never closes or fires all day usually explains itself:
+
+- the condition that fired: its metric, what the value is compared with and for how long (`> 600 for 5 min`; `> 0, at the first point` is a threshold that any single event crosses), the window behind each point and how it is summed up, and the filter or query as written. A match in the logs shows its log query. When the policy has several conditions and the incident does not tell which one fired, they are all listed, with whether any or all of them must be met;
+- who is notified, channel by channel (a count when the channels cannot be read, **nobody** when there is none), the least time between two notifications and how often an open incident is announced again;
+- when an open incident closes by itself. An incident from the logs stays open until that long has passed without a new match, so a week there and an event that happens every day make an incident that never closes.
 
 **Timeline** draws the chosen window (24 h, 7 d or 30 d) with every project on the same clock, so trouble that crossed projects lines up. A project is one lane with all its incidents, its count of open ones and how many there were; unfold it for one lane per policy, with how many times it fired and for how long an incident stood open. Click a bar to open that incident, a policy to list its incidents.
 

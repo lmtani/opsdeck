@@ -3,14 +3,22 @@ httpx.MockTransport, the provider over it and the parsers over answers shaped
 like real ones (trimmed, with made-up names)."""
 
 from dataclasses import replace
+from datetime import timedelta
 
 import httpx
 import pytest
 
-from opsdeck.domain.alerts import AlertPolicy, Condition, Severity
+from opsdeck.domain.alerts import AlertPolicy, Combiner, Condition, ConditionKind, Severity
 from opsdeck.domain.errors import AlertsError
 from opsdeck.infrastructure.alerts.gcp import AlertingClient, GcpAlertProvider
-from opsdeck.infrastructure.alerts.gcp.parsing import filled_guide, incident_from, policy_from
+from opsdeck.infrastructure.alerts.gcp.parsing import (
+    channel_name,
+    condition_from,
+    filled_guide,
+    incident_from,
+    policy_from,
+    span,
+)
 from tests.fakes import gcp_source, incident_of, ts
 
 SOURCE = gcp_source("proj-x", id_="s1")
@@ -52,7 +60,17 @@ POLICY_ITEM = {
             "conditionThreshold": {
                 "filter": 'resource.type = "pubsub_subscription" AND'
                 ' metric.type = "pubsub.googleapis.com/subscription/oldest_unacked_message_age"',
+                "comparison": "COMPARISON_GT",
                 "thresholdValue": 600,
+                "duration": "300s",
+                "aggregations": [
+                    {
+                        "alignmentPeriod": "60s",
+                        "perSeriesAligner": "ALIGN_MAX",
+                        "crossSeriesReducer": "REDUCE_MAX",
+                        "groupByFields": ["resource.label.subscription_id"],
+                    }
+                ],
             },
         },
         {
@@ -63,7 +81,25 @@ POLICY_ITEM = {
         },
     ],
     "notificationChannels": ["projects/proj-x/notificationChannels/1"],
+    "alertStrategy": {
+        "autoClose": "1800s",
+        "notificationChannelStrategy": [
+            {
+                "notificationChannelNames": ["projects/proj-x/notificationChannels/1"],
+                "renotifyInterval": "86400s",
+            }
+        ],
+    },
 }
+CHANNELS = [
+    {"name": "projects/proj-x/notificationChannels/1", "type": "google_chat", "displayName": "ops room"},
+    {
+        "name": "projects/proj-x/notificationChannels/2",
+        "type": "slack",
+        "displayName": "#old",
+        "enabled": False,
+    },
+]
 
 
 def client(handler):
@@ -150,8 +186,116 @@ def test_a_bare_policy_is_enabled_silent_and_without_guide_and_other_conditions_
     )
     assert not logs.enabled and logs.guide == ""
     assert logs.conditions == (
-        Condition("match", "", 'textPayload:"signed up"'),
-        Condition("query", "", "up == 0"),
+        Condition("match", "", 'textPayload:"signed up"', ConditionKind.LOG),
+        Condition("query", "", "up == 0", ConditionKind.QUERY),
+    )
+    assert (bare.combiner, bare.notifies, bare.auto_close, bare.notify_limit, bare.repeat) == (
+        Combiner.ANY,
+        (),
+        None,
+        None,
+        None,
+    )
+
+
+def test_a_threshold_condition_says_what_it_compares_for_how_long_and_over_which_window():
+    older, dead = policy_from("proj-x", POLICY_ITEM).conditions
+    assert (older.kind, older.test, older.held, older.window) == (
+        ConditionKind.THRESHOLD,
+        "> 600",
+        timedelta(minutes=5),
+        timedelta(minutes=1),
+    )
+    assert older.summary == "max, then max across series by resource.label.subscription_id"
+    # the API leaves out a threshold of zero, and what it does not set stays unknown
+    assert (dead.test, dead.held, dead.window, dead.summary) == ("? 0", None, None, "")
+    below = condition_from(
+        {
+            "displayName": "low",
+            "conditionThreshold": {
+                "filter": 'metric.type = "m"',
+                "comparison": "COMPARISON_LT",
+                "thresholdValue": 0.5,
+                "duration": "0s",
+                "aggregations": [{"alignmentPeriod": "300s", "perSeriesAligner": "ALIGN_RATE"}],
+            },
+        }
+    )
+    assert (below.test, below.held, below.window, below.summary) == (
+        "< 0.5",
+        timedelta(0),
+        timedelta(minutes=5),
+        "rate",
+    )
+
+
+def test_the_other_kinds_of_condition_keep_what_they_have():
+    absent = condition_from(
+        {"displayName": "silent", "conditionAbsent": {"filter": 'metric.type = "m"', "duration": "600s"}}
+    )
+    assert (absent.kind, absent.test, absent.held, absent.measure) == (
+        ConditionKind.ABSENCE,
+        "",
+        timedelta(minutes=10),
+        "m",
+    )
+    query = condition_from(
+        {"displayName": "q", "conditionPrometheusQueryLanguage": {"query": "up == 0", "duration": "120s"}}
+    )
+    assert (query.kind, query.rule, query.held, query.test) == (
+        ConditionKind.QUERY,
+        "up == 0",
+        timedelta(minutes=2),
+        "",
+    )
+    assert condition_from({"displayName": "new kind", "conditionOfTomorrow": {}}) == Condition("new kind")
+
+
+def test_a_policy_says_how_it_combines_notifies_repeats_and_closes():
+    names = {item["name"]: channel_name(item) for item in CHANNELS}
+    policy = policy_from("proj-x", POLICY_ITEM, names)
+    assert (policy.combiner, policy.channels, policy.notifies) == (
+        Combiner.ANY,
+        1,
+        ("Google Chat: ops room",),
+    )
+    assert (policy.auto_close, policy.repeat, policy.notify_limit) == (
+        timedelta(minutes=30),
+        timedelta(days=1),
+        None,
+    )
+    logs = policy_from(
+        "proj-x",
+        POLICY_ITEM
+        | {
+            "combiner": "AND_WITH_MATCHING_RESOURCE",
+            "notificationChannels": [
+                "projects/proj-x/notificationChannels/1",
+                "projects/proj-x/notificationChannels/9",
+            ],
+            "alertStrategy": {"notificationRateLimit": {"period": "3600s"}, "autoClose": "604800s"},
+        },
+        names,
+    )
+    assert (logs.combiner, logs.notify_limit, logs.auto_close, logs.repeat) == (
+        Combiner.ALL_ON_ONE,
+        timedelta(hours=1),
+        timedelta(days=7),
+        None,
+    )
+    # one channel is not among the ones read: the count stands, without half a list
+    assert (logs.channels, logs.notifies) == (2, ())
+    assert policy_from("proj-x", POLICY_ITEM | {"combiner": "AND"}).combiner is Combiner.ALL
+
+
+def test_a_channel_is_named_by_its_kind_and_says_when_it_is_off():
+    assert [channel_name(item) for item in CHANNELS] == ["Google Chat: ops room", "Slack: #old (off)"]
+    assert channel_name({"name": "projects/p/notificationChannels/7", "type": "campfire"}) == "campfire: 7"
+    assert (span("300s"), span("0.5s"), span("soon"), span(None)) == (
+        timedelta(minutes=5),
+        timedelta(seconds=0.5),
+        None,
+        None,
     )
 
 
@@ -231,10 +375,14 @@ def test_a_network_failure_is_an_alerts_error():
 # ----- the provider ------------------------------------------------------------------
 
 
-def provider(alerts=(), policies=(), filters=None):
+def provider(alerts=(), policies=(), filters=None, channels=()):
     def handler(request):
         if request.url.path.endswith("/alertPolicies"):
             return httpx.Response(200, json={"alertPolicies": list(policies)})
+        if request.url.path.endswith("/notificationChannels"):
+            if channels is None:
+                return httpx.Response(403, json={"error": {"message": "Permission denied"}})
+            return httpx.Response(200, json={"notificationChannels": list(channels)})
         condition = request.url.params["filter"]
         if filters is not None:
             filters.append(condition)
@@ -265,6 +413,13 @@ def test_policies_come_sorted_by_name():
         "a first",
         "Orders undelivered",
     ]
+
+
+def test_policies_name_who_they_notify_and_do_without_the_names_when_channels_cannot_be_read():
+    named = provider(policies=[POLICY_ITEM], channels=CHANNELS).policies(SOURCE)
+    assert [(item.channels, item.notifies) for item in named] == [(1, ("Google Chat: ops room",))]
+    unnamed = provider(policies=[POLICY_ITEM], channels=None).policies(SOURCE)
+    assert [(item.channels, item.notifies) for item in unnamed] == [(1, ())]
 
 
 def test_the_check_reads_both_and_says_when_there_is_no_policy_or_no_access():

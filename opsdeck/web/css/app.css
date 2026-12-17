@@ -3190,18 +3190,21 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .al-facts dt { padding-top: 1px; font: 11.5px var(--font-mono); color: var(--text-dim); }
 .al-facts dd { margin: 0; overflow-wrap: anywhere; }
 .al-facts code { font: 11.5px var(--font-mono); }
+.al-facts .is-wide { grid-column: 1 / -1; }
+.al-facts dd.is-wide { margin-top: -4px; }
+.al-detail-side h4 { margin-top: 16px; padding-top: 12px; border-top: 1px dashed var(--border); }
+.al-query { max-height: 160px; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-input); font: 11.5px/1.5 var(--font-mono); white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+.al-labels.is-inline { display: inline-flex; margin: 0; }
+.al-sev { color: var(--k); font-weight: 600; }
 .al-labels { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
 .al-label { padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px; font: 11px var(--font-mono); color: var(--text-dim); }
 .al-label b { font-weight: 500; color: var(--text); }
 .al-jump { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; text-align: left; cursor: pointer; }
 .al-jump:hover { text-decoration: underline; }
-.al-rule summary { font: 11.5px var(--font-mono); color: var(--text-dim); cursor: pointer; }
-.al-rule summary:hover { color: var(--text); }
-.al-rule pre { max-height: 180px; margin: 6px 0 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-input); font: 11.5px/1.5 var(--font-mono); white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
 .al-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .al-actions .btn { text-decoration: none; }
 .al-detail-guide { min-width: 0; }
-.al-detail-guide h4 { margin: 0 0 8px; font: 600 12px var(--font-display); text-transform: uppercase; letter-spacing: 0.07em; color: var(--text-dim); }
+.al-detail h4 { margin: 0 0 8px; font: 600 12px var(--font-display); text-transform: uppercase; letter-spacing: 0.07em; color: var(--text-dim); }
 .al-guide { max-width: 78ch; max-height: 440px; padding-right: 8px; font-size: 13.5px; line-height: 1.55; overflow: auto; overflow-wrap: anywhere; }
 .al-guide p { margin: 0 0 10px; }
 .al-guide ul, .al-guide ol { margin: 0 0 10px; padding-left: 20px; }

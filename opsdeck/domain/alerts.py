@@ -107,21 +107,52 @@ class Incidents:
     capped: bool = False
 
 
+class ConditionKind(StrEnum):
+    THRESHOLD = "threshold"  # a measure compared with a value
+    ABSENCE = "absence"  # a measure that stops arriving
+    LOG = "log"  # an entry in the logs
+    QUERY = "query"  # a query in the provider's own language
+    OTHER = "other"
+
+
+class Combiner(StrEnum):
+    """How many of a policy's conditions it takes to open an incident."""
+
+    ANY = "any"
+    ALL = "all"
+    ALL_ON_ONE = "all_on_one"  # all of them, on the same resource
+
+
 @dataclass(frozen=True)
 class Condition:
     """One thing a policy watches: its name, what it measures ("" for a match
-    in the logs) and the rule as the provider writes it."""
+    in the logs) and the rule as the provider writes it (a filter or a
+    query). The rest is how the rule is judged, each part empty or None when
+    the kind has none or the provider does not say: `test` is what the
+    measure is compared with ("> 10"), `held` for how long that must stay
+    true before an incident opens (zero: at the first point), `window` the
+    stretch each point sums up and `summary` how, in the provider's words."""
 
     name: str
     measure: str = ""
     rule: str = ""
+    kind: ConditionKind = ConditionKind.OTHER
+    test: str = ""
+    held: timedelta | None = None
+    window: timedelta | None = None
+    summary: str = ""
 
 
 @dataclass(frozen=True)
 class AlertPolicy:
     """A policy as it is set up. `guide` is what its author wrote for whoever
     gets the alert, as written (its placeholders unfilled); `channels` is how
-    many places it notifies, 0 being nobody."""
+    many places it notifies, 0 being nobody, and `notifies` those places by
+    name when they could be read. `auto_close` is how long an open incident
+    waits, with nothing new to say, before it closes by itself, `notify_limit`
+    the least time between two notifications and `repeat` how often an
+    incident still open is announced again: None when the policy does not set
+    them and the provider's own default applies."""
 
     id: str
     name: str
@@ -131,6 +162,11 @@ class AlertPolicy:
     guide: str = ""
     channels: int = 0
     url: str = ""
+    combiner: Combiner = Combiner.ANY
+    notifies: tuple[str, ...] = ()
+    auto_close: timedelta | None = None
+    notify_limit: timedelta | None = None
+    repeat: timedelta | None = None
 
     def fired(self, incident: Incident) -> Condition | None:
         """The condition an incident is about: the only one there is, or the

@@ -3,10 +3,10 @@ policy's documentation filled for one incident. Pure: no I/O."""
 
 import re
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
-from opsdeck.domain.alerts import AlertPolicy, Condition, Incident, Severity
+from opsdeck.domain.alerts import AlertPolicy, Combiner, Condition, ConditionKind, Incident, Severity
 from opsdeck.domain.common import parse_timestamp
 
 CONSOLE = "https://console.cloud.google.com/monitoring/alerting"
@@ -34,15 +34,37 @@ NAMED_BY = {
     "cloud_scheduler_job": "job_id",
 }
 _SEVERITIES = {"CRITICAL": Severity.CRITICAL, "ERROR": Severity.ERROR, "WARNING": Severity.WARNING}
-# what each kind of condition calls its rule
+# each kind of condition: what the API calls it, what it calls its rule and what it is
 _RULES = (
-    ("conditionThreshold", "filter"),
-    ("conditionAbsent", "filter"),
-    ("conditionMatchedLog", "filter"),
-    ("conditionMonitoringQueryLanguage", "query"),
-    ("conditionPrometheusQueryLanguage", "query"),
-    ("conditionSql", "query"),
+    ("conditionThreshold", "filter", ConditionKind.THRESHOLD),
+    ("conditionAbsent", "filter", ConditionKind.ABSENCE),
+    ("conditionMatchedLog", "filter", ConditionKind.LOG),
+    ("conditionMonitoringQueryLanguage", "query", ConditionKind.QUERY),
+    ("conditionPrometheusQueryLanguage", "query", ConditionKind.QUERY),
+    ("conditionSql", "query", ConditionKind.QUERY),
 )
+_COMPARISONS = {
+    "COMPARISON_GT": ">",
+    "COMPARISON_GE": "≥",
+    "COMPARISON_LT": "<",
+    "COMPARISON_LE": "≤",
+    "COMPARISON_EQ": "=",
+    "COMPARISON_NE": "≠",
+}
+_COMBINERS = {"AND": Combiner.ALL, "AND_WITH_MATCHING_RESOURCE": Combiner.ALL_ON_ONE}
+# notification channel types by the name people know them by; others show as the API spells them
+_CHANNELS = {
+    "email": "Email",
+    "google_chat": "Google Chat",
+    "slack": "Slack",
+    "pagerduty": "PagerDuty",
+    "sms": "SMS",
+    "pubsub": "Pub/Sub",
+    "mobile": "Mobile app",
+    "webhook_tokenauth": "Webhook",
+    "webhook_basicauth": "Webhook",
+}
+_SECONDS = re.compile(r"^(\d+(?:\.\d+)?)s$")
 _METRIC = re.compile(r'metric\.type\s*=\s*"([^"]+)"')
 _PLACEHOLDER = re.compile(r"\$\{([A-Za-z0-9_.]+)\}")
 _PROJECT = re.compile(r"^projects/([^/]+)/")
@@ -106,19 +128,75 @@ def incident_from(project: str, item: Mapping) -> Incident | None:
     )
 
 
+def span(value) -> timedelta | None:
+    """A duration as the API spells it ("300s"); None when absent or unreadable."""
+    found = _SECONDS.match(_text(value))
+    return timedelta(seconds=float(found.group(1))) if found else None
+
+
+def _number(value) -> str:
+    """A threshold without the noise of a float: 10, not 10.0."""
+    number = float(value) if isinstance(value, int | float) and not isinstance(value, bool) else 0.0
+    return str(int(number)) if number.is_integer() else f"{number:g}"
+
+
+def _words(value, prefix: str) -> str:
+    """ALIGN_COUNT_FALSE as "count false"; "" for the API's way of saying none."""
+    name = _text(value).removeprefix(prefix)
+    return "" if name in ("", "NONE") else name.replace("_", " ").lower()
+
+
+def _summary(aggregation: Mapping) -> str:
+    """How a window is summed up: each series first, then the series together."""
+    each = _words(aggregation.get("perSeriesAligner"), "ALIGN_")
+    together = _words(aggregation.get("crossSeriesReducer"), "REDUCE_")
+    fields = aggregation.get("groupByFields")
+    by = ", ".join(field for field in fields if isinstance(field, str)) if isinstance(fields, list) else ""
+    if together:
+        together = f"{together} across series" + (f" by {by}" if by else "")
+    return ", then ".join(part for part in (each, together) if part)
+
+
 def condition_from(item: Mapping) -> Condition:
-    rule = ""
-    for kind, field in _RULES:
-        body = item.get(kind)
-        if isinstance(body, dict):
+    rule, kind, body = "", ConditionKind.OTHER, {}
+    for key, field, what in _RULES:
+        if isinstance(item.get(key), dict):
+            body, kind = item[key], what
             rule = _text(body.get(field))
             break
     found = _METRIC.search(rule)
-    return Condition(name=_text(item.get("displayName")), measure=found.group(1) if found else "", rule=rule)
+    test = ""
+    if kind is ConditionKind.THRESHOLD:
+        # the API leaves out a threshold of zero
+        test = f"{_COMPARISONS.get(_text(body.get('comparison')), '?')} {_number(body.get('thresholdValue'))}"
+    listed = body.get("aggregations")
+    aggregation = _object(listed[0]) if isinstance(listed, list) and listed else {}
+    return Condition(
+        name=_text(item.get("displayName")),
+        measure=found.group(1) if found else "",
+        rule=rule,
+        kind=kind,
+        test=test,
+        held=span(body.get("duration")),
+        window=span(aggregation.get("alignmentPeriod")),
+        summary=_summary(aggregation),
+    )
 
 
-def policy_from(project: str, item: Mapping) -> AlertPolicy | None:
-    """One entry of `alertPolicies.list`; None without a name."""
+def channel_name(item: Mapping) -> str:
+    """A notification channel as "Slack: #ops"; " (off)" when it is disabled."""
+    kind = _text(item.get("type"))
+    name = _text(item.get("displayName")) or _last(_text(item.get("name")))
+    off = " (off)" if item.get("enabled") is False else ""
+    return f"{_CHANNELS.get(kind, kind)}: {name}{off}" if kind else f"{name}{off}"
+
+
+def policy_from(
+    project: str, item: Mapping, channel_names: Mapping[str, str] | None = None
+) -> AlertPolicy | None:
+    """One entry of `alertPolicies.list`; None without a name. `channel_names`
+    names the project's notification channels by their resource name: a
+    policy's channels show by name when every one of them is there."""
     name = _text(item.get("name"))
     if not name:
         return None
@@ -126,6 +204,15 @@ def policy_from(project: str, item: Mapping) -> AlertPolicy | None:
     listed = item.get("conditions")
     conditions = listed if isinstance(listed, list) else []
     channels = item.get("notificationChannels")
+    asked = [entry for entry in channels if isinstance(entry, str)] if isinstance(channels, list) else []
+    known = channel_names or {}
+    strategy = _object(item.get("alertStrategy"))
+    per_channel = strategy.get("notificationChannelStrategy")
+    repeats = [
+        found
+        for entry in (per_channel if isinstance(per_channel, list) else [])
+        if (found := span(_object(entry).get("renotifyInterval"))) is not None
+    ]
     return AlertPolicy(
         id=name,
         name=_text(item.get("displayName")) or _last(name),
@@ -135,6 +222,11 @@ def policy_from(project: str, item: Mapping) -> AlertPolicy | None:
         guide=_text(documentation.get("content")).strip(),
         channels=len(channels) if isinstance(channels, list) else 0,
         url=f"{CONSOLE}/policies/{quote(_last(name), safe='')}?project={quote(project, safe=':.')}",
+        combiner=_COMBINERS.get(_text(item.get("combiner")), Combiner.ANY),
+        notifies=tuple(known[entry] for entry in asked) if all(entry in known for entry in asked) else (),
+        auto_close=span(strategy.get("autoClose")),
+        notify_limit=span(_object(strategy.get("notificationRateLimit")).get("period")),
+        repeat=min(repeats) if repeats else None,
     )
 
 

@@ -8,7 +8,7 @@ contributions) are built explicitly.
 
 from collections.abc import Sequence
 from dataclasses import asdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from opsdeck.application.alerts import AlertsOverview, IncidentReport
 from opsdeck.application.sharing import Bundle, ImportAction, ImportStatus, ItemType
 from opsdeck.application.shield import AddressReport
-from opsdeck.domain.alerts import AlertWindow, Severity
+from opsdeck.domain.alerts import AlertPolicy, AlertWindow, Combiner, Condition, ConditionKind, Severity
 from opsdeck.domain.alerts_rules import PolicyActivity
 from opsdeck.domain.deploys import DeployKind, DeployPlatform, DeployTarget
 from opsdeck.domain.errors import ValidationError
@@ -1384,24 +1384,65 @@ class AlertsOverviewOut(BaseModel):
         )
 
 
-class ConditionOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+def _seconds(span: timedelta | None) -> int | None:
+    return None if span is None else int(span.total_seconds())
 
+
+class ConditionOut(BaseModel):
     name: str
     measure: str = ""
     rule: str = ""
+    kind: ConditionKind = ConditionKind.OTHER
+    test: str = ""  # what the measure is compared with: "> 10"
+    held_seconds: int | None = None  # how long the rule must hold; 0: at the first point
+    window_seconds: int | None = None  # the stretch each point sums up
+    summary: str = ""  # how it is summed up, in the provider's words
+
+    @classmethod
+    def from_entity(cls, condition: Condition) -> "ConditionOut":
+        return cls(
+            name=condition.name,
+            measure=condition.measure,
+            rule=condition.rule,
+            kind=condition.kind,
+            test=condition.test,
+            held_seconds=_seconds(condition.held),
+            window_seconds=_seconds(condition.window),
+            summary=condition.summary,
+        )
 
 
 class AlertPolicyOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
     id: str
     name: str
     enabled: bool
     severity: Severity
     conditions: list[ConditionOut] = []
+    combiner: Combiner = Combiner.ANY
     channels: int = 0
+    notifies: list[str] = []  # the channels by name; empty when they could not be read
+    # None: the policy does not set it and the provider's default applies
+    auto_close_seconds: int | None = None
+    notify_limit_seconds: int | None = None
+    repeat_seconds: int | None = None
     url: str = ""
+
+    @classmethod
+    def from_entity(cls, policy: AlertPolicy) -> "AlertPolicyOut":
+        return cls(
+            id=policy.id,
+            name=policy.name,
+            enabled=policy.enabled,
+            severity=policy.severity,
+            conditions=[ConditionOut.from_entity(item) for item in policy.conditions],
+            combiner=policy.combiner,
+            channels=policy.channels,
+            notifies=list(policy.notifies),
+            auto_close_seconds=_seconds(policy.auto_close),
+            notify_limit_seconds=_seconds(policy.notify_limit),
+            repeat_seconds=_seconds(policy.repeat),
+            url=policy.url,
+        )
 
 
 class IncidentReportOut(BaseModel):
@@ -1416,8 +1457,8 @@ class IncidentReportOut(BaseModel):
     def from_entity(cls, report: IncidentReport) -> "IncidentReportOut":
         return cls(
             incident=IncidentOut.model_validate(report.incident),
-            policy=AlertPolicyOut.model_validate(report.policy) if report.policy else None,
-            condition=ConditionOut.model_validate(report.condition) if report.condition else None,
+            policy=AlertPolicyOut.from_entity(report.policy) if report.policy else None,
+            condition=ConditionOut.from_entity(report.condition) if report.condition else None,
             guide=report.guide,
             fired=report.fired,
             policies_problem=report.policies_problem,

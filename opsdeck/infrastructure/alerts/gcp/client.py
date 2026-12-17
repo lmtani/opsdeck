@@ -28,6 +28,10 @@ class AlertingClient(GoogleRestClient):
         """Every alert policy of the project."""
         return self._pages(project, "alertPolicies", [], PAGE_SIZE * MAX_PAGES)
 
+    def channels(self, project: str) -> list[dict]:
+        """Every notification channel of the project."""
+        return self._pages(project, "notificationChannels", [], PAGE_SIZE * MAX_PAGES)
+
     def _pages(self, project: str, what: str, params: list, limit: int) -> list[dict]:
         items: list[dict] = []
         token = ""

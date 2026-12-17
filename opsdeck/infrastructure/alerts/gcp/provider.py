@@ -8,7 +8,13 @@ from opsdeck.domain.alerts import AlertPolicy, AlertProvider, Incident, Incident
 from opsdeck.domain.errors import AlertsError
 from opsdeck.domain.sources import Source, SourceCheck
 from opsdeck.infrastructure.alerts.gcp.client import AlertingClient
-from opsdeck.infrastructure.alerts.gcp.parsing import filled_guide, incident_from, instant, policy_from
+from opsdeck.infrastructure.alerts.gcp.parsing import (
+    channel_name,
+    filled_guide,
+    incident_from,
+    instant,
+    policy_from,
+)
 from opsdeck.infrastructure.logs.gcp.expression import PROJECT_REFERENCE
 
 OPEN = 'state="OPEN"'
@@ -52,8 +58,19 @@ class GcpAlertProvider(AlertProvider):
         return Incidents(tuple(newest_first(found.values())), capped=more_open or more_closed)
 
     def policies(self, source: Source) -> list[AlertPolicy]:
+        """The policies, and beside them the notification channels, so that a
+        policy says who it notifies by name. Channels that cannot be read
+        cost only the names: the count comes with the policy."""
         project = source.config["project"]
-        parsed = (policy_from(project, item) for item in self._client.policies(project))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            asked = pool.submit(self._client.channels, project)
+            listed = self._client.policies(project)
+            try:
+                channels = asked.result()
+            except AlertsError:
+                channels = []
+        names = {item["name"]: channel_name(item) for item in channels if isinstance(item.get("name"), str)}
+        parsed = (policy_from(project, item, names) for item in listed)
         return sorted(
             (policy for policy in parsed if policy is not None), key=lambda item: item.name.casefold()
         )

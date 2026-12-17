@@ -18,7 +18,7 @@ from opsdeck.application.sharing import SharingService
 from opsdeck.application.shield import ShieldService
 from opsdeck.application.sources import SourceService
 from opsdeck.application.updates import UpdateService
-from opsdeck.domain.alerts import AlertPolicy, Condition, Severity
+from opsdeck.domain.alerts import AlertPolicy, Combiner, Condition, ConditionKind, Severity
 from opsdeck.domain.common import utc_now
 from opsdeck.domain.deploys import Deploy, DeployKind, DeployPlatform, DeployTarget
 from opsdeck.domain.errors import AlertsError, GithubError, LogProviderError, ShieldError
@@ -1434,23 +1434,64 @@ def test_an_incident_comes_with_its_policy_and_the_guide_filled_for_it(world):
         AlertPolicy(
             "policies/errors",
             "errors",
-            conditions=(Condition("too old", "age", "age > 600"), Condition("dead", "dead", "dead > 0")),
+            conditions=(
+                Condition(
+                    "too old",
+                    "age",
+                    'metric.type = "age"',
+                    ConditionKind.THRESHOLD,
+                    test="> 600",
+                    held=timedelta(minutes=5),
+                    window=timedelta(minutes=1),
+                    summary="max",
+                ),
+                Condition("dead", "dead", "dead > 0"),
+            ),
             guide="Look at {subject}.",
             channels=2,
             url="https://console.example/policy",
+            combiner=Combiner.ALL,
+            notifies=("Slack: #ops", "Email: on call"),
+            auto_close=timedelta(minutes=30),
+            repeat=timedelta(days=1),
         )
     ]
     body = world.client.get(f"/api/alerts/sources/{source}/incidents/0.a").json()
     assert body["incident"]["id"] == "0.a" and body["fired"] == 1
     assert body["guide"] == "Look at orders."
-    assert body["condition"] == {"name": "too old", "measure": "age", "rule": "age > 600"}
+    assert body["condition"] == {
+        "name": "too old",
+        "measure": "age",
+        "rule": 'metric.type = "age"',
+        "kind": "threshold",
+        "test": "> 600",
+        "held_seconds": 300,
+        "window_seconds": 60,
+        "summary": "max",
+    }
+    assert [item["name"] for item in body["policy"]["conditions"]] == ["too old", "dead"]
+    assert body["policy"]["conditions"][1] | {"name": "", "measure": "", "rule": ""} == {
+        "name": "",
+        "measure": "",
+        "rule": "",
+        "kind": "other",
+        "test": "",
+        "held_seconds": None,
+        "window_seconds": None,
+        "summary": "",
+    }
     assert body["policy"] | {"conditions": []} == {
         "id": "policies/errors",
         "name": "errors",
         "enabled": True,
         "severity": "none",
         "conditions": [],
+        "combiner": "all",
         "channels": 2,
+        "notifies": ["Slack: #ops", "Email: on call"],
+        "auto_close_seconds": 1800,
+        "notify_limit_seconds": None,
+        "repeat_seconds": 86400,
         "url": "https://console.example/policy",
     }
     assert world.client.get(f"/api/alerts/sources/{source}/incidents/nope").status_code == 404

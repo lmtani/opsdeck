@@ -287,8 +287,122 @@ function guideHtml(text) {
 function factsHtml(facts) {
   return `<dl class="al-facts">${facts
     .filter(Boolean)
-    .map(([name, html]) => `<dt>${escapeHtml(name)}</dt><dd>${html}</dd>`)
+    .map(([name, html, wide]) => {
+      const cls = wide ? ' class="is-wide"' : "";
+      return `<dt${cls}>${escapeHtml(name)}</dt><dd${cls}>${html}</dd>`;
+    })
     .join("")}</dl>`;
+}
+
+// what each kind of condition calls its rule, and when it fires
+const RULE_NAMES = {
+  threshold: "Filter",
+  absence: "Filter",
+  log: "Log query",
+  query: "Query",
+  other: "Rule",
+};
+const COMBINERS = {
+  any: "any of its conditions is met",
+  all: "all of its conditions are met",
+  all_on_one: "all of its conditions are met on the same resource",
+};
+const SHOWN_CONDITIONS = 3;
+
+const lasting = (seconds) => span(seconds * 1000);
+
+function firesWhen(condition) {
+  const held = condition.held_seconds;
+  const forHow = held ? ` for ${lasting(held)}` : held === 0 ? ", at the first point" : "";
+  if (condition.kind === "threshold") return `the value is ${condition.test}${forHow}`;
+  if (condition.kind === "absence")
+    return held ? `no data arrives for ${lasting(held)}` : "no data arrives";
+  if (condition.kind === "log") return "a log entry matches the query";
+  if (condition.kind === "query")
+    return held ? `the query holds for ${lasting(held)}` : "the query holds";
+  return "";
+}
+
+function conditionRows(condition) {
+  const when = firesWhen(condition);
+  const window = condition.window_seconds
+    ? `${lasting(condition.window_seconds)}${condition.summary ? ` · ${condition.summary}` : ""}`
+    : condition.summary;
+  return [
+    ["Condition", `<b>${escapeHtml(condition.name || "unnamed")}</b>`],
+    condition.measure ? ["Measures", `<code>${escapeHtml(condition.measure)}</code>`] : null,
+    when ? ["Fires when", escapeHtml(when)] : null,
+    window
+      ? [
+          "Each point",
+          `<span data-hint="How the measure is summed up" data-hint-sub="The stretch of time behind each point the rule judges, and how it is reduced: each series first, then the series together.">${escapeHtml(window)}</span>`,
+        ]
+      : null,
+    condition.rule
+      ? [
+          RULE_NAMES[condition.kind] || "Rule",
+          `<pre class="al-query">${escapeHtml(condition.rule)}</pre>`,
+          true,
+        ]
+      : null,
+  ];
+}
+
+/* The settings that decide when a policy speaks and when it goes quiet: the
+   condition that fired (or every one, when that cannot be told), who hears of
+   it, how often, and when an incident closes by itself. */
+function setupHtml(policy, fired) {
+  const conditions = fired ? [fired] : policy.conditions.slice(0, SHOWN_CONDITIONS);
+  const others = policy.conditions.filter(
+    (item) => !conditions.includes(item) && item.name !== fired?.name
+  );
+  const notifies = policy.notifies.length
+    ? `<span class="al-labels is-inline">${policy.notifies.map((name) => `<span class="al-label"><b>${escapeHtml(name)}</b></span>`).join("")}</span>`
+    : policy.channels
+      ? escapeHtml(plural(policy.channels, "channel", "channels"))
+      : '<b class="al-warn">nobody</b> <span class="al-dim">the policy has no notification channel</span>';
+  const unset = '<span class="al-dim">not set: the provider default applies</span>';
+  return factsHtml([
+    !policy.enabled ? ["Policy", '<b class="al-warn">turned off</b>'] : null,
+    policy.severity !== "none"
+      ? [
+          "Severity",
+          `<span class="sev-${escapeHtml(policy.severity)} al-sev">${escapeHtml(SEVERITIES[policy.severity]?.word || policy.severity)}</span>`,
+        ]
+      : null,
+    policy.conditions.length > 1
+      ? ["Opens when", escapeHtml(COMBINERS[policy.combiner] || policy.combiner)]
+      : null,
+    ...conditions.flatMap(conditionRows),
+    others.length
+      ? [
+          fired ? "Also watches" : "And",
+          escapeHtml(
+            fired
+              ? others.map((item) => item.name || "unnamed").join(" · ")
+              : `${plural(others.length, "more condition", "more conditions")}, in the console`
+          ),
+        ]
+      : null,
+    ["Notifies", notifies],
+    policy.notify_limit_seconds
+      ? ["At most", escapeHtml(`one notification every ${lasting(policy.notify_limit_seconds)}`)]
+      : null,
+    policy.repeat_seconds
+      ? [
+          "Repeats",
+          escapeHtml(`every ${lasting(policy.repeat_seconds)} while the incident is open`),
+        ]
+      : null,
+    [
+      "Closes itself",
+      `<span data-hint="When an open incident closes by itself" data-hint-sub="How long it waits with nothing new: no entry matching the query, or no data arriving. A rule that is met again before that keeps the incident open.">${
+        policy.auto_close_seconds
+          ? escapeHtml(`after ${lasting(policy.auto_close_seconds)} with nothing new`)
+          : unset
+      }</span>`,
+    ],
+  ]);
 }
 
 function detailHtml(source, listed) {
@@ -308,11 +422,6 @@ function detailHtml(source, listed) {
     )
     .join("");
   const muted = isMuted(source.id, incident.policy_id);
-  const notifies = !policy
-    ? null
-    : policy.channels
-      ? escapeHtml(plural(policy.channels, "channel", "channels"))
-      : '<b class="al-warn">nobody</b> <span class="al-dim">the policy has no notification channel</span>';
   const facts = factsHtml([
     ["Opened", escapeHtml(`${day(opened)} ${clock(opened)}`)],
     incident.closed_at
@@ -326,19 +435,16 @@ function detailHtml(source, listed) {
       "Fired on",
       `${escapeHtml(subjectWords(incident) || "the whole project")}${labels ? `<span class="al-labels">${labels}</span>` : ""}`,
     ],
-    condition ? ["Condition", escapeHtml(condition.name)] : null,
-    incident.measure ? ["Measures", `<code>${escapeHtml(incident.measure)}</code>`] : null,
-    notifies ? ["Notifies", notifies] : null,
-    policy && !policy.enabled ? ["Policy", '<b class="al-warn">turned off</b>'] : null,
+    !policy && incident.measure
+      ? ["Measures", `<code>${escapeHtml(incident.measure)}</code>`]
+      : null,
     [
       "In this window",
       `<button type="button" class="al-jump" data-act="jump-policy" data-source="${escapeHtml(source.id)}" data-policy="${escapeHtml(incident.policy_id)}">` +
         `fired ${escapeHtml(plural(fired, "time", "times"))} in ${escapeHtml(currentWindow().words)}</button>`,
     ],
   ]);
-  const rule = condition?.rule
-    ? `<details class="al-rule"><summary>How the condition is written</summary><pre>${escapeHtml(condition.rule)}</pre></details>`
-    : "";
+  const setup = policy ? `<h4>How the policy is set</h4>${setupHtml(policy, condition)}` : "";
   const said = guide
     ? `<div class="al-guide">${guideHtml(guide)}</div>`
     : `<p class="al-noguide">${
@@ -367,7 +473,7 @@ function detailHtml(source, listed) {
     "</div>";
   return (
     `<div class="al-detail${entry.loading ? " is-loading" : ""}">` +
-    `<div class="al-detail-side">${facts}${rule}${actions}</div>` +
+    `<div class="al-detail-side">${facts}${setup}${actions}</div>` +
     `<div class="al-detail-guide"><h4>What the policy says</h4>${said}</div>` +
     "</div>"
   );
