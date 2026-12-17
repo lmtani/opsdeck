@@ -1454,6 +1454,8 @@ def test_an_incident_comes_with_its_policy_and_the_guide_filled_for_it(world):
             notifies=("Slack: #ops", "Email: on call"),
             auto_close=timedelta(minutes=30),
             repeat=timedelta(days=1),
+            created_by="ana@example.com",
+            created_at=ts("2026-03-10T12:00:00Z"),
         )
     ]
     body = world.client.get(f"/api/alerts/sources/{source}/incidents/0.a").json()
@@ -1492,6 +1494,10 @@ def test_an_incident_comes_with_its_policy_and_the_guide_filled_for_it(world):
         "auto_close_seconds": 1800,
         "notify_limit_seconds": None,
         "repeat_seconds": 86400,
+        "created_by": "ana@example.com",
+        "created_at": "2026-03-10T12:00:00Z",
+        "changed_by": "",
+        "changed_at": None,
         "url": "https://console.example/policy",
     }
     assert world.client.get(f"/api/alerts/sources/{source}/incidents/nope").status_code == 404

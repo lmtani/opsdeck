@@ -207,6 +207,8 @@ def policy_from(
     asked = [entry for entry in channels if isinstance(entry, str)] if isinstance(channels, list) else []
     known = channel_names or {}
     strategy = _object(item.get("alertStrategy"))
+    created = _object(item.get("creationRecord"))
+    changed = _object(item.get("mutationRecord"))
     per_channel = strategy.get("notificationChannelStrategy")
     repeats = [
         found
@@ -227,6 +229,10 @@ def policy_from(
         auto_close=span(strategy.get("autoClose")),
         notify_limit=span(_object(strategy.get("notificationRateLimit")).get("period")),
         repeat=min(repeats) if repeats else None,
+        created_by=_text(created.get("mutatedBy")),
+        created_at=parse_timestamp(created.get("mutateTime")),
+        changed_by=_text(changed.get("mutatedBy")),
+        changed_at=parse_timestamp(changed.get("mutateTime")),
     )
 
 

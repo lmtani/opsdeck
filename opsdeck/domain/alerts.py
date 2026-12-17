@@ -152,7 +152,9 @@ class AlertPolicy:
     waits, with nothing new to say, before it closes by itself, `notify_limit`
     the least time between two notifications and `repeat` how often an
     incident still open is announced again: None when the policy does not set
-    them and the provider's own default applies."""
+    them and the provider's own default applies. `created_by` and `changed_by`
+    are who wrote the policy and who changed it last, as the provider names
+    them ("" when it does not say), with when."""
 
     id: str
     name: str
@@ -167,6 +169,10 @@ class AlertPolicy:
     auto_close: timedelta | None = None
     notify_limit: timedelta | None = None
     repeat: timedelta | None = None
+    created_by: str = ""
+    created_at: datetime | None = None
+    changed_by: str = ""
+    changed_at: datetime | None = None
 
     def fired(self, incident: Incident) -> Condition | None:
         """The condition an incident is about: the only one there is, or the

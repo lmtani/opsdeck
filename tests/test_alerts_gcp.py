@@ -81,6 +81,8 @@ POLICY_ITEM = {
         },
     ],
     "notificationChannels": ["projects/proj-x/notificationChannels/1"],
+    "creationRecord": {"mutateTime": "2026-03-10T12:00:00.123456789Z", "mutatedBy": "ana@example.com"},
+    "mutationRecord": {"mutateTime": "2026-09-01T08:30:00Z", "mutatedBy": "bo@example.com"},
     "alertStrategy": {
         "autoClose": "1800s",
         "notificationChannelStrategy": [
@@ -286,6 +288,16 @@ def test_a_policy_says_how_it_combines_notifies_repeats_and_closes():
     # one channel is not among the ones read: the count stands, without half a list
     assert (logs.channels, logs.notifies) == (2, ())
     assert policy_from("proj-x", POLICY_ITEM | {"combiner": "AND"}).combiner is Combiner.ALL
+
+
+def test_a_policy_says_who_wrote_it_and_who_changed_it_last():
+    policy = policy_from("proj-x", POLICY_ITEM)
+    assert (policy.created_by, policy.changed_by) == ("ana@example.com", "bo@example.com")
+    assert policy.created_at == ts("2026-03-10T12:00:00.123456Z")
+    assert policy.changed_at == ts("2026-09-01T08:30:00Z")
+    # an old policy may carry neither record
+    bare = policy_from("proj-x", {"name": "projects/proj-x/alertPolicies/9", "creationRecord": "?"})
+    assert (bare.created_by, bare.created_at, bare.changed_by, bare.changed_at) == ("", None, "", None)
 
 
 def test_a_channel_is_named_by_its_kind_and_says_when_it_is_off():

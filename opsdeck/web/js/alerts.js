@@ -118,6 +118,9 @@ const clock = (date) =>
   date.toLocaleTimeString(LOCALE, { hourCycle: "h23", hour: "2-digit", minute: "2-digit" });
 const day = (date) => date.toLocaleDateString(LOCALE, { month: "short", day: "numeric" });
 const sameDay = (a, b) => a.toDateString() === b.toDateString();
+// a day that may be years back: "Mar 10, 2026"
+const dated = (date) =>
+  date.toLocaleDateString(LOCALE, { year: "numeric", month: "short", day: "numeric" });
 const stamp = (date) => (sameDay(date, new Date()) ? clock(date) : `${day(date)} ${clock(date)}`);
 
 // "42 s", "17 min", "3 h 20 min", "15 h", "5 d 2 h", "190 d"
@@ -348,6 +351,28 @@ function conditionRows(condition) {
   ];
 }
 
+// who wrote the policy and who touched it last: the people to ask about it
+function authorRows(policy) {
+  const who = (by, at) =>
+    [
+      by ? `<b>${escapeHtml(by)}</b>` : "",
+      at ? `<span class="al-dim">${escapeHtml(dated(new Date(at)))}</span>` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+  const created = who(policy.created_by, policy.created_at);
+  const changed = who(policy.changed_by, policy.changed_at);
+  // a policy never edited carries both records, moments apart: saying it twice is noise
+  const apart = Math.abs(new Date(policy.changed_at) - new Date(policy.created_at));
+  const edited =
+    policy.changed_at &&
+    (!policy.created_at || apart > 60_000 || policy.changed_by !== policy.created_by);
+  return [
+    created ? ["Created", created] : null,
+    changed && edited ? ["Last changed", changed] : null,
+  ];
+}
+
 /* The settings that decide when a policy speaks and when it goes quiet: the
    condition that fired (or every one, when that cannot be told), who hears of
    it, how often, and when an incident closes by itself. */
@@ -402,6 +427,7 @@ function setupHtml(policy, fired) {
           : unset
       }</span>`,
     ],
+    ...authorRows(policy),
   ]);
 }
 

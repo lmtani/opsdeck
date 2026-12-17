@@ -1425,6 +1425,10 @@ class AlertPolicyOut(BaseModel):
     auto_close_seconds: int | None = None
     notify_limit_seconds: int | None = None
     repeat_seconds: int | None = None
+    created_by: str = ""  # as the provider names who wrote it; "" when it does not say
+    created_at: datetime | None = None
+    changed_by: str = ""
+    changed_at: datetime | None = None
     url: str = ""
 
     @classmethod
@@ -1441,6 +1445,10 @@ class AlertPolicyOut(BaseModel):
             auto_close_seconds=_seconds(policy.auto_close),
             notify_limit_seconds=_seconds(policy.notify_limit),
             repeat_seconds=_seconds(policy.repeat),
+            created_by=policy.created_by,
+            created_at=policy.created_at,
+            changed_by=policy.changed_by,
+            changed_at=policy.changed_at,
             url=policy.url,
         )
 

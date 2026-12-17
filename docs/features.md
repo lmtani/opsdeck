@@ -186,6 +186,7 @@ Under the incident, **How the policy is set** shows the settings that decide whe
 
 - the condition that fired: its metric, what the value is compared with and for how long (`> 600 for 5 min`; `> 0, at the first point` is a threshold that any single event crosses), the window behind each point and how it is summed up, and the filter or query as written. A match in the logs shows its log query. When the policy has several conditions and the incident does not tell which one fired, they are all listed, with whether any or all of them must be met;
 - who is notified, channel by channel (a count when the channels cannot be read, **nobody** when there is none), the least time between two notifications and how often an open incident is announced again;
+- who created the policy and who changed it last, with when: the people to ask about it;
 - when an open incident closes by itself. An incident from the logs stays open until that long has passed without a new match, so a week there and an event that happens every day make an incident that never closes.
 
 **Timeline** draws the chosen window (24 h, 7 d or 30 d) with every project on the same clock, so trouble that crossed projects lines up. A project is one lane with all its incidents, its count of open ones and how many there were; unfold it for one lane per policy, with how many times it fired and for how long an incident stood open. Click a bar to open that incident, a policy to list its incidents.
