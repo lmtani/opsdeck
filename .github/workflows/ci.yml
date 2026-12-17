@@ -82,13 +82,12 @@ jobs:
 
   # What `uv tool install` gets: the wheel must carry the web assets and the
   # migrations, and run outside the clone. Like `uv tool install`, it resolves
-  # the dependencies afresh (no lock), on Linux and on Apple silicon macOS.
+  # the dependencies afresh (no lock). On Linux only: macOS and the background
+  # service are checked by the `macOS package` workflow (macos.yml), run by
+  # hand, because the hosted macOS runners can queue for longer than a pull
+  # request should wait.
   package:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,42 +96,8 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - name: Build
-        run: uv build
-
-      - name: Install and serve
-        working-directory: ${{ runner.temp }}
-        env:
-          OPSDECK_DATA_DIR: ${{ runner.temp }}/opsdeck-data
-          WHEEL_DIR: ${{ github.workspace }}/dist
-        run: |
-          uv tool install "$WHEEL_DIR"/*.whl
-          opsdeck --version
-          opsdeck info
-          python3 -c "import platform; print(platform.system(), platform.machine())"
-          opsdeck &
-          for _ in $(seq 60); do curl -sf http://127.0.0.1:8765/api/health && break; sleep 1; done
-          for path in / /js/main.js /css/app.css /manifest.json; do
-            curl -sf -o /dev/null "http://127.0.0.1:8765$path" || { echo "missing $path"; exit 1; }
-          done
-          test -f "$OPSDECK_DATA_DIR/opsdeck.db"
-
-      # the launchd agent, for real: installed, answering, then removed without a trace
-      - name: Service (macOS)
-        if: runner.os == 'macOS'
-        working-directory: ${{ runner.temp }}
-        env:
-          OPSDECK_DATA_DIR: ${{ runner.temp }}/opsdeck-service-data
-        run: |
-          opsdeck service install --port 8766
-          curl -sf http://127.0.0.1:8766/api/version | grep -q '"service":true'
-          opsdeck service status
-          opsdeck service restart
-          for _ in $(seq 30); do curl -sf http://127.0.0.1:8766/api/health && break; sleep 1; done
-          opsdeck service uninstall
-          test ! -e ~/Library/LaunchAgents/io.github.lmtani.opsdeck.plist
-          sleep 2
-          ! curl -sf http://127.0.0.1:8766/api/health
+      - name: Build, install and serve
+        run: make package-check
 
   # The image must build and start on both architectures. arm64 runs under
   # QEMU emulation; once the repository is public it can move to the native

@@ -1,0 +1,28 @@
+name: macOS package
+
+# By hand only (Actions > macOS package > Run workflow, or
+# `gh workflow run macos.yml --ref <branch>`): the hosted macOS runners can
+# queue for longer than a pull request should wait. Run it before a release
+# and after touching service.py or the packaging.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # What `uv tool install` gets on Apple silicon, and the launchd agent for
+  # real: installed, answering, restarted, then removed without a trace.
+  package:
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Build, install, serve and run as a service
+        run: make package-check-service

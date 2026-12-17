@@ -95,10 +95,14 @@ FastAPI backend in ports-and-adapters layers, vanilla JavaScript frontend with n
 uv run opsdeck                      # run from the clone (same data directory as the installed one)
 uv run pre-commit install           # once per clone: ruff, mypy, Biome, gitleaks, pip-audit, zizmor
 uv run pytest -q
+make package-check                  # the wheel installed outside the clone serves (what CI checks, on Linux)
+make package-check-service          # the same plus the background service, for real (needs none installed)
 uv run opsdeck revision "add x"     # after editing tables.py: draft the next migration, then review it
 ```
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat(logs): …`, `fix(web): …`): the release notes are written from them by [git-cliff](https://git-cliff.org/) (`cliff.toml`; `uv run git-cliff --unreleased` previews the next ones).
+
+macOS is not checked on every pull request: the **macOS package** workflow (Actions > macOS package > Run workflow, on the branch you choose) installs the wheel on Apple silicon and runs the launchd agent for real. Run it before a release and after changing `opsdeck/service.py` or the packaging.
 
 To release, open a pull request that raises `version` in `pyproject.toml`, runs `uv lock` and, as its last commit (`chore(release): 0.4.0`), regenerates the changelog with `uv run git-cliff --tag v0.4.0 -o CHANGELOG.md`. Once it is merged, tag main and push the tag (`git tag v0.4.0 && git push origin v0.4.0`). The Release workflow checks that the tag matches the version and is on main, runs the tests, pushes the image to GHCR as `0.4.0`, `0.4` and `latest`, and publishes a GitHub Release with the wheel and the notes of the commits since the previous tag.
 
