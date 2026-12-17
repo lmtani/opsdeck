@@ -1,5 +1,6 @@
 // App bootstrap: tabs, clock, provider status, module init.
 
+import { initAlerts } from "./alerts.js";
 import { api } from "./api.js";
 import { initBackup } from "./backup.js";
 import { initGithub, setGithubAvailability } from "./github.js";
@@ -133,12 +134,12 @@ async function start() {
 
   await initTheme();
   try {
-    await initSources(); // the projects first: Logs and Shield read them
+    await initSources(); // the projects first: Logs, Shield and Alerts read them
   } catch (error) {
     toast(`Could not load the projects: ${error.message}`, "error");
   }
   try {
-    await Promise.all([initLinks(), initLogs(), initGithub(), initShield()]);
+    await Promise.all([initLinks(), initLogs(), initGithub(), initShield(), initAlerts()]);
   } catch (error) {
     toast(`Could not load data: ${error.message}`, "error");
   }

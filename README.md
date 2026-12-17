@@ -5,6 +5,7 @@ A personal devops dashboard that runs on your machine:
 - **GitHub**: activity feeds for an organization or some of its repositories, with contributors and network views.
 - **Logs**: saved Google Cloud Logging queries, with click-to-refine, trace drill-down and filters watched in the background.
 - **Shield**: what each Google Cloud project exposes to the internet (Cloud Armor, load balancers, Cloud Run, App Engine, Cloud SQL), its traffic against what is usual and, for what stands out, since when, what was asked for, by whom (telling a scanner from the people using a service, and a request the sign-in page answered from one the service did) and what changed just before, the changes to access and defenses, who is being refused, how each service lets requests in (open, IAM, sign-in), which networks reach each database, which Cloud Storage buckets anyone may read and who reads their files, which Cloud Armor policy and sign-in stand on each way in through the load balancers (also drawn as a map of the ways in), which rules of each policy are enforced and which only log (preview), with what those would have denied, what reaches the services around the protection, everything one address did across the projects, and a warning when a door, a route or a database starts letting more in than what you last accepted, or a policy stops enforcing a rule, or a new account reads the files.
+- **Alerts**: the incidents the Cloud Monitoring alert policies of every project opened, in one place: what is open now, what each policy did over the last day, week or month on one clock, and what the policy's author wrote to do about it.
 - **Links**: cards for the consoles, dashboards and tools you open every day.
 
 What each tab does is described in [docs/features.md](docs/features.md).
@@ -60,7 +61,9 @@ gcloud auth application-default login
 
 **Shield**: the same credentials, with `roles/monitoring.viewer` on those projects as well (the tab reads Cloud Monitoring metrics; the Cloud Monitoring API must be enabled in the projects and in the quota project of the credentials). To say how each service lets requests in it also reads their configuration, which takes `roles/run.viewer` for Cloud Run, `roles/appengine.appViewer` for App Engine, `roles/cloudsql.viewer` for Cloud SQL `roles/compute.viewer` for the load balancers in front of them (where Cloud Armor policies are attached, whose rules it reads too, and Identity-Aware Proxy is usually switched on) and `roles/iam.securityReviewer` to list the Cloud Storage buckets and read who may read them (it reads permissions, no data). Who reads the files comes from the Cloud Storage Data Access audit log, which a project must turn on (Data Read for Cloud Storage) and which takes `roles/logging.privateLogViewer` to read; without them the rest of the tab works and those services show a `?` or say what could not be read.
 
-Add the projects with the **projects** button of the top bar: saving one reads a little from it and says, for Logs and for Shield, what can be read and which of these roles are missing.
+**Alerts**: the same credentials and the same `roles/monitoring.viewer`, which lists the alert policies of a project and the incidents they opened. Nothing is written: the policies stay where they are kept.
+
+Add the projects with the **projects** button of the top bar: saving one reads a little from it and says, for Logs, for Shield and for Alerts, what can be read and which of these roles are missing.
 
 ## Docker Compose
 

@@ -8,6 +8,7 @@ from opsdeck.domain.errors import NotFoundError, ShieldError, ValidationError
 from opsdeck.domain.logs import LogFilter
 from opsdeck.domain.sources import Feature, FeatureCheck, SourceCheck, SourceKind
 from tests.fakes import (
+    FakeAlertProvider,
     FakeLogProvider,
     FakeShieldProvider,
     InMemoryFilterRepository,
@@ -129,18 +130,20 @@ def test_a_source_whose_logs_are_already_off_can_still_be_edited():
 # ----- whether a source can be read --------------------------------------------
 
 
-def checkers(logs=None, shield=None):
+def checkers(logs=None, shield=None, alerts=None):
     return {
         Feature.LOGS: {SourceKind.GCP: logs or FakeLogProvider()},
         Feature.SHIELD: {SourceKind.GCP: shield or FakeShieldProvider()},
+        Feature.ALERTS: {SourceKind.GCP: alerts or FakeAlertProvider()},
     }
 
 
 def test_a_check_asks_every_feature_without_saving():
-    logs, shield = FakeLogProvider(), FakeShieldProvider()
+    logs, shield, alerts = FakeLogProvider(), FakeShieldProvider(), FakeAlertProvider()
     logs.check_result = SourceCheck(ok=True, message="no entries lately")
     shield.check_result = SourceCheck(ok=False, message="no permission", notes=("grant x",))
-    service = service_with(checkers=checkers(logs, shield))
+    alerts.check_result = SourceCheck(ok=True, message="no alert policy yet")
+    service = service_with(checkers=checkers(logs, shield, alerts))
 
     report = service.check_source("gcp", {"project": " proj "})
 
@@ -148,8 +151,10 @@ def test_a_check_asks_every_feature_without_saving():
     assert report.checks == (
         FeatureCheck(Feature.LOGS, True, "no entries lately"),
         FeatureCheck(Feature.SHIELD, False, "no permission", ("grant x",)),
+        FeatureCheck(Feature.ALERTS, True, "no alert policy yet"),
     )
     assert logs.checked[0].config == shield.checked[0].config == {"project": "proj"}
+    assert alerts.checked[0].config == {"project": "proj"}
     assert service.list_sources() == []
     with pytest.raises(ValidationError):
         service.check_source("gcp", {"project": ""})
@@ -162,9 +167,9 @@ def test_a_check_leaves_out_the_features_turned_off():
 
     report = service.check_source("gcp", {"project": "p"}, off=["shield"])
 
-    assert report.ok and [check.feature for check in report.checks] == [Feature.LOGS]
+    assert report.ok and [check.feature for check in report.checks] == [Feature.LOGS, Feature.ALERTS]
     assert shield.checked == []
-    assert service.check_source("gcp", {"project": "p"}, off=["logs", "shield"]).checks == ()
+    assert service.check_source("gcp", {"project": "p"}, off=["logs", "shield", "alerts"]).checks == ()
 
 
 def test_a_feature_that_fails_to_answer_is_not_ok_and_one_nobody_reads_is():
@@ -177,4 +182,5 @@ def test_a_feature_that_fails_to_answer_is_not_ok_and_one_nobody_reads_is():
     assert report.checks == (
         FeatureCheck(Feature.LOGS, True),
         FeatureCheck(Feature.SHIELD, False, "metrics are down"),
+        FeatureCheck(Feature.ALERTS, True),
     )

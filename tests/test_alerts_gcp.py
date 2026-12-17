@@ -1,0 +1,287 @@
+"""The alerts of GCP sources without network: the Cloud Monitoring client over
+httpx.MockTransport, the provider over it and the parsers over answers shaped
+like real ones (trimmed, with made-up names)."""
+
+from dataclasses import replace
+
+import httpx
+import pytest
+
+from opsdeck.domain.alerts import AlertPolicy, Condition, Severity
+from opsdeck.domain.errors import AlertsError
+from opsdeck.infrastructure.alerts.gcp import AlertingClient, GcpAlertProvider
+from opsdeck.infrastructure.alerts.gcp.parsing import filled_guide, incident_from, policy_from
+from tests.fakes import gcp_source, incident_of, ts
+
+SOURCE = gcp_source("proj-x", id_="s1")
+SINCE = ts("2026-10-24T12:00:00Z")
+POLICY = "projects/proj-x/alertPolicies/111"
+
+OPEN_ALERT = {
+    "name": "projects/proj-x/alerts/0.abc",
+    "state": "OPEN",
+    "openTime": "2026-10-31T09:00:00Z",
+    "resource": {
+        "type": "pubsub_subscription",
+        "labels": {"subscription_id": "orders-push", "project_id": "proj-x"},
+    },
+    "metric": {"type": "pubsub.googleapis.com/subscription/oldest_unacked_message_age"},
+    "policy": {"name": POLICY, "displayName": "Orders undelivered", "severity": "WARNING"},
+}
+CLOSED_ALERT = {
+    "name": "projects/proj-x/alerts/0.def",
+    "state": "CLOSED",
+    "openTime": "2026-10-30T09:00:00Z",
+    "closeTime": "2026-10-30T09:20:00Z",
+    "resource": {"type": "gae_app", "labels": {"module_id": "web", "project_id": "proj-x"}},
+    "policy": {"name": "projects/proj-x/alertPolicies/222", "displayName": "Signed up"},
+}
+POLICY_ITEM = {
+    "name": POLICY,
+    "displayName": "Orders undelivered",
+    "enabled": True,
+    "severity": "WARNING",
+    "documentation": {
+        "content": "Subscription `${resource.label.subscription_id}` of ${project}:"
+        " ${condition.display_name}. See ${metric.label.unknown}.\n",
+        "mimeType": "text/markdown",
+    },
+    "conditions": [
+        {
+            "displayName": "Older than 10 minutes",
+            "conditionThreshold": {
+                "filter": 'resource.type = "pubsub_subscription" AND'
+                ' metric.type = "pubsub.googleapis.com/subscription/oldest_unacked_message_age"',
+                "thresholdValue": 600,
+            },
+        },
+        {
+            "displayName": "Sent to the dead letter",
+            "conditionThreshold": {
+                "filter": 'metric.type = "pubsub.googleapis.com/subscription/dead_letter_message_count"'
+            },
+        },
+    ],
+    "notificationChannels": ["projects/proj-x/notificationChannels/1"],
+}
+
+
+def client(handler):
+    return AlertingClient(
+        load_credentials=lambda: "creds",
+        headers_for=lambda credentials: {"authorization": f"Bearer {credentials}"},
+        transport=httpx.MockTransport(handler),
+    )
+
+
+# ----- parsing ---------------------------------------------------------------------
+
+
+def test_an_incident_takes_its_name_from_the_resource_and_links_to_the_console():
+    incident = incident_from("proj-x", OPEN_ALERT)
+    expected = incident_of(
+        "0.abc",
+        "2026-10-31T09:00:00Z",
+        policy="Orders undelivered",
+        severity=Severity.WARNING,
+        resource="pubsub_subscription",
+        subject="orders-push",
+        labels={"subscription_id": "orders-push", "project_id": "proj-x"},
+        measure="pubsub.googleapis.com/subscription/oldest_unacked_message_age",
+        url="https://console.cloud.google.com/monitoring/alerting/alerts/0.abc?project=proj-x",
+    )
+    assert incident == replace(expected, policy_id=POLICY)
+    assert incident.open
+
+
+def test_a_log_match_incident_has_no_measure_and_an_unknown_resource_no_subject():
+    closed = incident_from("proj-x", CLOSED_ALERT)
+    assert (closed.closed_at, closed.measure, closed.subject) == (ts("2026-10-30T09:20:00Z"), "", "web")
+    assert closed.severity is Severity.NONE and not closed.open
+    odd = incident_from("proj-x", CLOSED_ALERT | {"resource": {"type": "brand_new", "labels": {"zone": "z"}}})
+    assert (odd.resource, odd.subject, odd.labels) == ("brand_new", "", {"zone": "z"})
+    assert incident_from("proj-x", CLOSED_ALERT | {"resource": None}).resource == ""
+
+
+def test_an_incident_said_closed_without_a_time_is_over_all_the_same():
+    item = {key: value for key, value in CLOSED_ALERT.items() if key != "closeTime"}
+    assert incident_from("proj-x", item).closed_at == ts("2026-10-30T09:00:00Z")
+
+
+@pytest.mark.parametrize("missing", ["name", "openTime", "policy"])
+def test_an_entry_missing_what_an_incident_needs_is_left_out(missing):
+    assert (
+        incident_from("proj-x", {key: value for key, value in OPEN_ALERT.items() if key != missing}) is None
+    )
+
+
+def test_a_policy_keeps_its_conditions_its_guide_and_how_many_it_notifies():
+    policy = policy_from("proj-x", POLICY_ITEM)
+    assert (policy.id, policy.name, policy.enabled, policy.severity) == (
+        POLICY,
+        "Orders undelivered",
+        True,
+        Severity.WARNING,
+    )
+    assert [(item.name, item.measure) for item in policy.conditions] == [
+        ("Older than 10 minutes", "pubsub.googleapis.com/subscription/oldest_unacked_message_age"),
+        ("Sent to the dead letter", "pubsub.googleapis.com/subscription/dead_letter_message_count"),
+    ]
+    assert policy.conditions[0].rule.startswith('resource.type = "pubsub_subscription"')
+    assert policy.channels == 1 and policy.guide.startswith("Subscription `${resource.label")
+    assert policy.url == "https://console.cloud.google.com/monitoring/alerting/policies/111?project=proj-x"
+
+
+def test_a_bare_policy_is_enabled_silent_and_without_guide_and_other_conditions_keep_their_rule():
+    bare = policy_from("proj-x", {"name": "projects/proj-x/alertPolicies/9"})
+    assert (bare.name, bare.enabled, bare.channels, bare.guide, bare.conditions) == ("9", True, 0, "", ())
+    assert policy_from("proj-x", {"displayName": "nameless"}) is None
+    logs = policy_from(
+        "proj-x",
+        {
+            "name": "projects/proj-x/alertPolicies/9",
+            "enabled": False,
+            "documentation": {"subject": "only a subject"},
+            "conditions": [
+                {"displayName": "match", "conditionMatchedLog": {"filter": 'textPayload:"signed up"'}},
+                {"displayName": "query", "conditionPrometheusQueryLanguage": {"query": "up == 0"}},
+            ],
+        },
+    )
+    assert not logs.enabled and logs.guide == ""
+    assert logs.conditions == (
+        Condition("match", "", 'textPayload:"signed up"'),
+        Condition("query", "", "up == 0"),
+    )
+
+
+def test_the_guide_is_filled_with_what_the_incident_tells_and_the_rest_stays_as_written():
+    policy, incident = policy_from("proj-x", POLICY_ITEM), incident_from("proj-x", OPEN_ALERT)
+    assert filled_guide(policy, incident) == (
+        "Subscription `orders-push` of proj-x: Older than 10 minutes. See ${metric.label.unknown}."
+    )
+    # which condition fired cannot be told: its name stays a placeholder
+    twin = AlertPolicy(
+        POLICY, "p", conditions=(Condition("a", "m"), Condition("b", "m")), guide="${condition.display_name}"
+    )
+    assert filled_guide(twin, incident) == "${condition.display_name}"
+    plain = AlertPolicy(
+        POLICY, "p", guide="${policy.display_name} on ${resource.type} (${resource.labels.project_id})"
+    )
+    assert filled_guide(plain, incident) == "p on pubsub_subscription (proj-x)"
+
+
+# ----- the client -------------------------------------------------------------------
+
+
+def test_alerts_are_read_page_by_page_up_to_the_limit_and_say_when_there_were_more():
+    asked = []
+
+    def handler(request):
+        asked.append(dict(request.url.params))
+        assert request.headers["authorization"] == "Bearer creds"
+        assert request.url.path == "/v3/projects/proj-x/alerts"
+        if "pageToken" not in request.url.params:
+            return httpx.Response(200, json={"alerts": [OPEN_ALERT, CLOSED_ALERT], "nextPageToken": "t2"})
+        return httpx.Response(200, json={"alerts": [CLOSED_ALERT, CLOSED_ALERT]})
+
+    found, more = client(handler).alerts("proj-x", 'state="OPEN"', 3)
+    assert (len(found), more) == (3, True)
+    assert asked[0] == {"filter": 'state="OPEN"', "orderBy": "open_time desc", "pageSize": "4"}
+    assert asked[1]["pageToken"] == "t2" and asked[1]["pageSize"] == "2"
+    found, more = client(handler).alerts("proj-x", 'state="OPEN"', 10)
+    assert (len(found), more) == (4, False)
+
+
+def test_an_empty_answer_is_no_incident():
+    assert client(lambda request: httpx.Response(200, json={})).alerts("proj-x", "x", 5) == ([], False)
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "said"),
+    [
+        (401, "Request had invalid authentication credentials.", "Google rejected the credentials"),
+        (
+            403,
+            "Cloud Monitoring API has not been used in project 1 before",
+            "gcloud services enable monitoring",
+        ),
+        (403, "Permission monitoring.alerts.list denied", "roles/monitoring.viewer"),
+        (404, "not found", "'proj-x' was not found"),
+        (429, "Quota exceeded", "limiting the reads"),
+        (500, "backend error", "failed (500): backend error"),
+    ],
+)
+def test_a_failure_says_what_to_do(status, message, said):
+    def handler(request):
+        return httpx.Response(status, json={"error": {"message": message}})
+
+    with pytest.raises(AlertsError, match=said.replace("(", r"\(").replace(")", r"\)")):
+        client(handler).policies("proj-x")
+
+
+def test_a_network_failure_is_an_alerts_error():
+    def handler(request):
+        raise httpx.ConnectError("no route")
+
+    with pytest.raises(AlertsError, match="did not answer"):
+        client(handler).alerts("proj-x", "x", 1)
+
+
+# ----- the provider ------------------------------------------------------------------
+
+
+def provider(alerts=(), policies=(), filters=None):
+    def handler(request):
+        if request.url.path.endswith("/alertPolicies"):
+            return httpx.Response(200, json={"alertPolicies": list(policies)})
+        condition = request.url.params["filter"]
+        if filters is not None:
+            filters.append(condition)
+        wanted = "OPEN" if condition == 'state="OPEN"' else "CLOSED"
+        return httpx.Response(200, json={"alerts": [item for item in alerts if item["state"] == wanted]})
+
+    return GcpAlertProvider(client(handler))
+
+
+def test_incidents_are_what_is_open_plus_what_closed_since_each_once_and_the_newest_first():
+    filters = []
+    earlier = OPEN_ALERT | {"name": "projects/proj-x/alerts/0.old", "openTime": "2026-06-01T00:00:00Z"}
+    found = provider([earlier, CLOSED_ALERT, OPEN_ALERT], filters=filters).incidents(SOURCE, SINCE, 100)
+    assert [item.id for item in found.incidents] == ["0.abc", "0.def", "0.old"]
+    assert not found.capped
+    assert sorted(filters) == ['close_time>="2026-10-24T12:00:00Z"', 'state="OPEN"']
+
+
+def test_a_full_reading_is_capped():
+    many = [CLOSED_ALERT | {"name": f"projects/proj-x/alerts/0.{index}"} for index in range(5)]
+    found = provider(many).incidents(SOURCE, SINCE, 3)
+    assert len(found.incidents) == 3 and found.capped
+
+
+def test_policies_come_sorted_by_name():
+    other = POLICY_ITEM | {"name": "projects/proj-x/alertPolicies/5", "displayName": "a first"}
+    assert [item.name for item in provider(policies=[POLICY_ITEM, other]).policies(SOURCE)] == [
+        "a first",
+        "Orders undelivered",
+    ]
+
+
+def test_the_check_reads_both_and_says_when_there_is_no_policy_or_no_access():
+    assert provider(policies=[POLICY_ITEM]).check(SOURCE).ok
+    empty = provider().check(SOURCE)
+    assert empty.ok and "no alert policy" in empty.message
+    wrong = provider().check(gcp_source("My Project", id_="s9"))
+    assert not wrong.ok and "not a Google Cloud project ID" in wrong.message
+
+    def refuse(request):
+        return httpx.Response(403, json={"error": {"message": "Permission denied"}})
+
+    denied = GcpAlertProvider(client(refuse)).check(SOURCE)
+    assert not denied.ok and "roles/monitoring.viewer" in denied.message
+
+
+def test_the_guide_goes_through_the_parser():
+    policy = policy_from("proj-x", POLICY_ITEM)
+    incident = incident_from("proj-x", OPEN_ALERT)
+    assert provider().guide(policy, incident).startswith("Subscription `orders-push` of proj-x")

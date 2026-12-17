@@ -174,9 +174,31 @@ The bell announces a new alert of the last hour on the desktop, also while the t
 
 OpsDeck only checks while it is open in a browser, so this is not a pager: keep alerting policies in Cloud Monitoring for the hours nobody is looking.
 
+## Alerts
+
+What the Cloud Monitoring alert policies of your projects say, without opening one console per project. Every project (see [Projects](#projects)) feeds the tab with nothing else to configure; turn the Alerts off for the ones that should stay out. The tab only reads: the policies, their thresholds and who they notify stay in Cloud Monitoring.
+
+**Open now** lists the incidents that are open, of every project, the most severe first and then the newest: the policy, what it fired on (the subscription, the service, the instance), the project and for how long. The number on the tab is the size of this list. When it is empty, one line says that nothing is firing; a project that could not be read says why, without hiding the others.
+
+Click an incident to open it in place: when it opened and closed, the resource with its labels, the condition and the metric it measures, how many channels the policy notifies, how often the same policy fired in the window, and **what the policy says**: the documentation its author wrote, with the placeholders filled for this incident. A policy without documentation says so, which is the cue to write one. From there, two links open the incident and the policy in the Google Cloud console.
+
+**Timeline** draws the chosen window (24 h, 7 d or 30 d) with every project on the same clock, so trouble that crossed projects lines up. A project is one lane with all its incidents, its count of open ones and how many there were; unfold it for one lane per policy, with how many times it fired and for how long an incident stood open. Click a bar to open that incident, a policy to list its incidents.
+
+- **keeps firing** marks a policy with 5 incidents or more in the window: its threshold sits where the measure usually is, or the trouble keeps coming back. Either way it is teaching people to ignore it.
+- Under each project, a line counts its policies and points at the ones that are **turned off** and the ones that **notify nobody** (no notification channel): those open incidents that only this tab shows.
+- A reading stops at 1,000 incidents per project; the tab says when a window had more.
+
+**Mute** a policy that is known noise (one that stays open for weeks by design, say): its incidents leave the list of what is open and the number on the tab, and its lane turns grey. Muted incidents stay one click away under the list, and muting is kept in this browser only: nothing changes in Cloud Monitoring and whoever the policy notifies is still notified.
+
+### Alert notifications
+
+The bell announces an incident that opened since the last check on the desktop, while the tab is in the background or another view is open. An incident is announced once, and the incidents of a muted policy never are.
+
+OpsDeck only checks while it is open in a browser, so this complements the notification channels of the policies and does not replace them.
+
 ## Background updates
 
-Feed badges, notifications, the auto refresh of the open feed (**◷ auto**) and the count of watched filters run in the background. The Shield tab's check of the last hour runs the same way (every 2 to 15 min). A thin line under the feed list, the filter list, the open feed and the Shield title fills up until the next update; hover it to see when that is, and click it to choose how often (every 1 to 15 min; the open feed every 30 s to 5 min).
+Feed badges, notifications, the auto refresh of the open feed (**◷ auto**) and the count of watched filters run in the background. The Shield tab's check of the last hour runs the same way (every 2 to 15 min), and so does the Alerts tab's check of what is open (every 1 to 15 min). A thin line under the feed list, the filter list, the open feed and the Shield and Alerts titles fills up until the next update; hover it to see when that is, and click it to choose how often (every 1 to 15 min; the open feed every 30 s to 5 min).
 
 The **● live** switch at the top of the feed list pauses all of it: the lines turn dashed, and feeds and filters only update when you open them or click Refresh. These choices are saved with the theme.
 

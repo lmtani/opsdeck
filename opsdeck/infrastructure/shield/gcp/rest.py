@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 
 import httpx
 
-from opsdeck.domain.errors import ShieldError
+from opsdeck.domain.errors import ExternalServiceError, ShieldError
 from opsdeck.infrastructure.logs.gcp.provider import credentials_problem
 
 type Params = Sequence[tuple[str, str | int | float | bool | None]]  # as httpx types a query
@@ -40,10 +40,12 @@ def default_headers(credentials) -> dict[str, str]:
 
 class GoogleRestClient:
     """One Google API read with one set of credentials, loaded on first use
-    and again after Google rejects them. `name` is how failures call the API."""
+    and again after Google rejects them. `name` is how failures call the API
+    and `error` what they are raised as: the error of the feature reading."""
 
     name = "The Google API"
     scopes: tuple[str, ...] = ()
+    error: type[ExternalServiceError] = ShieldError
 
     def __init__(
         self,
@@ -61,7 +63,7 @@ class GoogleRestClient:
     def _request(self, url: str, params: Params = (), body: Mapping | None = None) -> httpx.Response:
         """The API's answer, whatever its status, to a GET or, with a `body`,
         a POST of it (a read some APIs spell as a POST); network and
-        credential problems are ShieldErrors that say what to do."""
+        credential problems are errors of the client's kind that say what to do."""
         try:
             headers = dict(self._headers())
             if body is None:
@@ -69,7 +71,7 @@ class GoogleRestClient:
             else:
                 response = self._http.post(url, params=list(params), headers=headers, json=dict(body))
         except httpx.HTTPError as error:
-            raise ShieldError(
+            raise self.error(
                 f"{self.name} did not answer; check the network and try again. ({type(error).__name__})"
             ) from None
         if response.status_code == httpx.codes.UNAUTHORIZED:
@@ -87,7 +89,7 @@ class GoogleRestClient:
                 problem = credentials_problem(error)
                 if problem is None:
                     raise
-                raise ShieldError(problem) from None
+                raise self.error(problem) from None
 
     def _forget_credentials(self) -> None:
         with self._lock:

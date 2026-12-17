@@ -1,0 +1,223 @@
+"""Use cases of the alerts context: what is firing in each source, what its
+policies did over a window, and one incident with what its policy says to do
+about it."""
+
+import threading
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from opsdeck.domain.alerts import (
+    AlertPolicy,
+    AlertProvider,
+    AlertWindow,
+    Condition,
+    Incident,
+    Incidents,
+    alert_window,
+)
+from opsdeck.domain.alerts_rules import PolicyActivity, PolicyCount, activity, open_now, policy_count
+from opsdeck.domain.common import utc_now
+from opsdeck.domain.errors import DomainError, ExternalServiceError, NotFoundError, ValidationError
+from opsdeck.domain.sources import Feature, Source, SourceKind, SourceRepository
+
+
+@dataclass(frozen=True)
+class AlertsOverview:
+    """A source's alerting over [start, end): what is open now, the most
+    urgent first and however old, and what each policy did in the window.
+    `policies` counts how the policies are set up, None with the reason in
+    `policies_problem` when they could not be read. `capped` says the reading
+    was full, so the oldest incidents of the window are missing."""
+
+    source: Source
+    window: AlertWindow
+    start: datetime
+    end: datetime
+    open: tuple[Incident, ...] = ()
+    activity: tuple[PolicyActivity, ...] = ()
+    policies: PolicyCount | None = None
+    policies_problem: str = ""
+    capped: bool = False
+
+
+@dataclass(frozen=True)
+class IncidentReport:
+    """One incident with what is known around it: its policy as it is set up
+    (None when the policies could not be read, or the policy is gone), the
+    condition that fired when that can be told, the policy's guide filled for
+    this incident and how many times the policy fired in the window."""
+
+    incident: Incident
+    policy: AlertPolicy | None = None
+    condition: Condition | None = None
+    guide: str = ""
+    fired: int = 1
+    policies_problem: str = ""
+
+
+@dataclass(frozen=True)
+class AlertsStanding:
+    """What is open in a source right now, the most urgent first, or why it
+    could not be read."""
+
+    source_id: str
+    open: tuple[Incident, ...] = ()
+    problem: str = ""
+
+
+class AlertService:
+    """Reads through the provider of the source's kind.
+
+    A reading of the incidents is kept for `min_interval`, so the tab, its
+    auto refresh and the badge share one read of a source; the policies
+    change rarely and are kept for `policies_interval`.
+    """
+
+    def __init__(
+        self,
+        providers: Mapping[SourceKind, AlertProvider],
+        sources: SourceRepository,
+        clock: Callable[[], datetime] = utc_now,
+        min_interval: timedelta = timedelta(seconds=60),
+        policies_interval: timedelta = timedelta(minutes=10),
+        incidents_limit: int = 1000,
+        workers: int = 4,
+    ):
+        self._providers = providers
+        self._sources = sources
+        self._clock = clock
+        self._min_interval = min_interval
+        self._policies_interval = policies_interval
+        self._incidents_limit = incidents_limit
+        self._workers = workers
+        self._kept: dict[tuple, tuple[datetime, object]] = {}
+        self._reading: dict[tuple, threading.Lock] = {}
+        self._lock = threading.Lock()
+
+    def overview(self, source_id: str, window: AlertWindow | str) -> AlertsOverview:
+        source, provider = self._source(source_id)
+        chosen = alert_window(window)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            asked = pool.submit(self._policies, source, provider)
+            read_at, found = self._incidents(source, provider, chosen)
+            policies, problem = asked.result()
+        start = read_at - chosen.span
+        return AlertsOverview(
+            source=source,
+            window=chosen,
+            start=start,
+            end=read_at,
+            open=tuple(open_now(found.incidents)),
+            activity=tuple(activity(found.incidents, start, read_at)),
+            policies=None if problem else policy_count(policies),
+            policies_problem=problem,
+            capped=found.capped,
+        )
+
+    def incident(self, source_id: str, incident_id: str, window: AlertWindow | str) -> IncidentReport:
+        """One incident of the window's reading (or open now), with its
+        policy's guide. An incident closed before the window is a 404."""
+        source, provider = self._source(source_id)
+        chosen = alert_window(window)
+        _, found = self._incidents(source, provider, chosen)
+        incident = next((item for item in found.incidents if item.id == incident_id), None)
+        if incident is None:
+            raise NotFoundError(f"Incident '{incident_id}' is not among the ones of this window")
+        fired = sum(1 for item in found.incidents if item.policy_id == incident.policy_id)
+        policies, problem = self._policies(source, provider)
+        policy = next((item for item in policies if item.id == incident.policy_id), None)
+        if policy is None:
+            return IncidentReport(incident, fired=fired, policies_problem=problem)
+        return IncidentReport(
+            incident=incident,
+            policy=policy,
+            condition=policy.fired(incident),
+            guide=provider.guide(policy, incident) if policy.guide else "",
+            fired=fired,
+        )
+
+    def standing(self) -> list[AlertsStanding]:
+        """What is open in every source, for the badge and the notifications.
+        A source that cannot be read says why instead of failing the others."""
+        sources = self._watched()
+        self._forget({source.id for source in sources})
+        if not sources:
+            return []
+        with ThreadPoolExecutor(max_workers=min(self._workers, len(sources))) as pool:
+            return [found for found in pool.map(self._standing, sources) if found is not None]
+
+    def _standing(self, source: Source) -> AlertsStanding | None:
+        """None for a source removed or turned off while the round ran."""
+        try:
+            _, provider = self._source(source.id)
+            _, found = self._incidents(source, provider, AlertWindow.D1)
+        except DomainError:
+            return None
+        except ExternalServiceError as error:
+            return AlertsStanding(source.id, problem=str(error))
+        return AlertsStanding(source.id, open=tuple(open_now(found.incidents)))
+
+    def _incidents(
+        self, source: Source, provider: AlertProvider, window: AlertWindow
+    ) -> tuple[datetime, Incidents]:
+        """The window's reading and when it was made."""
+
+        def read(now: datetime) -> tuple[datetime, Incidents]:
+            return now, provider.incidents(source, now - window.span, self._incidents_limit)
+
+        return self._kept_or_read(("incidents", source.id, window), read, self._min_interval)
+
+    def _policies(self, source: Source, provider: AlertProvider) -> tuple[tuple[AlertPolicy, ...], str]:
+        """The source's policies, or the reason they could not be read: the
+        incidents are worth showing without them. A failed read is not kept."""
+
+        def read(_: datetime) -> tuple[AlertPolicy, ...]:
+            return tuple(provider.policies(source))
+
+        try:
+            return self._kept_or_read(("policies", source.id), read, self._policies_interval), ""
+        except ExternalServiceError as error:
+            return (), str(error)
+
+    def _watched(self) -> list[Source]:
+        """The sources the alerts read: of a kind there is a provider for and
+        not turned off for them."""
+        return [
+            source
+            for source in self._sources.list_all()
+            if source.kind in self._providers and source.feeds(Feature.ALERTS)
+        ]
+
+    def _source(self, source_id: str) -> tuple[Source, AlertProvider]:
+        source = self._sources.get(source_id)
+        if source is None:
+            raise NotFoundError(f"Project '{source_id}' not found")
+        provider = self._providers.get(source.kind)
+        if provider is None:
+            raise ValidationError(f"The alerts of projects of kind '{source.kind}' cannot be read")
+        if not source.feeds(Feature.ALERTS):
+            raise ValidationError(f"The alerts are turned off for '{source.name}'")
+        return source, provider
+
+    def _kept_or_read[T](self, key: tuple, read: Callable[[datetime], T], interval: timedelta) -> T:
+        """The reading kept under `key` while it is fresh, else a new one. Two
+        callers asking at once wait for one read instead of making two."""
+        with self._lock:
+            reading = self._reading.setdefault(key, threading.Lock())
+        with reading:
+            now = self._clock()
+            kept = self._kept.get(key)
+            if kept is not None and now - kept[0] < interval:
+                return kept[1]  # type: ignore[return-value]
+            value = read(now)
+            self._kept[key] = (now, value)
+        return value
+
+    def _forget(self, watched: set[str]) -> None:
+        """Drops the readings of sources no longer watched."""
+        with self._lock:
+            for key in [key for key in self._kept if key[1] not in watched]:
+                del self._kept[key]
+                self._reading.pop(key, None)

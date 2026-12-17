@@ -2,7 +2,7 @@
 
 A source is one place in a cloud (today a Google Cloud project). Its `kind`
 picks the adapters that talk to it, one per feature that reads sources: the
-logs and the shield today. A source feeds every feature unless it is turned
+logs, the shield and the alerts today. A source feeds every feature unless it is turned
 off for some (`off`), so a feature added later reads the sources already
 there.
 """
@@ -35,6 +35,7 @@ class Feature(StrEnum):
 
     LOGS = "logs"
     SHIELD = "shield"
+    ALERTS = "alerts"
 
 
 def _clean(text: str | None) -> str:
@@ -182,7 +183,8 @@ class SourceReport:
 
 class SourceChecker(Protocol):
     """What a feature's adapter for one kind of source answers before the
-    source is saved (the LogProvider and the ShieldProvider are one each)."""
+    source is saved (the LogProvider, the ShieldProvider and the AlertProvider
+    are one each)."""
 
     def check(self, source: Source) -> SourceCheck: ...
 

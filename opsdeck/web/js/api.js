@@ -80,6 +80,12 @@ export const api = {
   shieldAddress: (address, window) =>
     request(`/api/shield/addresses/${encodeURIComponent(address)}?window=${window}`),
 
+  // window: "24h", "7d" or "30d"
+  alertsStanding: () => request("/api/alerts/standing"),
+  alertsOverview: (id, window) => request(`/api/alerts/sources/${id}?window=${window}`),
+  alertsIncident: (id, incident, window) =>
+    request(`/api/alerts/sources/${id}/incidents/${encodeURIComponent(incident)}?window=${window}`),
+
   listGithubFeeds: () => request("/api/github/feeds"),
   createGithubFeed: (data) => request("/api/github/feeds", json("POST", data)),
   updateGithubFeed: (id, data) => request(`/api/github/feeds/${id}`, json("PUT", data)),

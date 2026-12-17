@@ -3138,6 +3138,142 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
   .sh-project-sum { margin-left: 0; }
 }
 
+/* ----- alerts view (alerts.js) ------------------------------------------- */
+
+/* How bad the policy's author said it is. Most policies say nothing: an incident of theirs is firing all the same, so it takes the warn color and a mark of its own. */
+.sev-critical, .sev-error { --k: var(--danger); }
+.sev-warning, .sev-none { --k: var(--sh-client); }
+.content:has(#view-alerts:not([hidden])) { max-width: 1440px; }
+#view-alerts { --al-name: minmax(220px, 32%); --al-sum: 136px; --al-rule: color-mix(in srgb, var(--text-dim) 15%, transparent); }
+.al-warn { color: var(--sh-client); font-weight: 600; }
+.al-dim { color: var(--text-dim); }
+.al-mark { flex: none; width: 14px; color: var(--k, var(--text-dim)); font-size: 11px; text-align: center; }
+
+/* one incident: a line that opens into its detail */
+.al-open { margin-bottom: 26px; }
+.al-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.al-item { border: 1px solid var(--border); border-left: 3px solid var(--k); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--k) 6%, var(--bg-panel)); }
+.al-item.is-closed { --k: var(--border-strong); }
+.al-item.is-flash { animation: entry-flash 1.6s var(--ease); }
+.al-item-line { display: flex; align-items: stretch; }
+.al-item-main { flex: 1; display: grid; grid-template-columns: 14px minmax(0, 1fr) minmax(0, 190px) 150px; gap: 14px; align-items: center; min-width: 0; padding: 10px 14px; border: 0; border-radius: var(--radius-sm) 0 0 var(--radius-sm); background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: background var(--speed) ease; }
+.al-item-main:hover { background: color-mix(in srgb, var(--k) 9%, transparent); }
+.al-item-main:focus-visible, .al-ext:focus-visible, .al-name:focus-visible, .al-jump:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.al-what { display: grid; gap: 2px; min-width: 0; }
+.al-what b, .al-subject, .al-project { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.al-what b { font-weight: 600; }
+.al-subject, .al-project { font: 12px var(--font-mono); color: var(--text-dim); }
+.al-project { text-align: right; }
+.al-age { display: grid; justify-items: end; gap: 1px; white-space: nowrap; }
+.al-age b { font: 700 17px/1.1 var(--font-display); font-variant-numeric: tabular-nums; }
+.al-age small { font: 11px var(--font-mono); color: var(--text-dim); }
+.al-ext { display: grid; flex: none; place-items: center; width: 40px; border-left: 1px solid var(--border); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; color: var(--text-dim); text-decoration: none; transition: background var(--speed) ease, color var(--speed) ease; }
+.al-ext:hover { background: var(--accent-soft); color: var(--accent); }
+.al-list.is-muted { margin-top: 8px; opacity: 0.75; }
+.al-muted-toggle { display: block; margin-top: 4px; }
+
+/* the incidents of one policy, in the timeline: when each opened and closed */
+.al-list.is-compact { gap: 2px; }
+.al-list.is-compact .al-item { border-color: transparent; border-left-color: var(--k); background: none; }
+.al-list.is-compact .al-item.is-shown { border-color: var(--border); border-left-color: var(--k); background: var(--bg-panel); }
+.al-list.is-compact .al-item-main { grid-template-columns: 14px 200px minmax(0, 1fr) 86px; padding: 5px 12px; }
+.al-list.is-compact .al-age b { font: 500 12px var(--font-mono); }
+.al-list.is-compact .al-ext { width: 32px; border-left-color: transparent; }
+.al-when { font: 12px var(--font-mono); white-space: nowrap; }
+.al-when i { margin: 0 6px; color: var(--text-dim); font-style: normal; }
+.al-still { color: var(--k); font-style: normal; font-weight: 600; }
+
+/* the detail: the facts on one side, what the policy says to do on the other */
+.al-detail { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 1.7fr); gap: 28px; padding: 14px 18px 18px 42px; border-top: 1px solid var(--border); animation: detail-open 200ms var(--ease); }
+.al-detail.is-loading { opacity: 0.7; }
+.al-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 14px; margin: 0 0 12px; font-size: 12.5px; }
+.al-facts dt { padding-top: 1px; font: 11.5px var(--font-mono); color: var(--text-dim); }
+.al-facts dd { margin: 0; overflow-wrap: anywhere; }
+.al-facts code { font: 11.5px var(--font-mono); }
+.al-labels { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.al-label { padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px; font: 11px var(--font-mono); color: var(--text-dim); }
+.al-label b { font-weight: 500; color: var(--text); }
+.al-jump { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; text-align: left; cursor: pointer; }
+.al-jump:hover { text-decoration: underline; }
+.al-rule summary { font: 11.5px var(--font-mono); color: var(--text-dim); cursor: pointer; }
+.al-rule summary:hover { color: var(--text); }
+.al-rule pre { max-height: 180px; margin: 6px 0 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-input); font: 11.5px/1.5 var(--font-mono); white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+.al-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.al-actions .btn { text-decoration: none; }
+.al-detail-guide { min-width: 0; }
+.al-detail-guide h4 { margin: 0 0 8px; font: 600 12px var(--font-display); text-transform: uppercase; letter-spacing: 0.07em; color: var(--text-dim); }
+.al-guide { max-width: 78ch; max-height: 440px; padding-right: 8px; font-size: 13.5px; line-height: 1.55; overflow: auto; overflow-wrap: anywhere; }
+.al-guide p { margin: 0 0 10px; }
+.al-guide ul, .al-guide ol { margin: 0 0 10px; padding-left: 20px; }
+.al-guide li { margin: 3px 0; }
+.al-guide h5 { margin: 14px 0 6px; font: 600 13.5px var(--font-body); }
+.al-guide code { padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-input); font: 12px var(--font-mono); }
+.al-guide a { color: var(--accent); }
+.al-guide > :last-child { margin-bottom: 0; }
+.al-noguide { max-width: 60ch; margin: 0; font-size: 13px; color: var(--text-dim); }
+
+/* the timeline: every project and every policy on one clock */
+.al-board { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); }
+.al-row { display: grid; grid-template-columns: var(--al-name) minmax(0, 1fr) var(--al-sum); gap: 14px; align-items: center; padding: 0 16px; }
+.al-axis { height: 28px; border-bottom: 1px solid var(--border); }
+.al-axis-lane { position: relative; height: 100%; font: 10.5px var(--font-mono); color: var(--text-dim); }
+.al-axis-lane span { position: absolute; top: 8px; transform: translateX(-50%); white-space: nowrap; }
+.al-axis-lane .al-now { right: 0; transform: none; color: var(--accent); }
+.al-proj + .al-proj { border-top: 1px solid var(--border); }
+.al-proj-row { min-height: 48px; }
+.al-proj.is-loading .al-proj-row .al-sum { animation: skel-breathe 1.6s ease-in-out infinite; }
+.al-name { display: flex; gap: 8px; align-items: center; min-width: 0; padding: 8px 0; border: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.al-name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.al-proj-row .al-name-text { flex: none; max-width: 70%; font: 600 15px var(--font-display); }
+.al-id { min-width: 0; overflow: hidden; font: 11.5px var(--font-mono); color: var(--text-dim); text-overflow: ellipsis; white-space: nowrap; }
+.al-caret { flex: none; width: 0; height: 0; border-top: 4px solid transparent; border-bottom: 4px solid transparent; border-left: 5px solid var(--text-dim); transition: transform var(--speed) ease; }
+[aria-expanded="true"] > .al-caret { transform: rotate(90deg); }
+.al-name:hover > .al-caret { border-left-color: var(--accent); }
+.al-lane { position: relative; height: 22px; background: var(--al-ticks); }
+.al-lane::before { content: ""; position: absolute; top: 50%; right: 0; left: 0; height: 1px; background: var(--border); }
+.al-proj-row .al-lane { height: 28px; }
+.al-bar { position: absolute; top: 4px; bottom: 4px; min-width: 3px; border-radius: 2px; background: var(--k); opacity: 0.8; cursor: pointer; }
+.al-lane.is-merged .al-bar { opacity: 0.55; }
+.al-bar:hover { z-index: 1; opacity: 1; outline: 1px solid var(--text); }
+.al-bar.is-open, .al-lane.is-merged .al-bar.is-open { border-radius: 2px 0 0 2px; opacity: 1; }
+.al-bar.is-open::after { content: ""; position: absolute; top: -3px; right: 0; bottom: -3px; width: 2px; border-radius: 1px; background: var(--k); animation: al-live 1.6s ease-in-out infinite; }
+.al-bar.is-muted, .al-lane.is-merged .al-bar.is-muted { background: var(--text-dim); opacity: 0.3; }
+.al-bar.is-muted::after { display: none; }
+@keyframes al-live { 50% { opacity: 0.2; } }
+.al-sum { display: flex; gap: 10px; align-items: baseline; justify-content: flex-end; font: 11.5px var(--font-mono); color: var(--text-dim); white-space: nowrap; }
+.al-sum b { font-weight: 600; color: var(--text); }
+.al-sum .al-flag { color: var(--k); }
+.al-sum .al-flag.is-calm { font-weight: 500; color: var(--ok); }
+.al-sum .al-flag.is-problem { color: var(--danger); }
+.al-proj-body { padding-bottom: 12px; border-top: 1px dashed var(--border); background: color-mix(in srgb, var(--bg) 32%, transparent); border-radius: 0 0 var(--radius) var(--radius); }
+.al-proj-body > p, .al-proj-body > .skeleton { margin: 10px 16px 0 29px; }
+.al-policy > .al-row { min-height: 34px; transition: background var(--speed) ease; }
+.al-policy > .al-row:hover { background: color-mix(in srgb, var(--text-dim) 7%, transparent); }
+.al-policy.is-open > .al-row { background: var(--bg-elev); }
+.al-policy.is-flash > .al-row { animation: entry-flash 1.6s var(--ease); }
+.al-policy .al-name { padding: 6px 0 6px 13px; font-size: 13px; }
+.al-policy.is-muted { --k: var(--text-dim); }
+.al-policy.is-muted .al-name-text { color: var(--text-dim); }
+.al-chip { flex: none; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--text-dim) 16%, transparent); color: var(--text-dim); font: 500 10.5px/16px var(--font-mono); white-space: nowrap; }
+.al-chip.is-restless { background: color-mix(in srgb, var(--sh-client) 18%, transparent); color: var(--sh-client); }
+.al-policy-body { padding: 6px 16px 12px 43px; }
+.al-policy-acts { display: flex; gap: 18px; }
+.al-policies { font: 11.5px var(--font-mono); color: var(--text-dim); }
+
+@media (max-width: 1080px) {
+  #view-alerts { --al-name: minmax(150px, 34%); --al-sum: 112px; }
+  .al-detail { grid-template-columns: 1fr; padding-left: 18px; }
+  .al-item-main, .al-list.is-compact .al-item-main { grid-template-columns: 14px minmax(0, 1fr) auto; }
+  .al-project { grid-column: 2; grid-row: 2; text-align: left; }
+  .al-list.is-compact .al-subject { grid-column: 2; grid-row: 2; }
+}
+@media (max-width: 760px) {
+  .al-row { grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; }
+  .al-row > .al-lane { grid-column: 1 / -1; grid-row: 2; margin-bottom: 6px; }
+  .al-axis { display: none; }
+  .al-policy-body { padding-left: 16px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   /* reduced motion must override every animation and transition */
   *, *::before, *::after {

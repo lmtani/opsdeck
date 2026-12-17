@@ -1,0 +1,84 @@
+"""The alerts' pure rules: which open incident comes first and what a policy
+did over a window."""
+
+from datetime import timedelta
+
+from opsdeck.domain.alerts import AlertPolicy, Condition, Severity
+from opsdeck.domain.alerts_rules import RESTLESS, activity, by_urgency, open_now, policy_count
+from tests.fakes import incident_of, ts
+
+START, END = ts("2026-10-24T12:00:00Z"), ts("2026-10-31T12:00:00Z")
+
+
+def test_the_worst_severity_comes_first_and_then_the_newest():
+    found = [
+        incident_of("months", "2026-06-01T00:00:00Z"),
+        incident_of("warned", "2026-10-31T11:00:00Z", severity=Severity.WARNING),
+        incident_of("fresh", "2026-10-31T11:30:00Z"),
+        incident_of("critical", "2026-10-30T00:00:00Z", severity=Severity.CRITICAL),
+        incident_of("error", "2026-10-31T11:59:00Z", severity=Severity.ERROR),
+    ]
+    assert [item.id for item in by_urgency(found)] == ["critical", "error", "warned", "fresh", "months"]
+
+
+def test_open_now_leaves_out_what_closed():
+    found = [
+        incident_of("over", "2026-10-31T10:00:00Z", "2026-10-31T10:05:00Z", severity=Severity.CRITICAL),
+        incident_of("still", "2026-10-31T09:00:00Z"),
+    ]
+    assert [item.id for item in open_now(found)] == ["still"]
+
+
+def test_an_incident_counts_for_the_time_it_was_open_within_the_window():
+    earlier = incident_of("i", "2026-10-20T00:00:00Z", "2026-10-25T12:00:00Z")
+    still = incident_of("j", "2026-10-31T06:00:00Z")
+    assert earlier.within(START, END) == timedelta(days=1)
+    assert still.within(START, END) == timedelta(hours=6)
+    assert incident_of("k", "2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z").within(START, END) == timedelta(0)
+    assert still.lasted(END) == timedelta(hours=6) and earlier.lasted(END) == timedelta(days=5, hours=12)
+
+
+def test_activity_groups_by_policy_with_what_is_open_first_and_then_what_fired_last():
+    found = [
+        incident_of("a1", "2026-10-30T09:00:00Z", "2026-10-30T09:30:00Z", policy="a"),
+        incident_of("a2", "2026-10-31T09:00:00Z", "2026-10-31T09:10:00Z", policy="a"),
+        incident_of("b1", "2026-10-26T00:00:00Z", policy="b", severity=Severity.ERROR),
+        incident_of("c1", "2026-10-29T00:00:00Z", "2026-10-29T01:00:00Z", policy="c"),
+        incident_of("old", "2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z", policy="gone"),
+    ]
+    b, a, c = activity(found, START, END)
+    assert (b.policy, b.count, b.open, b.severity) == ("b", 1, 1, Severity.ERROR)
+    assert b.time_open == timedelta(days=5, hours=12)
+    assert (a.policy, a.count, a.open, a.time_open) == ("a", 2, 0, timedelta(minutes=40))
+    assert [item.id for item in a.incidents] == ["a2", "a1"] and a.last_opened_at == ts(
+        "2026-10-31T09:00:00Z"
+    )
+    assert c.policy == "c" and not c.restless
+
+
+def test_a_policy_that_fired_many_times_in_the_window_is_restless():
+    found = [
+        incident_of(f"i{hour}", f"2026-10-30T{hour:02d}:00:00Z", f"2026-10-30T{hour:02d}:05:00Z")
+        for hour in range(RESTLESS)
+    ]
+    assert activity(found, START, END)[0].restless
+    assert not activity(found[1:], START, END)[0].restless
+
+
+def test_policies_are_counted_by_how_they_are_set_up():
+    policies = [
+        AlertPolicy("1", "notifies", channels=2),
+        AlertPolicy("2", "silent"),
+        AlertPolicy("3", "off", enabled=False),  # turned off: its silence is not news
+    ]
+    count = policy_count(policies)
+    assert (count.total, count.disabled, count.silent) == (3, 1, 1)
+
+
+def test_the_condition_that_fired_is_told_only_when_it_cannot_be_another():
+    age, dead = Condition("too old", "age"), Condition("dead letters", "dead")
+    incident = incident_of("i", "2026-10-31T00:00:00Z", measure="dead")
+    assert AlertPolicy("1", "one", conditions=(age,)).fired(incident) is age
+    assert AlertPolicy("1", "two", conditions=(age, dead)).fired(incident) is dead
+    assert AlertPolicy("1", "same", conditions=(dead, dead)).fired(incident) is None
+    assert AlertPolicy("1", "none").fired(incident) is None

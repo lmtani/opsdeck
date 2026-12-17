@@ -4,6 +4,7 @@ Service and API tests use these instead of MySQL, subprocess, Cloud Logging or
 HTTP. Each fake records what it was asked, so tests can assert on it.
 """
 
+from opsdeck.domain.alerts import AlertPolicy, AlertProvider, Incident, Incidents, Severity
 from opsdeck.domain.common import parse_timestamp
 from opsdeck.domain.deploys import Deploy, DeployFeed, DeployTarget
 from opsdeck.domain.errors import ExternalServiceError, GithubNotFoundError, ValidationError
@@ -296,6 +297,64 @@ class FakeShieldProvider(ShieldProvider):
 
     def block_command(self, source, address, policy):
         return f"block {address} in {policy} of {source.config['project']}"
+
+
+def incident_of(
+    id_: str,
+    opened: str,
+    closed: str | None = None,
+    policy: str = "errors",
+    severity: Severity = Severity.NONE,
+    **extra,
+) -> Incident:
+    """An incident of the policy `policy` (its id and its name), over [opened, closed)."""
+    return Incident(
+        id=id_,
+        policy_id=f"policies/{policy}",
+        policy=policy,
+        opened_at=ts(opened),
+        closed_at=ts(closed) if closed else None,
+        severity=severity,
+        **extra,
+    )
+
+
+class FakeAlertProvider(AlertProvider):
+    """Answers the stored incidents and policies, recording what it was asked.
+    Like the real one, it leaves out what closed before `since`."""
+
+    def __init__(self):
+        self.found: list[Incident] = []
+        self.capped = False
+        self.policy_list: list[AlertPolicy] = []
+        self.error: Exception | None = None
+        self.policies_error: Exception | None = None
+        self.asked: list = []  # (source id, since, limit)
+        self.asked_policies: list[str] = []
+        self.check_result = SourceCheck(ok=True)
+        self.checked: list[Source] = []
+
+    def check(self, source):
+        self.checked.append(source)
+        if self.error:
+            raise self.error
+        return self.check_result
+
+    def incidents(self, source, since, limit):
+        self.asked.append((source.id, since, limit))
+        if self.error:
+            raise self.error
+        kept = [item for item in self.found if item.closed_at is None or item.closed_at >= since]
+        return Incidents(tuple(kept[:limit]), capped=self.capped)
+
+    def policies(self, source):
+        self.asked_policies.append(source.id)
+        if self.policies_error:
+            raise self.policies_error
+        return list(self.policy_list)
+
+    def guide(self, policy, incident):
+        return policy.guide.replace("{subject}", incident.subject)
 
 
 class FakeLogProvider(LogProvider):

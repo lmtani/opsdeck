@@ -14,6 +14,7 @@ EVERY_CHOICES: dict[str, tuple[int, ...]] = {
     "github_every": (60, 120, 300, 600, 900),  # feed badges and notifications
     "feed_refresh_every": (30, 60, 120, 300),  # auto refresh of the open feed
     "shield_every": (120, 300, 600, 900),  # the shield's traffic, a handful of metric reads per project
+    "alerts_every": (60, 120, 300, 600, 900),  # the open incidents, one read per project
 }
 
 
@@ -25,6 +26,7 @@ class AppSettings:
     github_every: int = 300
     feed_refresh_every: int = 60
     shield_every: int = 300
+    alerts_every: int = 120
 
     def __post_init__(self):
         for name, choices in EVERY_CHOICES.items():

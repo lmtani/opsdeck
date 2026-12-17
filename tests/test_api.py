@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from opsdeck.application.alerts import AlertService
 from opsdeck.application.backup import BackupService
 from opsdeck.application.deploys import DeployService
 from opsdeck.application.github import GithubActivityService, GithubFeedService
@@ -17,9 +18,10 @@ from opsdeck.application.sharing import SharingService
 from opsdeck.application.shield import ShieldService
 from opsdeck.application.sources import SourceService
 from opsdeck.application.updates import UpdateService
+from opsdeck.domain.alerts import AlertPolicy, Condition, Severity
 from opsdeck.domain.common import utc_now
 from opsdeck.domain.deploys import Deploy, DeployKind, DeployPlatform, DeployTarget
-from opsdeck.domain.errors import GithubError, LogProviderError, ShieldError
+from opsdeck.domain.errors import AlertsError, GithubError, LogProviderError, ShieldError
 from opsdeck.domain.github import (
     Contribution,
     ContributionKind,
@@ -58,6 +60,7 @@ from opsdeck.domain.sources import Feature, SourceCheck, SourceKind
 from opsdeck.domain.updates import Release
 from opsdeck.presentation.api import Services, create_app
 from tests.fakes import (
+    FakeAlertProvider,
     FakeDeployFeed,
     FakeGithubProvider,
     FakeImageStore,
@@ -70,6 +73,7 @@ from tests.fakes import (
     InMemoryLinkRepository,
     InMemorySettingsRepository,
     InMemorySourceRepository,
+    incident_of,
     make_code_comment,
     make_event,
     make_push,
@@ -92,6 +96,7 @@ def world(tmp_path):
         images=FakeImageStore(),
         releases=FakeReleaseFeed(),
         shield=FakeShieldProvider(),
+        alerts=FakeAlertProvider(),
         now=datetime(2026, 10, 31, 12, 0, tzinfo=UTC),
     )
     services = Services(
@@ -99,7 +104,11 @@ def world(tmp_path):
         sources=SourceService(
             fakes.sources,
             fakes.filters,
-            {Feature.LOGS: {SourceKind.GCP: fakes.logs}, Feature.SHIELD: {SourceKind.GCP: fakes.shield}},
+            {
+                Feature.LOGS: {SourceKind.GCP: fakes.logs},
+                Feature.SHIELD: {SourceKind.GCP: fakes.shield},
+                Feature.ALERTS: {SourceKind.GCP: fakes.alerts},
+            },
         ),
         filters=LogFilterService(fakes.filters, fakes.sources),
         logs=LogQueryService(
@@ -126,6 +135,7 @@ def world(tmp_path):
             InMemoryBaselineRepository(),
             clock=lambda: fakes.now,
         ),
+        alerts=AlertService({SourceKind.GCP: fakes.alerts}, fakes.sources, clock=lambda: fakes.now),
     )
     web = tmp_path / "web"
     web.mkdir()
@@ -202,6 +212,7 @@ def test_a_source_is_checked_before_it_is_saved(world):
         "checks": [
             {"feature": "logs", "ok": True, "message": "", "notes": []},
             {"feature": "shield", "ok": True, "message": "", "notes": []},
+            {"feature": "alerts", "ok": True, "message": "", "notes": []},
         ],
     }
     assert world.logs.checked[-1].config == world.shield.checked[-1].config == {"project": "p-prod"}
@@ -218,11 +229,12 @@ def test_a_source_is_checked_before_it_is_saved(world):
                 "message": "",
                 "notes": ["The buckets cannot be read: grant x"],
             },
+            {"feature": "alerts", "ok": True, "message": "", "notes": []},
         ],
     }
     # a feature turned off is not asked
     only = client.post("/api/sources/check", json={"config": {"project": "p"}, "off": ["logs"]}).json()
-    assert only["ok"] and [check["feature"] for check in only["checks"]] == ["shield"]
+    assert only["ok"] and [check["feature"] for check in only["checks"]] == ["shield", "alerts"]
     unknown = client.post("/api/sources/check", json={"config": {"project": "p"}, "off": ["x"]})
     assert unknown.status_code == 422
     assert client.post("/api/sources/check", json={"config": {}}).status_code == 422
@@ -1363,3 +1375,115 @@ def test_shield_refuses_what_is_not_an_address_and_reports_unreadable_sources(wo
     assert report["sources"] == [
         {"source_id": source, "trail": None, "commands": [], "problem": world.shield.error.args[0]}
     ]
+
+
+# ----- alerts ------------------------------------------------------------------
+
+
+def test_alerts_overview_lists_what_is_open_and_what_each_policy_did(world):
+    source = add_source(world)["id"]
+    world.alerts.found = [
+        incident_of("i3", "2026-10-31T11:00:00Z", policy="queue stuck", severity=Severity.ERROR, subject="q"),
+        incident_of("i2", "2026-10-30T09:00:00Z", "2026-10-30T09:30:00Z"),
+        incident_of("i1", "2026-10-29T09:00:00Z", "2026-10-29T10:00:00Z"),
+    ]
+    world.alerts.policy_list = [
+        AlertPolicy("policies/errors", "errors"),
+        AlertPolicy("policies/x", "x", enabled=False),
+    ]
+    body = world.client.get(f"/api/alerts/sources/{source}", params={"window": "7d"}).json()
+    assert (body["source_id"], body["window"]) == (source, "7d")
+    assert (body["start"], body["end"]) == ("2026-10-24T12:00:00Z", "2026-10-31T12:00:00Z")
+    assert [item["id"] for item in body["open"]] == ["i3"]
+    assert body["open"][0] | {"labels": {}} == {
+        "id": "i3",
+        "policy_id": "policies/queue stuck",
+        "policy": "queue stuck",
+        "severity": "error",
+        "opened_at": "2026-10-31T11:00:00Z",
+        "closed_at": None,
+        "open": True,
+        "resource": "",
+        "subject": "q",
+        "labels": {},
+        "measure": "",
+        "url": "",
+    }
+    stuck, errors = body["activity"]
+    assert (stuck["policy"], stuck["count"], stuck["open"], stuck["seconds_open"]) == (
+        "queue stuck",
+        1,
+        1,
+        3600,
+    )
+    assert (errors["count"], errors["open"], errors["seconds_open"], errors["restless"]) == (
+        2,
+        0,
+        5400,
+        False,
+    )
+    assert [item["id"] for item in errors["incidents"]] == ["i2", "i1"]
+    assert body["policies"] == {"total": 2, "disabled": 1, "silent": 1}
+    assert not body["capped"] and body["policies_problem"] == ""
+
+
+def test_an_incident_comes_with_its_policy_and_the_guide_filled_for_it(world):
+    source = add_source(world)["id"]
+    world.alerts.found = [incident_of("0.a", "2026-10-31T11:00:00Z", subject="orders", measure="age")]
+    world.alerts.policy_list = [
+        AlertPolicy(
+            "policies/errors",
+            "errors",
+            conditions=(Condition("too old", "age", "age > 600"), Condition("dead", "dead", "dead > 0")),
+            guide="Look at {subject}.",
+            channels=2,
+            url="https://console.example/policy",
+        )
+    ]
+    body = world.client.get(f"/api/alerts/sources/{source}/incidents/0.a").json()
+    assert body["incident"]["id"] == "0.a" and body["fired"] == 1
+    assert body["guide"] == "Look at orders."
+    assert body["condition"] == {"name": "too old", "measure": "age", "rule": "age > 600"}
+    assert body["policy"] | {"conditions": []} == {
+        "id": "policies/errors",
+        "name": "errors",
+        "enabled": True,
+        "severity": "none",
+        "conditions": [],
+        "channels": 2,
+        "url": "https://console.example/policy",
+    }
+    assert world.client.get(f"/api/alerts/sources/{source}/incidents/nope").status_code == 404
+
+
+def test_alerts_reject_an_unknown_window_an_unknown_source_and_a_source_turned_off(world):
+    source = add_source(world)
+    url = f"/api/alerts/sources/{source['id']}"
+    assert world.client.get(url, params={"window": "1h"}).status_code == 422
+    assert world.client.get("/api/alerts/sources/nope").status_code == 404
+    world.client.put(f"/api/sources/{source['id']}", json=source | {"off": ["alerts"]})
+    assert world.client.get(url).status_code == 422
+    assert world.client.get("/api/alerts/standing").json() == []
+
+
+def test_an_alerts_backend_failure_is_a_502_and_standing_reports_it_per_source(world):
+    source = add_source(world)["id"]
+    world.alerts.found = [incident_of("i1", "2026-10-31T11:00:00Z")]
+    standing = world.client.get("/api/alerts/standing").json()
+    assert [(item["source_id"], [found["id"] for found in item["open"]]) for item in standing] == [
+        (source, ["i1"])
+    ]
+    other = add_source(world, "q")["id"]
+    world.alerts.error = AlertsError("No permission to read the alerts of project 'q'.")
+    response = world.client.get(f"/api/alerts/sources/{other}")
+    assert response.status_code == 502 and "No permission" in response.json()["detail"]
+    by_source = {item["source_id"]: item for item in world.client.get("/api/alerts/standing").json()}
+    assert by_source[source]["open"] and by_source[source]["problem"] == ""  # kept from a minute ago
+    assert by_source[other]["open"] == [] and "No permission" in by_source[other]["problem"]
+
+
+def test_the_alerts_interval_is_a_setting(world):
+    settings = world.client.get("/api/settings").json()
+    assert settings["alerts_every"] == 120 and 120 in settings["every_choices"]["alerts_every"]
+    assert world.client.put("/api/settings", json={"alerts_every": 300}).json()["alerts_every"] == 300
+    assert world.client.put("/api/settings", json={"alerts_every": 7}).status_code == 422
