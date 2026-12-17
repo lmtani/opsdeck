@@ -67,12 +67,20 @@ class AlertsStanding:
     problem: str = ""
 
 
+def _place(source: Source) -> tuple[str, tuple]:
+    """What a kept reading belongs to: the source as it is configured. A
+    source whose configuration was edited is another place to read, and what
+    was read from the old one must not answer for it."""
+    return source.id, tuple(sorted(source.config.items()))
+
+
 class AlertService:
     """Reads through the provider of the source's kind.
 
     A reading of the incidents is kept for `min_interval`, so the tab, its
     auto refresh and the badge share one read of a source; the policies
-    change rarely and are kept for `policies_interval`.
+    change rarely and are kept for `policies_interval`. Readings are kept per
+    source as it is configured (`_place`).
     """
 
     def __init__(
@@ -142,7 +150,7 @@ class AlertService:
         """What is open in every source, for the badge and the notifications.
         A source that cannot be read says why instead of failing the others."""
         sources = self._watched()
-        self._forget({source.id for source in sources})
+        self._forget({_place(source) for source in sources})
         if not sources:
             return []
         with ThreadPoolExecutor(max_workers=min(self._workers, len(sources))) as pool:
@@ -167,7 +175,7 @@ class AlertService:
         def read(now: datetime) -> tuple[datetime, Incidents]:
             return now, provider.incidents(source, now - window.span, self._incidents_limit)
 
-        return self._kept_or_read(("incidents", source.id, window), read, self._min_interval)
+        return self._kept_or_read(("incidents", *_place(source), window), read, self._min_interval)
 
     def _policies(self, source: Source, provider: AlertProvider) -> tuple[tuple[AlertPolicy, ...], str]:
         """The source's policies, or the reason they could not be read: the
@@ -177,7 +185,7 @@ class AlertService:
             return tuple(provider.policies(source))
 
         try:
-            return self._kept_or_read(("policies", source.id), read, self._policies_interval), ""
+            return self._kept_or_read(("policies", *_place(source)), read, self._policies_interval), ""
         except ExternalServiceError as error:
             return (), str(error)
 
@@ -212,12 +220,16 @@ class AlertService:
             if kept is not None and now - kept[0] < interval:
                 return kept[1]  # type: ignore[return-value]
             value = read(now)
-            self._kept[key] = (now, value)
+            # under the lock _forget walks the readings with: a round of the
+            # badge and a first read of a window may run at the same moment
+            with self._lock:
+                self._kept[key] = (now, value)
         return value
 
-    def _forget(self, watched: set[str]) -> None:
-        """Drops the readings of sources no longer watched."""
+    def _forget(self, watched: set[tuple[str, tuple]]) -> None:
+        """Drops the readings of sources no longer watched, and the ones made
+        of a source before its configuration changed."""
         with self._lock:
-            for key in [key for key in self._kept if key[1] not in watched]:
+            for key in [key for key in self._kept if (key[1], key[2]) not in watched]:
                 del self._kept[key]
                 self._reading.pop(key, None)

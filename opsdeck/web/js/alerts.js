@@ -66,9 +66,12 @@ let rounds = 0;
 let lastRefresh = 0;
 let standing = [];
 let mutedShown = false;
-// per source id: {overview, problem, loading}
+// per source id: {overview, problem, loading}. The overview is of the window on
+// screen (chooseWindow drops the others); a problem beside it means it is the
+// last one that could be read
 const projects = new Map();
-// what was asked about an incident, by `source|incident`: {loading, report, problem}
+// what was asked about an incident, by `source|incident`: {loading, report,
+// problem, window}; `window` is the one the report counted over
 const reports = new Map();
 // the rows showing their detail, by `place|source|incident`: an open incident
 // is listed under "Open now" and under its policy, and each opens by itself
@@ -111,7 +114,8 @@ function setHtml(node, html) {
   node.innerHTML = html;
 }
 
-const currentWindow = () => WINDOWS.find((item) => item.key === windowKey) || WINDOWS[1];
+const windowOf = (key) => WINDOWS.find((item) => item.key === key) || WINDOWS[1];
+const currentWindow = () => windowOf(windowKey);
 const plural = (count, one, many) => `${count.toLocaleString(LOCALE)} ${count === 1 ? one : many}`;
 const severityOf = (value) => SEVERITIES[value] || SEVERITIES.none;
 const clock = (date) =>
@@ -165,14 +169,15 @@ function setMuted(sourceId, policyId, name, on) {
 
 // Every open incident with its project, the most urgent first: from each
 // project's own reading, or from the badge's while that one is on its way.
+const openOf = (sourceId) =>
+  project(sourceId).overview?.open ||
+  standing.find((item) => item.source_id === sourceId)?.open ||
+  [];
+
 function openIncidents() {
   const found = [];
   for (const source of sources) {
-    const overview = project(source.id).overview;
-    const open = overview
-      ? overview.open
-      : standing.find((item) => item.source_id === source.id)?.open || [];
-    for (const incident of open) found.push({ source, incident });
+    for (const incident of openOf(source.id)) found.push({ source, incident });
   }
   return found.sort(
     (a, b) =>
@@ -467,7 +472,8 @@ function detailHtml(source, listed) {
     [
       "In this window",
       `<button type="button" class="al-jump" data-act="jump-policy" data-source="${escapeHtml(source.id)}" data-policy="${escapeHtml(incident.policy_id)}">` +
-        `fired ${escapeHtml(plural(fired, "time", "times"))} in ${escapeHtml(currentWindow().words)}</button>`,
+        // the window the count is of: while another one is being read, still the old
+        `fired ${escapeHtml(plural(fired, "time", "times"))} in ${escapeHtml(windowOf(entry.window).words)}</button>`,
     ],
   ]);
   const setup = policy ? `<h4>How the policy is set</h4>${setupHtml(policy, condition)}` : "";
@@ -514,11 +520,17 @@ async function loadReport(sourceId, incidentId, quiet = false) {
   try {
     const report = await api.alertsIncident(sourceId, incidentId, asked);
     if (asked !== windowKey) return;
-    reports.set(key, { report });
+    reports.set(key, { report, window: asked });
   } catch (error) {
     if (asked !== windowKey) return;
-    // an incident that left the window keeps what was read about it
-    reports.set(key, entry.report ? { report: entry.report } : { problem: error.message });
+    // an incident that left the window keeps what was read about it in this
+    // window; a count made over another one would be said of this one
+    reports.set(
+      key,
+      entry.report && entry.window === asked
+        ? { report: entry.report, window: asked }
+        : { problem: error.message }
+    );
   }
   renderAll();
 }
@@ -704,18 +716,17 @@ function policiesNote(overview) {
   return `<p class="al-policies">${parts.join(" · ")}</p>`;
 }
 
-function folded(source, state) {
+function folded(source) {
   const saved = stored(FOLDED_KEY, {})[source.id];
   if (typeof saved === "boolean") return saved;
   // by itself, a project opens while something not muted is firing in it
-  const open = state.overview?.open || [];
-  return !open.some((incident) => !isMuted(source.id, incident.policy_id));
+  return !openOf(source.id).some((incident) => !isMuted(source.id, incident.policy_id));
 }
 
 function projectHtml(source, span) {
   const state = project(source.id);
   const { overview } = state;
-  const isFolded = folded(source, state);
+  const isFolded = folded(source);
   const incidents = overview ? incidentsOf(overview) : [];
   const active = overview
     ? overview.open.filter((incident) => !isMuted(source.id, incident.policy_id))
@@ -725,18 +736,22 @@ function projectHtml(source, span) {
       severityOf(incident.severity).rank < severityOf(found).rank ? incident.severity : found,
     "none"
   );
+  // the last read failed: what shows is the reading before it
+  const outdated = state.problem && overview ? clock(new Date(overview.end)) : "";
   let sum = "";
   if (state.problem && !overview) sum = '<b class="al-flag is-problem">unread</b>';
   else if (!overview) sum = '<span class="al-dim">reading…</span>';
   else {
     const mutedOpen = overview.open.length - active.length;
-    sum =
-      (active.length
-        ? `<b class="al-flag sev-${escapeHtml(worst)}">${active.length} open</b>`
-        : '<b class="al-flag is-calm">calm</b>') +
-      `<span data-hint="${escapeHtml(plural(incidents.length, "incident", "incidents"))} in ${escapeHtml(currentWindow().words)}"` +
-      ` data-hint-sub="${escapeHtml(mutedOpen ? `${plural(mutedOpen, "open incident", "open incidents")} of muted policies not counted as open.` : "Counting the ones that opened earlier and were still open.")}">` +
-      `${incidents.length.toLocaleString(LOCALE)} in ${escapeHtml(currentWindow().short)}</span>`;
+    const flag = active.length
+      ? `<b class="al-flag sev-${escapeHtml(worst)}">${active.length} open</b>`
+      : '<b class="al-flag is-calm">calm</b>';
+    // the column holds two words: an outdated reading says so instead of its count
+    sum = outdated
+      ? `<b class="al-flag is-problem" data-hint="The last read failed" data-hint-sub="This is what was read at ${escapeHtml(outdated)}.">stale</b>${flag}`
+      : `${flag}<span data-hint="${escapeHtml(plural(incidents.length, "incident", "incidents"))} in ${escapeHtml(currentWindow().words)}"` +
+        ` data-hint-sub="${escapeHtml(mutedOpen ? `${plural(mutedOpen, "open incident", "open incidents")} of muted policies not counted as open.` : "Counting the ones that opened earlier and were still open.")}">` +
+        `${incidents.length.toLocaleString(LOCALE)} in ${escapeHtml(currentWindow().short)}</span>`;
   }
   let body = "";
   if (!isFolded) {
@@ -745,6 +760,9 @@ function projectHtml(source, span) {
     else if (!overview) body = '<div class="skeleton sh-skel-line"></div>';
     else {
       body =
+        (outdated
+          ? `<p class="sh-problem">The last read failed, so this is what was read at ${escapeHtml(outdated)}. ${messageHtml(state.problem)}</p>`
+          : "") +
         (overview.activity.length
           ? overview.activity.map((item) => policyHtml(source, item, span)).join("")
           : `<p class="sh-quiet">Nothing fired in ${escapeHtml(currentWindow().words)}.</p>`) +
@@ -867,13 +885,47 @@ function renderBadge() {
   setBadgeCount("alerts", open.length);
 }
 
-// An incident is announced once: the mark holds the ones already told.
+const toldId = (sourceId, incident) => `${sourceId}|${incident.id}`;
+const toldSource = (id) => id.slice(0, id.indexOf("|"));
+
+/* An incident is announced once. The mark holds what was told, `ids`, and the
+   projects read at least once, `sources`: the first reading of a project is
+   its backlog, not news. `found` is a round of the badge; it answers with the
+   incidents to announce and the mark to keep.
+   - A project that could not be read keeps what was told of it, or one failed
+     read would announce again what has been open for weeks.
+   - Every open incident is marked, of muted policies too: unmuting one is not
+     news either.
+   - A project no longer listed is forgotten, with what was told of it. */
+function announced(found, mark) {
+  // a list of ids in the first versions: the projects it names were read
+  const before = Array.isArray(mark) ? { ids: mark, sources: mark.map(toldSource) } : mark || {};
+  const told = new Set(before.ids || []);
+  const known = new Set(before.sources || []);
+  const listed = new Set(found.map((item) => item.source_id));
+  const read = new Set(found.filter((item) => !item.problem).map((item) => item.source_id));
+  const open = found
+    .filter((item) => read.has(item.source_id))
+    .flatMap((item) => item.open.map((incident) => ({ item, incident })));
+  return {
+    fresh: open.filter(
+      ({ item, incident }) =>
+        known.has(item.source_id) && !told.has(toldId(item.source_id, incident))
+    ),
+    mark: {
+      ids: [
+        ...open.map(({ item, incident }) => toldId(item.source_id, incident)),
+        ...[...told].filter((id) => listed.has(toldSource(id)) && !read.has(toldSource(id))),
+      ],
+      sources: [...listed].filter((id) => known.has(id) || read.has(id)),
+    },
+  };
+}
+
 function announce() {
-  const open = countedOpen();
-  const ids = open.map(({ item, incident }) => `${item.source_id}|${incident.id}`);
-  const told = new Set(notifier.mark(NOTIFY_ID) || []);
-  const fresh = open.filter(({ item, incident }) => !told.has(`${item.source_id}|${incident.id}`));
-  notifier.setMark(NOTIFY_ID, ids);
+  const { fresh: opened, mark } = announced(standing, notifier.mark(NOTIFY_ID));
+  notifier.setMark(NOTIFY_ID, mark);
+  const fresh = opened.filter(({ item, incident }) => !isMuted(item.source_id, incident.policy_id));
   const watching = visible && !document.hidden;
   if (!fresh.length || watching || notifier.setting(NOTIFY_ID) === null) return;
   const { item, incident } = fresh[0];
@@ -960,6 +1012,12 @@ function flash(selector) {
   node.classList.add("is-flash");
 }
 
+// What is kept about an incident answers for the window it was read in only.
+function isRead(sourceId, incidentId) {
+  const entry = reports.get(reportKey(sourceId, incidentId));
+  return Boolean(entry?.report) && entry.window === windowKey;
+}
+
 function toggleIncident(place, sourceId, incidentId) {
   const key = rowKey(place, sourceId, incidentId);
   if (shown.has(key)) {
@@ -968,7 +1026,7 @@ function toggleIncident(place, sourceId, incidentId) {
     return;
   }
   shown.add(key);
-  if (reports.get(reportKey(sourceId, incidentId))?.report) renderAll();
+  if (isRead(sourceId, incidentId)) renderAll();
   else loadReport(sourceId, incidentId);
 }
 
@@ -991,7 +1049,7 @@ function showIncident(sourceId, policyId, incidentId) {
   }
   const key = rowKey(place, sourceId, incidentId);
   shown.add(key);
-  if (reports.get(reportKey(sourceId, incidentId))?.report) renderAll();
+  if (isRead(sourceId, incidentId)) renderAll();
   else loadReport(sourceId, incidentId);
   flash(`[data-row="${CSS.escape(key)}"]`);
 }
@@ -1015,7 +1073,7 @@ function onClick(event) {
     if (!source) return;
     store(FOLDED_KEY, {
       ...stored(FOLDED_KEY, {}),
-      [sourceId]: !folded(source, project(sourceId)),
+      [sourceId]: !folded(source),
     });
     renderAll();
   } else if (act === "policy") {
@@ -1046,9 +1104,19 @@ function chooseWindow(key) {
   windowKey = key;
   store(WINDOW_KEY, key);
   renderWindow();
-  // how often a policy fired is counted over the window
+  // A reading is of its window: one of another is not drawn on this axis, nor
+  // kept in case this one cannot be read.
+  for (const state of projects.values()) {
+    state.overview = null;
+    state.problem = "";
+  }
+  // How often a policy fired is counted over the window. The details on screen
+  // stay, dimmed, until refresh() reads them again; the others are asked again
+  // when opened.
+  const onScreen = new Set([...shown].map((key) => key.slice(key.indexOf("|") + 1)));
   for (const [reportId, entry] of reports) {
-    if (entry.report) reports.set(reportId, { report: entry.report, loading: true });
+    if (onScreen.has(reportId) && entry.report) reports.set(reportId, { ...entry, loading: true });
+    else reports.delete(reportId);
   }
   poller?.ran();
   refresh();
@@ -1059,8 +1127,9 @@ async function toggleBell() {
     notifier.disable(NOTIFY_ID);
     toast("New incidents no longer notify");
   } else {
-    const told = countedOpen().map(({ item, incident }) => `${item.source_id}|${incident.id}`);
-    const result = await notifier.enable(NOTIFY_ID, true, told);
+    // from now on: what is open at this moment is not news
+    const { mark } = announced(standing, notifier.mark(NOTIFY_ID));
+    const result = await notifier.enable(NOTIFY_ID, true, mark);
     if (result === "on") toast("A new incident will notify on the desktop", "success");
     else if (result === "blocked" || notificationsBlocked())
       toast(

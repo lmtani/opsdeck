@@ -199,7 +199,7 @@ Under the incident, **How the policy is set** shows the settings that decide whe
 
 ### Alert notifications
 
-The bell announces an incident that opened since the last check on the desktop, while the tab is in the background or another view is open. An incident is announced once, and the incidents of a muted policy never are.
+The bell announces an incident that opened since the last check on the desktop, while the tab is in the background or another view is open. An incident is announced once, and the incidents of a muted policy never are. What was already open is not news: not when a project is added, not when a policy is unmuted, and not when a project could not be read for a while.
 
 OpsDeck only checks while it is open in a browser, so this complements the notification channels of the policies and does not replace them.
 

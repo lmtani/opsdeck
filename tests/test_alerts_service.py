@@ -2,6 +2,7 @@
 the backend, the policies read apart and one source's failure not hiding the
 others."""
 
+import threading
 from datetime import timedelta
 
 import pytest
@@ -131,6 +132,77 @@ def test_standing_reads_every_source_and_one_failure_does_not_hide_the_others(wo
     quiet.off = [Feature.ALERTS]
     sources.save(quiet)
     assert [item.source_id for item in service.standing()] == ["s1"]
+
+
+def test_a_source_whose_configuration_changed_is_read_again_at_once(world):
+    service, provider, _, sources = world
+    provider.found = [incident_of("old", "2026-10-31T11:00:00Z")]
+    provider.policy_list = [AlertPolicy("policies/errors", "errors")]
+    assert service.incident("s1", "old", "7d").policy is not None
+    assert (len(provider.asked), len(provider.asked_policies)) == (1, 1)
+
+    # the project ID was wrong and is fixed: nothing read from the old one answers for the new
+    fixed = sources.get("s1")
+    fixed.config = {"project": "proj-z"}
+    sources.save(fixed)
+    provider.found = [incident_of("new", "2026-10-31T11:30:00Z", policy="queue stuck")]
+    provider.policy_list = [AlertPolicy("policies/queue stuck", "queue stuck")]
+    overview = service.overview("s1", "7d")
+    assert [item.id for item in overview.open] == ["new"]
+    assert service.incident("s1", "new", "7d").policy == provider.policy_list[0]
+    assert (len(provider.asked), len(provider.asked_policies)) == (2, 2)
+    # the readings of the old configuration go with the next round of the badge
+    service.standing()
+    assert {key[2] for key in service._kept} == {(("project", "proj-z"),), (("project", "proj-y"),)}
+
+
+class WalkedWhileWritten(dict):
+    """A dict that lets something else run in the middle of the first walk
+    over it, which is when a write from another thread used to break it."""
+
+    def __init__(self, items, meanwhile):
+        super().__init__(items)
+        self._meanwhile = meanwhile
+
+    def __iter__(self):
+        walk = super().__iter__()
+        yield next(walk)
+        meanwhile, self._meanwhile = self._meanwhile, None
+        if meanwhile:
+            meanwhile()
+        yield from walk
+
+
+def test_a_reading_is_not_kept_in_the_middle_of_the_badge_round_dropping_old_ones(world):
+    """`standing` walks the kept readings to drop the stale ones while the tab,
+    in another thread, may be finishing a first read of a window. Keeping
+    that reading waits for the walk: it used to land in the middle of it and
+    fail the badge with "dictionary changed size during iteration"."""
+    service, provider, _, _ = world
+    service.overview("s1", "7d")
+    reading, answered = threading.Event(), threading.Event()
+    read = provider.incidents
+
+    def slow(source, since, limit):
+        if source.id == "s2" and not answered.is_set():
+            reading.set()
+            answered.wait(5)
+        return read(source, since, limit)
+
+    provider.incidents = slow
+    reader = threading.Thread(target=service.overview, args=("s2", "30d"))
+    reader.start()
+    assert reading.wait(5)  # the tab's read is on its way to the backend
+
+    def the_backend_answers():
+        answered.set()
+        reader.join(0.3)  # long enough to keep the reading, were nothing holding it back
+
+    service._kept = WalkedWhileWritten(service._kept, the_backend_answers)
+    standing = service.standing()
+    reader.join()
+    assert {item.source_id for item in standing} == {"s1", "s2"}
+    assert any(key[:2] == ("incidents", "s2") and key[-1] is AlertWindow.D30 for key in service._kept)
 
 
 def test_standing_says_why_a_source_could_not_be_read(world):
