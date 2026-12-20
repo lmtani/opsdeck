@@ -1,6 +1,7 @@
 """GithubApiProvider over httpx.MockTransport — no real network."""
 
 import json
+import re
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -610,6 +611,160 @@ def test_contributions_of_a_whole_org_read_only_repos_pushed_in_the_window():
     assert len(history_queries) == 1 and '"core"' in history_queries[0] and '"old"' not in history_queries[0]
     # a search over GitHub's 1000-result cap says what is missing
     assert snapshot.warnings and "returned 0 of 1500 items" in snapshot.warnings[0]
+
+
+# ----- wip view -------------------------------------------------------------
+
+
+def _stamp(at):
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _open_pull(repo, number, base, created):
+    return {
+        "number": number,
+        "title": f"Pull {number}",
+        "url": f"https://github.com/{repo}/pull/{number}",
+        "createdAt": created,
+        "headRefName": f"feat/{number}",
+        "baseRefName": base,
+        "repository": {"nameWithOwner": repo},
+        "author": {"__typename": "User", "login": "bob"},
+        "commits": {
+            "totalCount": 1,
+            "nodes": [{"commit": {"authoredDate": created, "committedDate": created}}],
+        },
+    }
+
+
+def _ref(name, at, pulls=0):
+    return {"name": name, "associatedPullRequests": {"totalCount": pulls}, "target": {"committedDate": at}}
+
+
+COMPARED = r'defaultBranchRef \{ compare\(headRef: ("[^"]*")'
+
+
+def _compared(ahead, at, login="ana"):
+    user = {"login": login} if login else None
+    nodes = [{"authoredDate": at, "committedDate": at, "author": {"user": user}}]
+    return {"aheadBy": ahead, "behindBy": 4, "commits": {"totalCount": 1, "nodes": nodes}}
+
+
+def test_work_in_progress_reads_open_pulls_and_the_branches_that_have_none():
+    now = datetime.now(UTC)
+    since = now - timedelta(days=28)
+    recent, old = _stamp(now - timedelta(days=2)), _stamp(now - timedelta(days=60))
+    first_page = [
+        _ref("main", recent),  # the default branch
+        _ref("develop", recent),  # open pull requests merge into it
+        _ref("feat/old", old),  # no commit in the period
+        _ref("feat/had-pr", recent, pulls=1),
+        _ref("spike/new", recent),
+    ]
+    second_page = [_ref("merged/leftover", recent), _ref("wip/nobody", recent), _ref("broken", recent)]
+    comparisons = {
+        "spike/new": _compared(3, recent),
+        "merged/leftover": _compared(0, recent),
+        "wip/nobody": _compared(1, recent, login=None),
+        "broken": None,  # GitHub could not compare it
+    }
+    searches, listings, compares = [], [], []
+
+    def handler(request):
+        if request.url.path == "/user":
+            return httpx.Response(200, json=USER)
+        body = json.loads(request.content)
+        query = body["query"]
+        if "search(" in query:
+            searches.append(body["variables"]["q"])
+            nodes = [_open_pull("acme/Core", 8, "develop", recent), _open_pull("acme/web", 9, "main", old)]
+            search = {"issueCount": 2, "pageInfo": {"hasNextPage": False}, "nodes": nodes}
+            return httpx.Response(200, json={"data": {"search": search}})
+        if "refs(" in query:
+            listings.append(query)
+            later = 'after: "p2"' in query
+            refs = {
+                "pageInfo": {"hasNextPage": not later, "endCursor": None if later else "p2"},
+                "nodes": second_page if later else first_page,
+            }
+            core = {"nameWithOwner": "acme/Core", "defaultBranchRef": {"name": "main"}, "refs": refs}
+            return httpx.Response(200, json={"data": {"r0": core} if later else {"r0": core, "r1": None}})
+        compares.append(query)
+        asked = re.findall(r'(c\d+): repository\(owner: "acme", name: "core"\) \{\s*' + COMPARED, query)
+        data = {}
+        for alias, name in asked:
+            found = comparisons[json.loads(name)]
+            data[alias] = {"defaultBranchRef": {"compare": found}} if found else None
+        return httpx.Response(200, json={"data": data})
+
+    provider = _provider(handler)
+    snapshot = provider.work_in_progress(FeedSpec("acme", repos=("core", "web")), since)
+
+    found = sorted(
+        (item.kind.value, item.repo, item.number, item.branch, item.author) for item in snapshot.items
+    )
+    assert found == [
+        ("branch", "acme/Core", 0, "spike/new", "ana"),
+        ("pull", "acme/Core", 8, "feat/8", "bob"),
+        ("pull", "acme/web", 9, "feat/9", "bob"),  # an open pull request counts however old
+    ]
+    branch = next(item for item in snapshot.items if item.branch == "spike/new")
+    assert (branch.ahead, branch.behind, branch.base) == (3, 4, "main")
+    assert branch.url == "https://github.com/acme/Core/compare/main...spike/new"
+    assert searches == ["is:pr is:open archived:false repo:acme/core repo:acme/web"]
+    assert len(listings) == 2 and len(compares) == 1
+    assert snapshot.warnings == [
+        "Could not read the branches of acme/web: missing or not visible to the token.",
+        "Could not compare 1 branch with the default branch: they are left out.",
+        "1 branch left out: the author email of the newest commit is not linked to a GitHub account.",
+    ]
+    assert snapshot.viewer == "alice"
+
+    calls = len(searches) + len(listings) + len(compares)
+    assert provider.work_in_progress(FeedSpec("acme", repos=("core", "web")), since) is snapshot  # cached
+    assert len(searches) + len(listings) + len(compares) == calls
+
+
+def test_work_in_progress_of_a_whole_org_lists_branches_of_recently_pushed_repos_only():
+    since = datetime(2026, 11, 1, tzinfo=UTC)
+    listings = []
+
+    def handler(request):
+        if request.url.path == "/user":
+            return httpx.Response(200, json=USER)
+        if request.url.path == "/orgs/acme/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {"name": "core", "full_name": "acme/core", "pushed_at": "2026-12-01T00:00:00Z"},
+                    {
+                        "name": "frozen",
+                        "full_name": "acme/frozen",
+                        "pushed_at": "2026-12-01T00:00:00Z",
+                        "archived": True,
+                    },
+                    {"name": "old", "full_name": "acme/old", "pushed_at": "2026-09-01T00:00:00Z"},
+                ],
+            )
+        query = json.loads(request.content)["query"]
+        if "refs(" in query:
+            listings.append(query)
+            refs = {"pageInfo": {"hasNextPage": False}, "nodes": []}
+            return httpx.Response(
+                200, json={"data": {"r0": {"defaultBranchRef": {"name": "main"}, "refs": refs}}}
+            )
+        search = {"issueCount": 1200, "pageInfo": {"hasNextPage": False}, "nodes": []}
+        return httpx.Response(200, json={"data": {"search": search}})
+
+    snapshot = _provider(handler).work_in_progress(FeedSpec("acme"), since)
+    assert (
+        len(listings) == 1
+        and '"core"' in listings[0]
+        and '"old"' not in listings[0]
+        and '"frozen"' not in listings[0]
+    )
+    assert snapshot.items == []
+    assert "returned 0 of 1200 open pull requests" in snapshot.warnings[0]
 
 
 # ----- incremental event windows -------------------------------------------

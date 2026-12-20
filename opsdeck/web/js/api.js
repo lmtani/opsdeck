@@ -102,6 +102,7 @@ export const api = {
     request(`/api/github/feeds/${id}/contributions`, json("POST", data)),
   feedContributionDay: (id, data) =>
     request(`/api/github/feeds/${id}/contributions/day`, json("POST", data)),
+  feedWip: (id, data) => request(`/api/github/feeds/${id}/wip`, json("POST", data)),
   githubEventContext: (subject) => request("/api/github/events/context", json("POST", subject)),
   queryGithub: (data) => request("/api/github/events/query", json("POST", data)),
   githubOrgRepos: (org) => request(`/api/github/orgs/${encodeURIComponent(org)}/repos`),

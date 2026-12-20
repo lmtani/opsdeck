@@ -920,7 +920,9 @@ body {
   font-size: 11px;
   color: var(--text-dim);
 }
-.results-actions { display: flex; gap: 8px; }
+/* wraps when the page is narrowed, by the window or by a side panel pushing it aside */
+.results-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.results-actions .btn { white-space: nowrap; }
 .results-heading { flex: 1 1 320px; min-width: 0; }
 .results-meta { overflow-wrap: anywhere; }
 .results-back {
@@ -2384,7 +2386,7 @@ body {
 /* ----- contributors mode (github-contributors.js) ---------------------- */
 
 .gh-seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); overflow: hidden; }
-.gh-seg button { font: 500 11.5px var(--font-mono); padding: 5px 11px; background: transparent; color: var(--text-dim); border: 0; cursor: pointer; transition: background var(--speed) ease, color var(--speed) ease; }
+.gh-seg button { font: 500 11.5px var(--font-mono); white-space: nowrap; padding: 5px 11px; background: transparent; color: var(--text-dim); border: 0; cursor: pointer; transition: background var(--speed) ease, color var(--speed) ease; }
 .gh-seg button + button { border-left: 1px solid var(--border-strong); }
 .gh-seg button:hover { color: var(--text); }
 .gh-seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
@@ -2643,6 +2645,116 @@ body {
 .gh-net-none { margin: 0; font-family: var(--font-mono); font-size: 11.5px; font-style: italic; color: var(--text-dim); }
 
 
+
+/* ----- wip mode: unmerged work per person (github-wip.js) ------------ */
+/* One color per stage through --k; draft and branch are told apart by shape too (hollow, dashed), not by hue alone. */
+.wst-review { --k: var(--accent); }
+.wst-changes { --k: var(--warn); }
+.wst-approved { --k: var(--ok); }
+.wst-draft { --k: var(--text-dim); }
+.wst-branch { --k: var(--kind-review); }
+/* sized by its own width, not the window's: the context panel pushes the page aside */
+.gh-wip { --wip-grid: color-mix(in srgb, var(--border) 75%, transparent); container-type: inline-size; }
+.gh-cg-summary .wst-review b { color: var(--k); }
+.gh-cg-summary .is-idle b { color: var(--warn); }
+.gh-cg-summary .is-flag b { color: var(--danger); }
+.gh-wip-idle-chip { --k: var(--warn); }
+.gh-wip-swatch { width: 12px; height: 7px; box-sizing: border-box; border-radius: 2px; background: currentColor; }
+.gh-wip-swatch:is(.wst-draft *, .wst-branch *) { background: transparent; border: 1.5px solid currentColor; }
+.wst-branch .gh-wip-swatch { border-style: dashed; }
+.gh-kind-chip.is-active .gh-wip-swatch { color: var(--bg); }
+
+.gh-wip-bar { display: flex; gap: 2px; height: 8px; margin: 4px 0 10px; border-radius: 4px; overflow: hidden; }
+.gh-wip-bar i { min-width: 4px; background: var(--k); transition: opacity var(--speed) ease; cursor: help; }
+.gh-wip-bar i.is-dim { opacity: 0.25; }
+.gh-wip-bar .wst-draft, .gh-wip-mix .wst-draft { background: color-mix(in srgb, var(--k) 45%, transparent); }
+.gh-wip-bar .wst-branch, .gh-wip-mix .wst-branch { background: repeating-linear-gradient(90deg, var(--k) 0 3px, transparent 3px 5px); }
+
+/* one block per person: who on the left, one line per item on the right, the lines on one time axis */
+.gh-wip-list { margin-top: 10px; }
+.gh-wip-person { display: grid; grid-template-columns: 184px minmax(0, 1fr); column-gap: 18px; padding: 12px 0; border-top: 1px solid var(--border); }
+.gh-wip-axis { padding: 0 0 4px; border-top: 0; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-dim); }
+.gh-wip-line { display: grid; grid-template-columns: minmax(140px, 240px) minmax(0, 1fr) 92px; align-items: center; column-gap: 12px; padding: 0 8px; }
+.gh-wip-ticks { position: relative; height: 14px; }
+.gh-wip-ticks span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+.gh-wip-ticks span.is-start { transform: none; }
+.gh-wip-ticks span.is-end { transform: translateX(-100%); }
+.gh-wip-axis .gh-wip-status { text-align: right; }
+
+.gh-wip-who { display: flex; flex-direction: column; gap: 5px; min-width: 0; font-size: 12px; color: var(--text-dim); }
+.gh-wip-name { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; color: var(--text); }
+.gh-wip-name b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.gh-wip-name .gh-person-avatar { flex-shrink: 0; width: 24px; height: 24px; border: 1px solid var(--border-strong); }
+.is-you .gh-wip-name .gh-person-avatar { box-shadow: 0 0 0 1.5px var(--accent); }
+.gh-wip-load b { font-family: var(--font-display); font-size: 18px; font-weight: 600; color: var(--text); margin-right: 3px; }
+.gh-wip-mix { display: flex; gap: 1px; height: 5px; border-radius: 3px; overflow: hidden; background: var(--bg-elev); }
+.gh-wip-mix i { background: var(--k); }
+.gh-wip-queue.is-late { color: var(--accent); }
+.gh-wip-person-link { align-self: flex-start; margin-top: 2px; padding: 0; border: 0; background: none; font: inherit; font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); cursor: pointer; opacity: 0; transition: opacity var(--speed) ease, color var(--speed) ease; }
+.gh-wip-person:hover .gh-wip-person-link, .gh-wip-person-link:focus-visible { opacity: 1; }
+.gh-wip-person-link:hover { color: var(--accent); }
+
+.gh-wip-items { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.gh-wip-row { width: 100%; height: 28px; border: 1px solid transparent; border-radius: var(--radius-sm); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; transition: background var(--speed) ease, border-color var(--speed) ease; }
+.gh-wip-row:hover { background: color-mix(in srgb, var(--bg-elev) 70%, transparent); }
+.gh-wip-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.gh-wip-row.is-selected { background: var(--bg-elev); border-color: var(--border-strong); }
+.gh-wip-row.is-current { border-color: var(--accent); }
+.gh-wip-label { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.gh-wip-code { flex-shrink: 0; font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+.gh-wip-branch { flex-shrink: 0; width: 12px; height: 12px; fill: none; stroke: var(--k); stroke-width: 1.5; }
+.gh-wip-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.gh-wip-lane { position: relative; display: block; height: 26px; background-image: repeating-linear-gradient(to left, var(--wip-grid) 0 1px, transparent 1px calc(100% / var(--weeks, 4))); }
+.gh-wip-work, .gh-wip-idle { position: absolute; top: 8px; height: 10px; box-sizing: border-box; }
+.gh-wip-work { min-width: 3px; border-radius: 3px; background: var(--k); }
+.gh-wip-idle { border-radius: 0 3px 3px 0; background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--k) 60%, transparent) 0 2px, transparent 2px 6px); }
+.wst-draft .gh-wip-work { background: transparent; border: 1.5px solid var(--k); }
+.wst-branch .gh-wip-work { background: transparent; border: 1.5px dashed var(--k); }
+.gh-wip-tick { position: absolute; top: 8px; width: 2px; height: 10px; margin-left: -1px; background: var(--bg); opacity: 0.7; }
+:is(.wst-draft, .wst-branch) .gh-wip-tick { background: var(--k); }
+.gh-wip-clip { position: absolute; top: 6px; left: 0; padding: 0 4px; border-radius: 3px; background: var(--bg-panel); font-family: var(--font-mono); font-size: 10px; color: var(--text); }
+.gh-wip-status { display: flex; align-items: center; justify-content: flex-end; gap: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.gh-wip-status.is-idle { color: var(--warn); }
+.gh-wip-flag { display: inline-block; flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
+.gh-wip-more { align-self: flex-start; margin: 4px 0 0 8px; padding: 0; border: 0; background: none; font: inherit; font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); cursor: pointer; }
+.gh-wip-more:hover { color: var(--accent); }
+.gh-wip-none { margin: 4px 8px; font-size: 12px; font-style: italic; color: var(--text-dim); }
+
+/* an item opened in place: whose move it is, then the facts */
+.gh-wip-detail { margin: 2px 0 8px; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg-elev); animation: detail-open 220ms var(--ease); }
+.gh-wip-detail-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.gh-wip-stage { padding: 1px 8px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--k) 60%, transparent); font-family: var(--font-mono); font-size: 11px; color: var(--k); }
+.gh-wip-detail-what { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-dim); }
+.gh-wip-turn { margin: 10px 0 0; font-size: 13.5px; }
+.gh-wip-warn { margin: 6px 0 0; font-size: 12.5px; color: var(--danger); }
+.gh-wip-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 10px 0 0; font-size: 12px; }
+.gh-wip-facts dt { color: var(--text-dim); }
+.gh-wip-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 11.5px; }
+.gh-wip-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+
+.gh-wip-legend .gh-wip-flag { margin-right: 2px; }
+.gh-wip-key { position: relative; display: inline-block; width: 22px; height: 9px; margin-right: 6px; box-sizing: border-box; border-radius: 3px; background: var(--k); vertical-align: -1px; }
+.gh-wip-key.is-idle { border-radius: 0; background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--k) 60%, transparent) 0 2px, transparent 2px 6px); }
+.gh-wip-key.is-ticked { background: linear-gradient(90deg, var(--k) 6px, var(--bg) 6px 8px, var(--k) 8px 14px, var(--bg) 14px 16px, var(--k) 16px); }
+.gh-wip-key.wst-draft { background: transparent; border: 1.5px solid var(--k); }
+.gh-wip-key.wst-branch { background: transparent; border: 1.5px dashed var(--k); }
+
+.gh-wip-skel-person { min-height: 34px; }
+.gh-wip-skel-who { width: var(--w); height: 14px; }
+.gh-wip-skel-line { width: calc(100% - var(--l)); height: 10px; margin: 8px 0 8px var(--l); }
+
+@container (max-width: 820px) {
+  .gh-wip-person { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
+  .gh-wip-axis > span:first-child { display: none; }
+  .gh-wip-who { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+  .gh-wip-mix { width: 120px; }
+  .gh-wip-person-link { margin-top: 0; opacity: 1; }
+}
+@container (max-width: 560px) {
+  .gh-wip-line { grid-template-columns: minmax(90px, 140px) minmax(0, 1fr) 66px; column-gap: 8px; padding: 0 4px; }
+  .gh-wip-ticks span:not(.is-start, .is-end) { display: none; }
+  .gh-wip-axis .gh-wip-status { visibility: hidden; }
+}
 
 /* ----- sharing: export / import (share.js) ---------------------------- */
 

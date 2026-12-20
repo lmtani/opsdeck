@@ -3,7 +3,7 @@
 The *Out models are the response contract: they read the entity's
 attributes by name (from_attributes), so a field is only sent when it is
 declared here, and the models with a shape of their own (events, activity,
-contributions) are built explicitly.
+contributions, work in progress) are built explicitly.
 """
 
 from collections.abc import Sequence
@@ -21,15 +21,19 @@ from opsdeck.domain.alerts_rules import PolicyActivity
 from opsdeck.domain.deploys import DeployKind, DeployPlatform, DeployTarget
 from opsdeck.domain.errors import ValidationError
 from opsdeck.domain.github import (
+    CheckState,
     ContributionKind,
     EventKind,
     EventSource,
     GithubActivity,
     GithubContributions,
     GithubEvent,
+    GithubWip,
     ItemState,
     ReviewState,
     SubjectType,
+    WipKind,
+    WipStage,
 )
 from opsdeck.domain.logs import Freshness, Refinement, SeverityBand, TimeRange
 from opsdeck.domain.settings import EVERY_CHOICES
@@ -567,6 +571,70 @@ class GithubContributionsOut(BaseModel):
             until=result.until,
             counts=[DailyContributionOut.model_validate(count) for count in result.counts],
             avatars=result.avatars,
+            viewer=result.viewer,
+            fetched_at=result.fetched_at,
+            warnings=result.warnings,
+            rate_remaining=result.quota.remaining if result.quota else None,
+            rate_limit=result.quota.limit if result.quota else None,
+        )
+
+
+class GithubWipIn(BaseModel):
+    days: int = 28  # branches without a pull request count when they had a commit in these days
+
+
+class WipReviewOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    login: str
+    state: ReviewState
+    at: datetime
+
+
+class WipItemOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    kind: WipKind
+    repo: str
+    branch: str
+    author: str
+    avatar: str = ""
+    number: int = 0
+    title: str = ""
+    url: str = ""
+    base: str = ""
+    started_at: datetime
+    last_commit_at: datetime
+    stage: WipStage
+    stage_since: datetime  # since when it stands where it is
+    waits_on_reviewers: bool  # whose move it is: the reviewers', else the author's
+    conflicting: bool = False
+    checks: CheckState | None = None
+    commits: list[datetime] = []  # when the newest commits were written, newest first
+    commit_count: int = 0
+    additions: int = 0
+    deletions: int = 0
+    files: int = 0
+    ahead: int = 0
+    behind: int = 0
+    requested: list[str] = []
+    reviews: list[WipReviewOut] = []
+
+
+class GithubWipOut(BaseModel):
+    since: datetime
+    items: list[WipItemOut]
+    viewer: str = ""
+    fetched_at: datetime
+    warnings: list[str] = []
+    rate_remaining: int | None = None
+    rate_limit: int | None = None
+
+    @classmethod
+    def from_entity(cls, result: GithubWip) -> "GithubWipOut":
+        return cls(
+            since=result.since,
+            items=[WipItemOut.model_validate(item) for item in result.items],
             viewer=result.viewer,
             fetched_at=result.fetched_at,
             warnings=result.warnings,

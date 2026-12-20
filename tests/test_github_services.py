@@ -26,6 +26,7 @@ from tests.fakes import (
     make_pr_action,
     make_review,
     ts,
+    wip_item,
 )
 
 
@@ -317,3 +318,41 @@ def test_contribution_day_lists_one_cell_from_the_same_read(feeds):
     assert provider.contribution_calls[0] == provider.contribution_calls[1]  # same window, same cache key
     with pytest.raises(ValidationError):
         service.contribution_day(feed.id, 7, "UTC", "bob", grid.since - timedelta(days=1))
+
+
+# ----- wip view --------------------------------------------------------------
+
+
+def test_feed_wip_reads_since_the_hour_and_keeps_what_the_feed_lets_through(feeds):
+    provider = FakeGithubProvider()
+    feed = GithubFeedService(feeds).create_feed(name="Core", org="acme", repos=["core"])
+    provider.wip = [
+        wip_item(author="renovate[bot]"),
+        wip_item(author="bob"),
+        wip_item(author="ana", number=8),
+    ]
+    provider.wip_warnings = ["1 branch left out"]
+
+    before = utc_now()
+    result = GithubActivityService(provider, feeds).feed_wip(feed.id, 14)
+
+    ((spec, since),) = provider.wip_calls
+    assert spec == feed.spec and since == result.since
+    assert (since.minute, since.second, since.microsecond) == (
+        0,
+        0,
+        0,
+    )  # the provider's cache key holds for an hour
+    assert before - timedelta(days=14, hours=1) <= since <= before - timedelta(days=14)
+    assert [item.author for item in result.items] == ["ana", "bob"]
+    assert result.warnings == ["1 branch left out"] and result.viewer == "alice"
+
+
+@pytest.mark.parametrize("days", [0, 93])
+def test_feed_wip_rejects_bad_periods_and_unknown_feeds(feeds, days):
+    feed = GithubFeedService(feeds).create_feed(name="Org", org="acme")
+    service = GithubActivityService(FakeGithubProvider(), feeds)
+    with pytest.raises(ValidationError):
+        service.feed_wip(feed.id, days)
+    with pytest.raises(NotFoundError):
+        service.feed_wip("ghost", 28)

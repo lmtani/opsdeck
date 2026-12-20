@@ -561,6 +561,136 @@ class GithubContributions:
     quota: Quota | None = None
 
 
+class WipKind(StrEnum):
+    """What a piece of unmerged work is."""
+
+    PULL = "pull"  # an open pull request, drafts included
+    BRANCH = "branch"  # a pushed branch ahead of the default one, with no pull request
+
+
+class WipStage(StrEnum):
+    """Where unmerged work stands, which says whose move it is: only a pull
+    request awaiting review waits on someone other than its author."""
+
+    REVIEW = "review"  # waiting on reviewers
+    CHANGES = "changes"  # reviewers asked for changes
+    APPROVED = "approved"  # approved, not merged yet
+    DRAFT = "draft"
+    BRANCH = "branch"  # pushed, no pull request yet
+
+
+class CheckState(StrEnum):
+    """The combined state of a pull request's checks on its newest commit."""
+
+    PASSING = "passing"
+    FAILING = "failing"
+    PENDING = "pending"
+
+
+@dataclass(frozen=True)
+class WipReview:
+    """A reviewer's latest verdict on a pull request."""
+
+    login: str
+    state: ReviewState  # approved or changes_requested
+    at: datetime
+
+
+@dataclass(frozen=True)
+class WipItem:
+    """One piece of unmerged work: an open pull request, or a pushed branch
+    that is ahead of the default branch and has none."""
+
+    kind: WipKind
+    repo: str  # "org/name"
+    branch: str  # the head branch
+    author: str  # the PR's author, or the author of the branch's newest commit
+    started_at: datetime  # the PR's opening or the oldest commit read, whichever came first
+    last_commit_at: datetime
+    avatar: str = ""
+    number: int = 0  # 0 for a branch
+    title: str = ""
+    url: str = ""  # the PR, or the branch compared with the default one, on github.com
+    base: str = ""  # the branch it would merge into
+    draft: bool = False
+    # GitHub's review decision; None when the repo does not require reviews
+    # (the verdicts then decide) or a required review is still missing
+    decision: ReviewState | None = None
+    review_required: bool = False
+    conflicting: bool = False
+    checks: CheckState | None = None  # None: no checks, or unknown
+    commits: tuple[datetime, ...] = ()  # when the newest commits were written, newest first
+    commit_count: int = 0
+    additions: int = 0
+    deletions: int = 0
+    files: int = 0
+    ahead: int = 0  # commits the branch has that the default branch lacks
+    behind: int = 0  # and the other way round
+    requested: tuple[str, ...] = ()  # asked to review and not answered yet: logins, "org/team" for teams
+    requested_at: datetime | None = None  # the last time a review was asked or the draft was made ready
+    reviews: tuple[WipReview, ...] = ()
+
+    @property
+    def stage(self) -> WipStage:
+        if self.kind is WipKind.BRANCH:
+            return WipStage.BRANCH
+        if self.draft:
+            return WipStage.DRAFT
+        decision = self.decision
+        if decision is None and not self.review_required:
+            verdicts = {review.state for review in self.reviews}
+            if ReviewState.CHANGES_REQUESTED in verdicts:
+                decision = ReviewState.CHANGES_REQUESTED
+            elif ReviewState.APPROVED in verdicts:
+                decision = ReviewState.APPROVED
+        if decision is ReviewState.CHANGES_REQUESTED:
+            return WipStage.CHANGES
+        if decision is ReviewState.APPROVED:
+            return WipStage.APPROVED
+        return WipStage.REVIEW
+
+    @property
+    def stage_since(self) -> datetime:
+        """Since when the work stands where it is: the last hand-over to the
+        reviewers (opening, commit or request), the newest verdict that set
+        it back or approved it, or its start for a draft or a branch."""
+        stage = self.stage
+        if stage is WipStage.REVIEW:
+            return max(filter(None, (self.started_at, self.last_commit_at, self.requested_at)))
+        if stage in (WipStage.CHANGES, WipStage.APPROVED):
+            wanted = ReviewState.CHANGES_REQUESTED if stage is WipStage.CHANGES else ReviewState.APPROVED
+            return max((r.at for r in self.reviews if r.state is wanted), default=self.last_commit_at)
+        return self.started_at
+
+    @property
+    def waits_on_reviewers(self) -> bool:
+        return self.stage is WipStage.REVIEW
+
+
+@dataclass
+class WipSnapshot:
+    """One read of a feed spec's unmerged work."""
+
+    viewer: str
+    items: list[WipItem]
+    warnings: list[str] = field(default_factory=list)
+    quota: Quota | None = None
+    fetched_at: datetime = field(default_factory=utc_now)  # a cached snapshot keeps its read time
+
+
+@dataclass
+class GithubWip:
+    """A feed's work in progress: every open pull request, and the branches
+    with no pull request that had a commit since `since`."""
+
+    since: datetime
+    items: list[WipItem]
+    viewer: str = ""
+    fetched_at: datetime = field(default_factory=utc_now)
+    warnings: list[str] = field(default_factory=list)
+    quota: Quota | None = None
+
+
 class GithubFeedRepository(Repository[GithubFeed]):
     """Saved feeds, by id."""
 
@@ -597,6 +727,14 @@ class GithubProvider(ABC):
         org's repos pushed since then): commits on each default branch, PRs
         and issues opened, reviews submitted. A repo that cannot be read
         becomes a warning."""
+
+    @abstractmethod
+    def work_in_progress(self, spec: FeedSpec, since: datetime) -> WipSnapshot:
+        """Unmerged work in the spec's repos (the org's, when it names none):
+        every open pull request, and each branch of a repo pushed since
+        `since` that had a commit since then, is ahead of the default branch,
+        never had a pull request and is not the base of an open one. A repo
+        that cannot be read becomes a warning."""
 
     @abstractmethod
     def event_context(self, subject: EventSubject) -> EventContext:
