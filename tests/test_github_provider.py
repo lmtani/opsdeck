@@ -10,6 +10,7 @@ import pytest
 from opsdeck.domain.common import parse_timestamp
 from opsdeck.domain.errors import GithubError, GithubNotFoundError
 from opsdeck.domain.github import EventSubject, FeedSpec, Quota, ReviewState, SubjectType, TokenKind
+from opsdeck.infrastructure.github import wip as wip_reader
 from opsdeck.infrastructure.github.provider import GithubApiProvider
 from opsdeck.infrastructure.github.search import search_queries
 
@@ -622,6 +623,7 @@ def _stamp(at):
 
 def _open_pull(repo, number, base, created):
     return {
+        "id": f"PR_{number}",
         "number": number,
         "title": f"Pull {number}",
         "url": f"https://github.com/{repo}/pull/{number}",
@@ -668,7 +670,7 @@ def test_work_in_progress_reads_open_pulls_and_the_branches_that_have_none():
         "wip/nobody": _compared(1, recent, login=None),
         "broken": None,  # GitHub could not compare it
     }
-    searches, listings, compares = [], [], []
+    searches, reads, listings, compares = [], [], [], []
 
     def handler(request):
         if request.url.path == "/user":
@@ -677,9 +679,16 @@ def test_work_in_progress_reads_open_pulls_and_the_branches_that_have_none():
         query = body["query"]
         if "search(" in query:
             searches.append(body["variables"]["q"])
-            nodes = [_open_pull("acme/Core", 8, "develop", recent), _open_pull("acme/web", 9, "main", old)]
-            search = {"issueCount": 2, "pageInfo": {"hasNextPage": False}, "nodes": nodes}
+            ids = [{"id": "PR_8", "updatedAt": recent}, {"id": "PR_9", "updatedAt": old}]
+            search = {"issueCount": 2, "pageInfo": {"hasNextPage": False}, "nodes": ids}
             return httpx.Response(200, json={"data": {"search": search}})
+        if "nodes(ids:" in query:
+            reads.append(body["variables"]["ids"])
+            pulls = {
+                "PR_8": _open_pull("acme/Core", 8, "develop", recent),
+                "PR_9": _open_pull("acme/web", 9, "main", old),
+            }
+            return httpx.Response(200, json={"data": {"nodes": [pulls[i] for i in body["variables"]["ids"]]}})
         if "refs(" in query:
             listings.append(query)
             later = 'after: "p2"' in query
@@ -712,7 +721,7 @@ def test_work_in_progress_reads_open_pulls_and_the_branches_that_have_none():
     assert (branch.ahead, branch.behind, branch.base) == (3, 4, "main")
     assert branch.url == "https://github.com/acme/Core/compare/main...spike/new"
     assert searches == ["is:pr is:open archived:false repo:acme/core repo:acme/web"]
-    assert len(listings) == 2 and len(compares) == 1
+    assert reads == [["PR_8", "PR_9"]] and len(listings) == 2 and len(compares) == 1
     assert snapshot.warnings == [
         "Could not read the branches of acme/web: missing or not visible to the token.",
         "Could not compare 1 branch with the default branch: they are left out.",
@@ -720,9 +729,116 @@ def test_work_in_progress_reads_open_pulls_and_the_branches_that_have_none():
     ]
     assert snapshot.viewer == "alice"
 
-    calls = len(searches) + len(listings) + len(compares)
+    calls = len(searches) + len(reads) + len(listings) + len(compares)
     assert provider.work_in_progress(FeedSpec("acme", repos=("core", "web")), since) is snapshot  # cached
-    assert len(searches) + len(listings) + len(compares) == calls
+    assert len(searches) + len(reads) + len(listings) + len(compares) == calls
+
+
+def test_work_in_progress_asks_again_in_halves_what_github_gives_up_on(monkeypatch):
+    monkeypatch.setattr(wip_reader, "WIP_PULLS_PER_QUERY", 3)
+    now = datetime.now(UTC)
+    recent = _stamp(now - timedelta(days=1))
+    reads, listed = [], []
+
+    def handler(request):
+        if request.url.path == "/user":
+            return httpx.Response(200, json=USER)
+        body = json.loads(request.content)
+        query = body["query"]
+        if "search(" in query:
+            ids = [{"id": f"PR_{number}", "updatedAt": recent} for number in (1, 2, 3, 4)]
+            search = {"issueCount": 4, "pageInfo": {"hasNextPage": False}, "nodes": ids}
+            return httpx.Response(200, json={"data": {"search": search}})
+        if "nodes(ids:" in query:
+            ids = body["variables"]["ids"]
+            reads.append(ids)
+            if "PR_3" in ids:  # GitHub gives up on any query that holds this one
+                return httpx.Response(502, text="<html>Bad Gateway</html>")
+            nodes = [_open_pull("acme/core", int(i.removeprefix("PR_")), "main", recent) for i in ids]
+            return httpx.Response(200, json={"data": {"nodes": nodes}})
+        names = re.findall(r'name: "([^"]+)"', query)
+        listed.append(names)
+        if "slow" in names:
+            error = {
+                "message": "Something went wrong while executing your query."
+                " This may be the result of a timeout."
+            }
+            return httpx.Response(200, json={"data": None, "errors": [error]})
+        refs = {"pageInfo": {"hasNextPage": False}, "nodes": []}
+        return httpx.Response(
+            200, json={"data": {"r0": {"defaultBranchRef": {"name": "main"}, "refs": refs}}}
+        )
+
+    snapshot = _provider(handler).work_in_progress(
+        FeedSpec("acme", repos=("core", "slow")), now - timedelta(days=28)
+    )
+
+    assert sorted(item.number for item in snapshot.items) == [1, 2, 4]
+    assert sorted(reads) == [  # batches run side by side
+        ["PR_1"],
+        ["PR_1", "PR_2", "PR_3"],
+        ["PR_2"],
+        ["PR_2", "PR_3"],
+        ["PR_3"],
+        ["PR_4"],
+    ]
+    assert listed == [["core", "slow"], ["core"], ["slow"]]
+    assert snapshot.warnings == [
+        "GitHub timed out reading 1 open pull request: it is left out.",
+        "GitHub timed out listing the branches of acme/slow: their branches are left out.",
+    ]
+
+
+def test_work_in_progress_reads_again_only_the_pull_requests_that_changed():
+    now = datetime.now(UTC)
+    clock = [0.0]
+    stamps = {"PR_1": "2026-12-01T00:00:00Z", "PR_2": "2026-12-01T00:00:00Z"}
+    reads = []
+
+    def handler(request):
+        if request.url.path == "/user":
+            return httpx.Response(200, json=USER)
+        body = json.loads(request.content)
+        query = body["query"]
+        if "search(" in query:
+            ids = [{"id": key, "updatedAt": stamp} for key, stamp in stamps.items()]
+            search = {"issueCount": 2, "pageInfo": {"hasNextPage": False}, "nodes": ids}
+            return httpx.Response(200, json={"data": {"search": search}})
+        if "nodes(ids:" in query:
+            ids = body["variables"]["ids"]
+            reads.append(ids)
+            nodes = [_open_pull("acme/core", int(i.removeprefix("PR_")), "main", _stamp(now)) for i in ids]
+            return httpx.Response(200, json={"data": {"nodes": nodes}})
+        refs = {"pageInfo": {"hasNextPage": False}, "nodes": []}
+        return httpx.Response(
+            200, json={"data": {"r0": {"defaultBranchRef": {"name": "main"}, "refs": refs}}}
+        )
+
+    provider = _provider(handler, clock=lambda: clock[0])
+    spec = FeedSpec("acme", repos=("core",))
+    provider.work_in_progress(spec, now - timedelta(days=28))
+    assert reads == [["PR_1", "PR_2"]]
+
+    stamps["PR_2"] = "2026-12-02T00:00:00Z"  # a new commit or review
+    clock[0] = 60.0
+    another_period = provider.work_in_progress(spec, now - timedelta(days=56))
+    assert reads[1:] == [["PR_2"]]  # the other one is the same pull request: kept
+    assert sorted(item.number for item in another_period.items) == [1, 2]
+
+    clock[0] = 60.0 + wip_reader.WIP_PULL_REFRESH  # checks and conflicts move without updatedAt
+    provider.work_in_progress(spec, now - timedelta(days=14))
+    assert reads[2:] == [["PR_1", "PR_2"]]
+
+
+def test_work_in_progress_fails_when_github_gives_up_on_the_search_itself():
+    def handler(request):
+        if request.url.path == "/user":
+            return httpx.Response(200, json=USER)
+        return httpx.Response(504, text="<html>Gateway Timeout</html>")
+
+    with pytest.raises(GithubError, match="took too long") as raised:
+        _provider(handler).work_in_progress(FeedSpec("acme", repos=("core",)), datetime.now(UTC))
+    assert "<html>" not in str(raised.value)
 
 
 def test_work_in_progress_of_a_whole_org_lists_branches_of_recently_pushed_repos_only():
