@@ -23,6 +23,12 @@ API_URL = "https://api.github.com"
 # asks the REST API for bodies rendered as HTML (body_html) instead of Markdown
 HTML_MEDIA_TYPE = "application/vnd.github.html+json"
 PER_PAGE = 100
+# GitHub gives up on a query after about 10 s and answers one of these (or a GraphQL error naming a timeout)
+TIMEOUT_STATUSES = (502, 504)
+
+
+class GithubTimeout(GithubError):
+    """GitHub gave up on a request that took too long: asking for less at a time may get through."""
 
 
 class GithubClient:
@@ -81,6 +87,10 @@ class GithubClient:
         headers["Authorization"] = f"Bearer {self.token()}"
         try:
             response = self._http.request(method, path, headers=headers, **kwargs)
+        except httpx.TimeoutException:
+            raise GithubTimeout(
+                "GitHub took too long to answer: it may be having trouble. Try again in a moment."
+            ) from None
         except httpx.HTTPError as error:
             raise GithubError(f"Could not reach GitHub: {error}") from None
         self._track_rate(response)
@@ -96,6 +106,11 @@ class GithubClient:
             raise GithubNotFoundError(f"Not found on GitHub: {path}")
         if response.status_code == 403:
             raise GithubError(_forbidden_message(_message(response)))
+        if response.status_code in TIMEOUT_STATUSES:
+            raise GithubTimeout(
+                f"GitHub answered {response.status_code}: the request took too long or GitHub is"
+                " having trouble. Try again in a moment."
+            )
         if response.status_code >= 400:
             raise GithubError(f"GitHub answered {response.status_code}: {_message(response)}")
         return response
@@ -172,7 +187,8 @@ class GithubClient:
         data = body.get("data")
         if data is None:
             errors = "; ".join(e.get("message", "") for e in body.get("errors", []))
-            raise GithubError(f"GitHub GraphQL failed: {errors or 'no data'}")
+            failure = GithubTimeout if "timeout" in errors.lower() else GithubError
+            raise failure(f"GitHub GraphQL failed: {errors or 'no data'}")
         return data
 
     def _track_rate(self, response: httpx.Response) -> None:

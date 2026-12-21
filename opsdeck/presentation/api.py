@@ -425,6 +425,11 @@ def create_app(services: Services, web_dir: Path, images_dir: Path) -> FastAPI:
         items = services.github.contribution_day(feed_id, body.days, body.tz, body.login, body.day)
         return [schemas.ContributionOut.model_validate(item) for item in items]
 
+    @app.post("/api/github/feeds/{feed_id}/wip", response_model=schemas.GithubWipOut)
+    def github_feed_wip(feed_id: str, body: schemas.GithubWipIn):
+        """The feed's open pull requests and the recent branches that have none."""
+        return schemas.GithubWipOut.from_entity(services.github.feed_wip(feed_id, body.days))
+
     @app.post("/api/github/events/query", response_model=schemas.GithubActivityOut)
     def query_github_events(body: schemas.GithubQueryIn):
         return schemas.GithubActivityOut.from_entity(services.github.run_query(_spec(body)))

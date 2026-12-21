@@ -1,7 +1,9 @@
 // GitHub view: saved feeds sidebar, org/repo activity timeline grouped by
 // day, client-side refinements (repo / kind / author / day), "new since the
 // last visit" marks and the optional auto-refresh. The "contributors"
-// mode (github-contributors.js) shows the same feed as daily volume per person.
+// mode (github-contributors.js) shows the same feed as daily volume per person,
+// the "network" mode (github-network.js) as people and repositories, and the
+// "wip" mode (github-wip.js) as each person's unmerged work.
 //
 // Seen marks: the server flags each event of a saved feed as `is_new` when
 // it is newer than the feed's last_seen_at, and counts them in `unseen`.
@@ -14,6 +16,7 @@ import { makeSortable } from "./dnd.js";
 import { createContextDrawer, hasContext } from "./github-context.js";
 import { createContributorsView, dayKey } from "./github-contributors.js";
 import { createNetworkView } from "./github-network.js";
+import { createWipView, wipEvent } from "./github-wip.js";
 import { bellIcon } from "./icons.js";
 import {
   announce,
@@ -69,12 +72,12 @@ let polling = true; // the "live" switch, saved in the backend settings
 let drawer = null; // side panel with an event's full context (github-context.js)
 let contributors = null; // the contributors mode (github-contributors.js)
 let network = null; // the network mode (github-network.js)
-let mode = "timeline"; // or "contributors" | "network"
+let wip = null; // the wip mode (github-wip.js)
+let mode = "timeline"; // or "contributors" | "network" | "wip"
 
-// The mode showing a feed's daily contributions, if any: both read the same
-// data, so the period switch drives both and only the visible one reloads.
-const activeGrid = () =>
-  mode === "contributors" ? contributors : mode === "network" ? network : null;
+// The mode showing something other than the timeline, if any: the period
+// switch drives all three and only the visible one reloads.
+const activeGrid = () => ({ contributors, network, wip })[mode] || null;
 
 // ----- small helpers ---------------------------------------------------
 
@@ -413,7 +416,7 @@ function showSkeleton() {
 
 // ----- busy state ------------------------------------------------------
 
-const busy = new Set(); // what is loading: "timeline", "contributors"
+const busy = new Set(); // what is loading: "timeline", "contributors", "network", "wip"
 
 function setBusy(what, on) {
   if (on) busy.add(what);
@@ -428,6 +431,11 @@ function activitySignature(activity) {
   return JSON.stringify(
     activity.events.map((e) => [e.id, e.count, e.state, e.title, e.is_new, e.source])
   );
+}
+
+// What the contributors, network and wip modes read of a feed.
+function readsOf(feed) {
+  return JSON.stringify([feed.org, feed.repos, feed.event_kinds, feed.hide_bots]);
 }
 
 function openFeed(feed) {
@@ -540,7 +548,7 @@ function renderGridMeta() {
   if (!meta) {
     parts.push(grid.busy ? "querying…" : "failed");
   } else {
-    parts.push(`${plural(meta.total, "contribution")} in ${grid.days} days`);
+    parts.push(meta.summary || `${plural(meta.total, "contribution")} in ${grid.days} days`);
     parts.push(
       `updated ${new Date(meta.fetched_at).toLocaleTimeString(LOCALE, { hourCycle: "h23" })}`
     );
@@ -561,6 +569,11 @@ function setMode(next) {
   document.getElementById("gh-timeline-view").hidden = !timelineMode;
   document.getElementById("gh-contributors").hidden = next !== "contributors";
   document.getElementById("gh-network").hidden = next !== "network";
+  document.getElementById("gh-wip").hidden = next !== "wip";
+  // the context panel belongs to the mode that opened it: wip rows or timeline events
+  if (drawer?.isOpen() && String(drawer.currentId()).startsWith("wip:") !== (next === "wip")) {
+    drawer.close();
+  }
   document.getElementById("gh-range").hidden = timelineMode;
   document.getElementById("gh-auto-btn").hidden = !timelineMode;
   document.getElementById("gh-seen-btn").hidden = !timelineMode;
@@ -1194,6 +1207,7 @@ function markCurrent(id) {
   for (const node of document.querySelectorAll("#gh-timeline .gh-event")) {
     node.classList.toggle("is-current", node.dataset.id === id);
   }
+  wip?.markCurrent(id);
 }
 
 function openContext(event) {
@@ -1204,6 +1218,11 @@ function openContext(event) {
 // ↑/↓ in the panel: the neighbouring event, among those on screen that
 // have something to open
 function stepContext(delta) {
+  if (mode === "wip") {
+    const next = wip.neighbour(drawer.currentId(), delta);
+    if (next) openContext(wipEvent(next));
+    return;
+  }
   const candidates =
     view.activity?.events.filter((event) => matches(event) && hasContext(event)) || [];
   const index = candidates.findIndex((event) => event.id === drawer.currentId());
@@ -1473,7 +1492,13 @@ async function submitFeed(event) {
       closeModal("gh-feed-modal");
       renderFeedList();
       toast("Feed updated", "success");
-      if (view.feed?.id === updated.id) openFeed(updated); // same feed: the mark is untouched
+      if (view.feed?.id === updated.id) {
+        // the modes keep a feed's data while its id stays: drop it when what they read changed
+        if (readsOf(view.feed) !== readsOf(updated)) {
+          for (const grid of [contributors, network, wip]) grid?.close();
+        }
+        openFeed(updated); // same feed: the mark is untouched
+      }
     } else {
       const created = await api.createGithubFeed(payload);
       feeds.push(created);
@@ -1566,10 +1591,12 @@ async function checkToken() {
 export async function initGithub() {
   const contributorsBox = document.getElementById("gh-contributors");
   const networkBox = document.getElementById("gh-network");
+  const wipBox = document.getElementById("gh-wip");
   setupTooltips(
     document.getElementById("gh-timeline"),
     contributorsBox,
     networkBox,
+    wipBox,
     document.getElementById("gh-feed-list")
   );
   contributors = createContributorsView({
@@ -1599,20 +1626,32 @@ export async function initGithub() {
     },
     hideTooltip,
   });
+  wip = createWipView({
+    container: wipBox,
+    tooltips: tooltipContent,
+    avatarUrl,
+    onTimeline: openRefined,
+    onContext: (item) => openContext(wipEvent(item)),
+    onBusy: (on) => setBusy("wip", on),
+    onLoaded: () => {
+      hideTooltip();
+      if (mode === "wip") renderMeta();
+    },
+  });
   document.querySelectorAll("#gh-mode [data-mode]").forEach((button) => {
     button.addEventListener("click", () => setMode(button.dataset.mode));
   });
   document.querySelectorAll("#gh-range [data-days]").forEach((button) => {
     button.addEventListener("click", () => {
       const next = Number(button.dataset.days);
-      for (const grid of [contributors, network]) {
+      for (const grid of [contributors, network, wip]) {
         grid.setDays(next, { reload: grid === activeGrid() });
       }
       renderRange();
     });
   });
   const savedMode = storageGet(MODE_KEY);
-  setMode(["contributors", "network"].includes(savedMode) ? savedMode : "timeline");
+  setMode(["contributors", "network", "wip"].includes(savedMode) ? savedMode : "timeline");
   drawer = createContextDrawer({
     labels: { kind: KIND_LABELS, state: STATE_LABELS },
     avatarUrl,

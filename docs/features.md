@@ -24,6 +24,14 @@ The **network** switch draws the same contributions as a map: repositories are t
 
 A slider hides a person's minor repositories (under 5 % of their work by default), nodes can be dragged into place (double-click releases one) and the drawing zooms with ctrl + scroll or the buttons in its corner.
 
+### Work in progress
+
+The **wip** switch shows what each person has that is not merged yet: every open pull request, drafts included, however old, and every pushed branch that never had a pull request and got a commit in the last 2, 4 or 8 weeks. A branch that open pull requests merge into (a `develop` branch, say) is an integration branch and is left out, and a branch belongs to whoever wrote its newest commit.
+
+Each item is a line on one time axis, from when the work started to now: solid up to its last commit, hatched while it sits idle, with a tick per commit. Its stage says whose move it is: a pull request *awaiting review* waits on its reviewers; *changes requested*, *approved, not merged*, a *draft* and a *branch with no PR* wait on their author. A reviewer asked to review again after their verdict has the next move, so the pull request waits on its reviewers again, timed from that request. A red dot marks conflicts or failing checks, and an item idle for a week or more says so in the warning color. Above the people, the team's totals: how much is with the authors, how much waits on reviewers (and for how long), how much is idle, and a bar of the stages whose chips, like the repository chips, filter the list.
+
+Each person shows how much they have in flight, its mix of stages and how many reviews are asked of them, with the oldest wait; the list can be sorted by load, by idle work, by age or by name. Clicking a line says whose move it is and since when, with the dates, size, branches, checks and verdicts; **Full context** opens the pull request in the side panel (↑/↓ move to the next one), and **In the timeline** filters the timeline to that person and repository. The read is cached for two minutes.
+
 ### Notifications
 
 Hover a feed and click its bell to get desktop notifications of its new events. The browser asks for permission once and a test notification confirms they reach the desktop (if it does not show up, check the system's do-not-disturb settings for the browser). Notifications arrive while OpsDeck is open in some tab, even in the background, and clicking one opens the feed. Browsers only allow them on `localhost` or HTTPS.
