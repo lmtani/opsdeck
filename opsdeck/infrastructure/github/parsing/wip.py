@@ -25,7 +25,8 @@ def _times(nodes: list[dict], name: str) -> list[datetime]:
 
 
 def _requested(nodes: list) -> tuple[str, ...]:
-    """Who is asked to review: users by login, teams as "org/team"; a
+    """Who is asked to review: users by login (a bot's with its "[bot]"
+    suffix, so a feed that hides bots hides it), teams as "org/team"; a
     reviewer GitHub no longer shows (null) is left out."""
     names = []
     for node in filter(None, nodes):
@@ -36,7 +37,7 @@ def _requested(nodes: list) -> tuple[str, ...]:
             if slug:
                 names.append(f"{org}/{slug}" if org else slug)
         elif reviewer.get("login"):
-            names.append(reviewer["login"])
+            names.append(graphql_login(reviewer)[0])
     return tuple(names)
 
 
@@ -53,11 +54,12 @@ def _reviews(nodes: list, author: str) -> tuple[WipReview, ...]:
 
 
 def pull_wip(node: dict) -> WipItem | None:
-    """An open pull request of the WIP search; None when the node is not one."""
+    """An open pull request of the WIP search; None when the node is not
+    one, or no longer open: the search index lags behind a merge or a close."""
     repo = (node.get("repository") or {}).get("nameWithOwner", "")
     number = int(node.get("number") or 0)
     created = parse_timestamp(node.get("createdAt"))
-    if not repo or not number or created is None:
+    if not repo or not number or created is None or node.get("state") != "OPEN":
         return None
     author, avatar = graphql_login(node.get("author"))
     commits = node.get("commits") or {}
@@ -76,6 +78,7 @@ def pull_wip(node: dict) -> WipItem | None:
         author=author,
         started_at=min([created, *written]),
         last_commit_at=max(_times(nodes, "committedDate"), default=created),
+        opened_at=created,
         avatar=avatar,
         number=number,
         title=node.get("title") or "",
@@ -114,7 +117,8 @@ def branch_wip(repo: str, default: str, branch: str, compare: dict) -> WipItem |
     if not ahead or not committed:
         return None
     written = sorted(_times(nodes, "authoredDate"), reverse=True)
-    newest = max(nodes, key=lambda node: parse_timestamp(node.get("committedDate")) or committed[0])
+    # GitHub lists them oldest first, and a rebase gives them all one date: the last of a tie wins
+    newest = max(reversed(nodes), key=lambda node: parse_timestamp(node.get("committedDate")) or committed[0])
     user = (newest.get("author") or {}).get("user") or {}
     return WipItem(
         kind=WipKind.BRANCH,

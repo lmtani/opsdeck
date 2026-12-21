@@ -263,7 +263,17 @@ def contributions_on(
 
 def kept_wip(items: list[WipItem], spec: FeedSpec) -> list[WipItem]:
     """The work in progress a feed lets through, by author and then oldest
-    first. Bots are left out when the feed hides them; its kinds and
-    hide_own are ignored: the view is about everyone's unmerged work."""
-    kept = [item for item in items if not (spec.hide_bots and is_bot(item.author))]
-    return sorted(kept, key=lambda item: (item.author.lower(), item.started_at, item.repo, item.number))
+    first. Bots are left out when the feed hides them, as authors and as
+    reviewers; its kinds and hide_own are ignored: the view is about
+    everyone's unmerged work."""
+    if spec.hide_bots:
+        items = [
+            replace(
+                item,
+                requested=tuple(login for login in item.requested if not is_bot(login)),
+                reviews=tuple(review for review in item.reviews if not is_bot(review.login)),
+            )
+            for item in items
+            if not is_bot(item.author)
+        ]
+    return sorted(items, key=lambda item: (item.author.lower(), item.started_at, item.repo, item.number))

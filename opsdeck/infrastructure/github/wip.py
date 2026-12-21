@@ -16,7 +16,10 @@ Unmerged work is read in two passes over one thread pool:
    by, and who wrote its newest commit.
 
 A query GitHub gives up on is asked again in halves (`in_halves`), down to a
-single pull request, repo or branch, which is then left out with a warning.
+single pull request, repo or branch, which is then left out with a warning;
+when neither half gets through, or the read has used up its WIP_SPLITS, GitHub
+is having trouble rather than too much to do, and what is left is given up on
+at once instead of asked again and again.
 A snapshot is cached for a couple of minutes, keyed by the spec and `since`.
 A pull request is kept apart for longer, whatever the period: the next reads
 ask only for the ones whose `updatedAt` moved, until WIP_PULL_REFRESH, since
@@ -47,13 +50,14 @@ WIP_BRANCH_PAGES = 5  # per repo, 100 branches each
 WIP_COMPARES_PER_QUERY = 10
 WIP_WORKERS = 6
 WIP_PULL_REFRESH = 15 * 60  # seconds a pull request read is reused while its updatedAt stays put
+WIP_SPLITS = 10  # halvings one read may ask for: each is two more queries of up to 10 s
 
 WIP_IDS_QUERY = f"""
 query($q: String!, $after: String) {{
   search(query: $q, type: ISSUE, first: {WIP_ID_PAGE}, after: $after) {{
     issueCount
     pageInfo {{ hasNextPage endCursor }}
-    nodes {{ ... on PullRequest {{ id updatedAt }} }}
+    nodes {{ ... on PullRequest {{ id state updatedAt }} }}
   }}
 }}
 """
@@ -61,7 +65,7 @@ WIP_PULLS_QUERY = f"""
 query($ids: [ID!]!) {{
   nodes(ids: $ids) {{
     ... on PullRequest {{
-      id number title url isDraft createdAt headRefName baseRefName
+      id number title url state isDraft createdAt headRefName baseRefName
       additions deletions changedFiles mergeable reviewDecision
       repository {{ nameWithOwner }}
       author {{ __typename login avatarUrl }}
@@ -125,19 +129,52 @@ class _Listing:
     slow: list[str] = field(default_factory=list)  # repos GitHub gave up listing
 
 
-def in_halves[T, R](run: Callable[[list[T]], R], items: list[T]) -> tuple[list[R], list[T]]:
+class Splits:
+    """How many more halvings one read may ask for, shared by its threads."""
+
+    def __init__(self, left: int):
+        self._left = left
+        self._lock = threading.Lock()
+
+    def take(self) -> bool:
+        with self._lock:
+            if self._left <= 0:
+                return False
+            self._left -= 1
+            return True
+
+
+def in_halves[T, R](run: Callable[[list[T]], R], items: list[T], splits: Splits) -> tuple[list[R], list[T]]:
     """`run` over the items in one call or, when GitHub gives up on it, over
-    each half, down to single items: the answers, and the items GitHub gave
-    up on even alone."""
+    each half, and so on down to single items: the answers, and the items
+    given up on. Only a half that failed beside one that got through is
+    halved again, and only while `splits` lasts: when both fail, GitHub is
+    having trouble, and asking again would only make the reader wait."""
     try:
         return [run(items)], []
     except GithubTimeout:
-        if len(items) == 1:
-            return [], items
+        return _halves(run, items, splits)
+
+
+def _halves[T, R](run: Callable[[list[T]], R], items: list[T], splits: Splits) -> tuple[list[R], list[T]]:
+    if len(items) == 1 or not splits.take():
+        return [], items
     middle = len(items) // 2
-    first, first_failed = in_halves(run, items[:middle])
-    second, second_failed = in_halves(run, items[middle:])
-    return first + second, first_failed + second_failed
+    answers: list[R] = []
+    failed: list[list[T]] = []
+    for half in (items[:middle], items[middle:]):
+        try:
+            answers.append(run(half))
+        except GithubTimeout:
+            failed.append(half)
+    if len(failed) == 2:
+        return [], items
+    gave_up: list[T] = []
+    for half in failed:
+        more, lost = _halves(run, half, splits)
+        answers += more
+        gave_up += lost
+    return answers, gave_up
 
 
 def _chunks[T](items: list[T], size: int) -> list[list[T]]:
@@ -169,32 +206,36 @@ class WipReader:
             ]
         queries = search_queries(spec.org, list(spec.repos), "", base="is:pr is:open archived:false")
         warnings: list[str] = []
+        splits = Splits(WIP_SPLITS)
         with ThreadPoolExecutor(max_workers=WIP_WORKERS) as pool:
             searches = [pool.submit(self._search, query) for query in queries]
             listings = [
-                pool.submit(self._branches, spec.org, chunk, since)
+                pool.submit(self._branches, spec.org, chunk, since, splits)
                 for chunk in _chunks(repos, WIP_REPOS_PER_QUERY)
             ]
             updated: dict[str, str] = {}  # pull request id -> updatedAt
             for query, future in zip(queries, searches, strict=True):
-                found, total = future.result()
+                found, listed, total = future.result()
                 updated.update(found)
-                if total > len(found):
+                if total > listed:
                     warnings.append(
-                        f"Search returned {len(found)} of {total} open pull requests for `{query}`:"
+                        f"Search returned {listed} of {total} open pull requests for `{query}`:"
                         " the others are missing. Pick fewer repositories."
                     )
             nodes = self._kept_pulls(updated)
+            asked = [key for key in updated if key not in nodes]
             reads = [
-                pool.submit(in_halves, self._pulls, batch)
-                for batch in _chunks([key for key in updated if key not in nodes], WIP_PULLS_PER_QUERY)
+                pool.submit(in_halves, self._pulls, batch, splits)
+                for batch in _chunks(asked, WIP_PULLS_PER_QUERY)
             ]
-            slow_pulls = 0
+            slow: set[str] = set()
             for answers, gave_up in (future.result() for future in reads):
-                slow_pulls += len(gave_up)
+                slow.update(gave_up)
                 fresh = {node["id"]: node for batch in answers for node in batch if node.get("id")}
                 self._keep_pulls(fresh, updated)
                 nodes.update(fresh)
+            # GitHub answers null, beside an error, for a pull request it cannot resolve
+            unresolved = sum(1 for key in asked if key not in nodes and key not in slow)
             pulls: dict[tuple[str, int], WipItem] = {}
             for item in filter(None, map(pull_wip, nodes.values())):
                 pulls[(item.repo.lower(), item.number)] = item
@@ -208,7 +249,7 @@ class WipReader:
                 found_out.cut += listing.cut
                 found_out.slow += listing.slow
             compares = [
-                pool.submit(in_halves, self._compare, batch)
+                pool.submit(in_halves, self._compare, batch, splits)
                 for batch in _chunks(candidates, WIP_COMPARES_PER_QUERY)
             ]
             compared = [future.result() for future in compares]
@@ -227,10 +268,15 @@ class WipReader:
                 f"Could not read the branches of {', '.join(found_out.missing)}:"
                 " missing or not visible to the token.",
             )
-        if slow_pulls:
+        if slow:
             warnings.append(
-                f"GitHub timed out reading {slow_pulls} open pull request{'s' if slow_pulls > 1 else ''}:"
-                f" {'they are' if slow_pulls > 1 else 'it is'} left out."
+                f"GitHub timed out reading {len(slow)} open pull request{'s' if len(slow) > 1 else ''}:"
+                f" {'they are' if len(slow) > 1 else 'it is'} left out."
+            )
+        if unresolved:
+            warnings.append(
+                f"GitHub could not return {unresolved} of the open pull requests its search found:"
+                f" {'they are' if unresolved > 1 else 'it is'} left out."
             )
         if found_out.slow:
             warnings.append(
@@ -257,24 +303,26 @@ class WipReader:
             self._cache[key] = (self._clock() + self._cache_seconds, snapshot)
         return snapshot
 
-    def _search(self, query: str) -> tuple[dict[str, str], int]:
+    def _search(self, query: str) -> tuple[dict[str, str], int, int]:
         """The open pull requests one search finds (up to GitHub's 1000), as
-        id -> updatedAt, and how many it says there are."""
+        id -> updatedAt, how many it listed and how many it says there are."""
         found: dict[str, str] = {}
         after = None
-        total = 0
+        listed = total = 0
         for _ in range(WIP_SEARCH_MAX_PAGES):
             data = self._client.graphql(WIP_IDS_QUERY, {"q": query, "after": after})
             search = data.get("search") or {}
             total = int(search.get("issueCount") or 0)
             for node in search.get("nodes") or []:
-                if node and node.get("id"):
+                listed += 1
+                # the index lags behind a merge or a close, the node itself does not
+                if node and node.get("id") and node.get("state") == "OPEN":
                     found[node["id"]] = node.get("updatedAt") or ""
             page = search.get("pageInfo") or {}
             if not page.get("hasNextPage"):
                 break
             after = page.get("endCursor")
-        return found, total
+        return found, listed, total
 
     def _kept_pulls(self, updated: dict[str, str]) -> dict[str, dict]:
         """The pull requests read lately that have not changed since, by id;
@@ -301,7 +349,7 @@ class WipReader:
         data = self._client.graphql(WIP_PULLS_QUERY, {"ids": ids})
         return [node for node in data.get("nodes") or [] if node]
 
-    def _branches(self, org: str, repos: list[str], since: datetime) -> _Listing:
+    def _branches(self, org: str, repos: list[str], since: datetime, splits: Splits) -> _Listing:
         """The branches of a few repos worth comparing: a commit since
         `since`, never a pull request, not the default branch. One query per
         page round, as for the default branches' history."""
@@ -313,7 +361,9 @@ class WipReader:
                 listing.cut += [f"{org}/{name}" for name in cursors]
                 break
             pages += 1
-            answers, gave_up = in_halves(partial(self._branch_page, org, dict(cursors)), list(cursors))
+            answers, gave_up = in_halves(
+                partial(self._branch_page, org, dict(cursors)), list(cursors), splits
+            )
             for name in gave_up:
                 listing.slow.append(f"{org}/{name}")
                 cursors.pop(name)

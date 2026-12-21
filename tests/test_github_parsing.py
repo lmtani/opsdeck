@@ -533,6 +533,7 @@ def _pull_node(**fields):
         "number": 41,
         "title": "Retry webhook deliveries",
         "url": "https://github.com/acme/core/pull/41",
+        "state": "OPEN",
         "isDraft": False,
         "createdAt": "2026-12-10T12:00:00Z",
         "headRefName": "feat/retries",
@@ -558,6 +559,7 @@ def _pull_node(**fields):
             "nodes": [
                 {"requestedReviewer": None},  # someone GitHub no longer shows
                 {"requestedReviewer": {"__typename": "User", "login": "ana"}},
+                {"requestedReviewer": {"__typename": "Bot", "login": "copilot-pull-request-reviewer"}},
                 {
                     "requestedReviewer": {
                         "__typename": "Team",
@@ -598,10 +600,11 @@ def test_pull_wip_reads_review_state_checks_conflicts_and_commits():
     )
     assert (item.author, item.avatar, item.title) == ("bob", "https://a/bob", "Retry webhook deliveries")
     assert item.started_at == parse_timestamp("2026-12-08T09:00:00Z")  # the oldest commit beats the opening
+    assert item.opened_at == parse_timestamp("2026-12-10T12:00:00Z")
     assert item.last_commit_at == parse_timestamp("2026-12-11T09:00:00Z")
     assert item.commits[0] == parse_timestamp("2026-12-11T08:00:00Z") and item.commit_count == 3
     assert item.conflicting and item.checks is CheckState.FAILING
-    assert item.requested == ("ana", "acme/platform")
+    assert item.requested == ("ana", "copilot-pull-request-reviewer[bot]", "acme/platform")
     assert item.requested_at == parse_timestamp("2026-12-10T12:05:00Z")
     assert item.reviews == (
         WipReview("cid", ReviewState.CHANGES_REQUESTED, parse_timestamp("2026-12-12T10:00:00Z")),
@@ -615,6 +618,11 @@ def test_pull_wip_of_a_draft_without_checks_and_of_a_node_that_is_not_a_pull():
     assert item.stage is WipStage.DRAFT and item.review_required and item.decision is None
     assert item.checks is None and not item.conflicting and item.url == ""
     assert pull_wip({}) is None
+
+
+@pytest.mark.parametrize("state", ["MERGED", "CLOSED", None])
+def test_pull_wip_leaves_out_a_pull_request_that_is_no_longer_open(state):
+    assert pull_wip(_pull_node(state=state)) is None
 
 
 def test_branch_wip_is_owned_by_the_author_of_its_newest_commit():
@@ -649,6 +657,17 @@ def test_branch_wip_is_owned_by_the_author_of_its_newest_commit():
     assert item.last_commit_at == parse_timestamp("2026-12-03T10:00:00Z")
     assert item.url == "https://github.com/acme/core/compare/main...spike/cache%232"
     assert item.stage is WipStage.BRANCH and item.number == 0
+
+    # rebased by bob: every commit has the same date, and the last one is his
+    rebased = {
+        "aheadBy": 2,
+        "commits": {
+            "nodes": [
+                node | {"committedDate": "2026-12-05T10:00:00Z"} for node in compare["commits"]["nodes"]
+            ]
+        },
+    }
+    assert branch_wip("acme/core", "main", "x", rebased).author == "bob"
 
     unlinked = compare | {
         "commits": {"nodes": [{"committedDate": "2026-12-03T10:00:00Z", "author": {"user": None}}]}

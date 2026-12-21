@@ -11,6 +11,7 @@ from opsdeck.domain.common import parse_timestamp
 from opsdeck.domain.errors import GithubError, GithubNotFoundError
 from opsdeck.domain.github import EventSubject, FeedSpec, Quota, ReviewState, SubjectType, TokenKind
 from opsdeck.infrastructure.github import wip as wip_reader
+from opsdeck.infrastructure.github.client import GithubTimeout
 from opsdeck.infrastructure.github.provider import GithubApiProvider
 from opsdeck.infrastructure.github.search import search_queries
 
@@ -627,6 +628,7 @@ def _open_pull(repo, number, base, created):
         "number": number,
         "title": f"Pull {number}",
         "url": f"https://github.com/{repo}/pull/{number}",
+        "state": "OPEN",
         "createdAt": created,
         "headRefName": f"feat/{number}",
         "baseRefName": base,
@@ -679,7 +681,10 @@ def test_work_in_progress_reads_open_pulls_and_the_branches_that_have_none():
         query = body["query"]
         if "search(" in query:
             searches.append(body["variables"]["q"])
-            ids = [{"id": "PR_8", "updatedAt": recent}, {"id": "PR_9", "updatedAt": old}]
+            ids = [
+                {"id": "PR_8", "state": "OPEN", "updatedAt": recent},
+                {"id": "PR_9", "state": "OPEN", "updatedAt": old},
+            ]
             search = {"issueCount": 2, "pageInfo": {"hasNextPage": False}, "nodes": ids}
             return httpx.Response(200, json={"data": {"search": search}})
         if "nodes(ids:" in query:
@@ -734,7 +739,16 @@ def test_work_in_progress_reads_open_pulls_and_the_branches_that_have_none():
     assert len(searches) + len(reads) + len(listings) + len(compares) == calls
 
 
-def test_work_in_progress_asks_again_in_halves_what_github_gives_up_on(monkeypatch):
+def _gateway_error(request):
+    return httpx.Response(502, text="<html>Bad Gateway</html>")
+
+
+def _client_timeout(request):
+    raise httpx.ReadTimeout("timed out", request=request)
+
+
+@pytest.mark.parametrize("give_up", [_gateway_error, _client_timeout])
+def test_work_in_progress_asks_again_in_halves_what_github_gives_up_on(monkeypatch, give_up):
     monkeypatch.setattr(wip_reader, "WIP_PULLS_PER_QUERY", 3)
     now = datetime.now(UTC)
     recent = _stamp(now - timedelta(days=1))
@@ -746,14 +760,14 @@ def test_work_in_progress_asks_again_in_halves_what_github_gives_up_on(monkeypat
         body = json.loads(request.content)
         query = body["query"]
         if "search(" in query:
-            ids = [{"id": f"PR_{number}", "updatedAt": recent} for number in (1, 2, 3, 4)]
+            ids = [{"id": f"PR_{number}", "state": "OPEN", "updatedAt": recent} for number in (1, 2, 3, 4)]
             search = {"issueCount": 4, "pageInfo": {"hasNextPage": False}, "nodes": ids}
             return httpx.Response(200, json={"data": {"search": search}})
         if "nodes(ids:" in query:
             ids = body["variables"]["ids"]
             reads.append(ids)
             if "PR_3" in ids:  # GitHub gives up on any query that holds this one
-                return httpx.Response(502, text="<html>Bad Gateway</html>")
+                return give_up(request)
             nodes = [_open_pull("acme/core", int(i.removeprefix("PR_")), "main", recent) for i in ids]
             return httpx.Response(200, json={"data": {"nodes": nodes}})
         names = re.findall(r'name: "([^"]+)"', query)
@@ -789,6 +803,73 @@ def test_work_in_progress_asks_again_in_halves_what_github_gives_up_on(monkeypat
     ]
 
 
+def test_in_halves_gives_up_at_once_when_neither_half_gets_through():
+    calls = []
+
+    def run(items):
+        calls.append(items)
+        raise GithubTimeout("GitHub is having trouble")
+
+    answers, gave_up = wip_reader.in_halves(run, list(range(20)), wip_reader.Splits(10))
+    assert (answers, gave_up) == ([], list(range(20)))
+    assert [len(items) for items in calls] == [20, 10, 10]  # not 39 queries down to single items
+
+
+def test_in_halves_stops_halving_when_the_read_has_used_up_its_splits():
+    calls = []
+
+    def run(items):
+        calls.append(items)
+        if 0 in items:
+            raise GithubTimeout("too slow")
+        return items
+
+    splits = wip_reader.Splits(2)
+    answers, gave_up = wip_reader.in_halves(run, list(range(8)), splits)
+    assert (answers, gave_up) == ([[4, 5, 6, 7], [2, 3]], [0, 1])
+    assert len(calls) == 5 and not splits.take()
+
+
+def test_work_in_progress_leaves_out_what_was_merged_and_says_what_github_did_not_return():
+    now = datetime.now(UTC)
+    recent = _stamp(now - timedelta(days=1))
+    reads = []
+
+    def handler(request):
+        if request.url.path == "/user":
+            return httpx.Response(200, json=USER)
+        body = json.loads(request.content)
+        query = body["query"]
+        if "search(" in query:
+            ids = [
+                {"id": "PR_1", "state": "OPEN", "updatedAt": recent},
+                {"id": "PR_2", "state": "MERGED", "updatedAt": recent},  # the index has not caught up
+                {"id": "PR_3", "state": "OPEN", "updatedAt": recent},
+                {"id": "PR_4", "state": "OPEN", "updatedAt": recent},
+            ]
+            search = {"issueCount": 4, "pageInfo": {"hasNextPage": False}, "nodes": ids}
+            return httpx.Response(200, json={"data": {"search": search}})
+        if "nodes(ids:" in query:
+            reads.append(body["variables"]["ids"])
+            closed = _open_pull("acme/core", 3, "main", recent) | {"state": "CLOSED"}  # closed meanwhile
+            nodes = [_open_pull("acme/core", 1, "main", recent), closed, None]
+            error = {"type": "NOT_FOUND", "path": ["nodes", 2], "message": "Could not resolve to a node"}
+            return httpx.Response(200, json={"data": {"nodes": nodes}, "errors": [error]})
+        refs = {"pageInfo": {"hasNextPage": False}, "nodes": []}
+        return httpx.Response(
+            200, json={"data": {"r0": {"defaultBranchRef": {"name": "main"}, "refs": refs}}}
+        )
+
+    snapshot = _provider(handler).work_in_progress(
+        FeedSpec("acme", repos=("core",)), now - timedelta(days=28)
+    )
+    assert [item.number for item in snapshot.items] == [1]
+    assert reads == [["PR_1", "PR_3", "PR_4"]]
+    assert snapshot.warnings == [
+        "GitHub could not return 1 of the open pull requests its search found: it is left out."
+    ]
+
+
 def test_work_in_progress_reads_again_only_the_pull_requests_that_changed():
     now = datetime.now(UTC)
     clock = [0.0]
@@ -801,7 +882,7 @@ def test_work_in_progress_reads_again_only_the_pull_requests_that_changed():
         body = json.loads(request.content)
         query = body["query"]
         if "search(" in query:
-            ids = [{"id": key, "updatedAt": stamp} for key, stamp in stamps.items()]
+            ids = [{"id": key, "state": "OPEN", "updatedAt": stamp} for key, stamp in stamps.items()]
             search = {"issueCount": 2, "pageInfo": {"hasNextPage": False}, "nodes": ids}
             return httpx.Response(200, json={"data": {"search": search}})
         if "nodes(ids:" in query:

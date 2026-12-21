@@ -433,6 +433,11 @@ function activitySignature(activity) {
   );
 }
 
+// What the contributors, network and wip modes read of a feed.
+function readsOf(feed) {
+  return JSON.stringify([feed.org, feed.repos, feed.event_kinds, feed.hide_bots]);
+}
+
 function openFeed(feed) {
   if (view.feed && view.feed.id !== feed.id) markActiveSeen();
   drawer?.close();
@@ -1487,7 +1492,13 @@ async function submitFeed(event) {
       closeModal("gh-feed-modal");
       renderFeedList();
       toast("Feed updated", "success");
-      if (view.feed?.id === updated.id) openFeed(updated); // same feed: the mark is untouched
+      if (view.feed?.id === updated.id) {
+        // the modes keep a feed's data while its id stays: drop it when what they read changed
+        if (readsOf(view.feed) !== readsOf(updated)) {
+          for (const grid of [contributors, network, wip]) grid?.close();
+        }
+        openFeed(updated); // same feed: the mark is untouched
+      }
     } else {
       const created = await api.createGithubFeed(payload);
       feeds.push(created);

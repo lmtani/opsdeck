@@ -607,6 +607,7 @@ class WipItem:
     author: str  # the PR's author, or the author of the branch's newest commit
     started_at: datetime  # the PR's opening or the oldest commit read, whichever came first
     last_commit_at: datetime
+    opened_at: datetime | None = None  # when the pull request was opened; None for a branch
     avatar: str = ""
     number: int = 0  # 0 for a branch
     title: str = ""
@@ -631,18 +632,37 @@ class WipItem:
     reviews: tuple[WipReview, ...] = ()
 
     @property
+    def asked_again(self) -> frozenset[str]:
+        """The reviewers asked to review again after their verdict, which no
+        longer counts. GitHub drops a reviewer's request when they review, so
+        one still asked, last asked after the verdict, was asked again."""
+        return frozenset(
+            review.login
+            for review in self.reviews
+            if review.login in self.requested and (self.requested_at is None or self.requested_at > review.at)
+        )
+
+    def _standing(self) -> list[WipReview]:
+        again = self.asked_again
+        return [review for review in self.reviews if review.login not in again]
+
+    @property
     def stage(self) -> WipStage:
         if self.kind is WipKind.BRANCH:
             return WipStage.BRANCH
         if self.draft:
             return WipStage.DRAFT
         decision = self.decision
-        if decision is None and not self.review_required:
-            verdicts = {review.state for review in self.reviews}
+        again = self.asked_again
+        # GitHub's decision may rest on a verdict asked again: the verdicts left decide then
+        if again or (decision is None and not self.review_required):
+            verdicts = {review.state for review in self._standing()}
             if ReviewState.CHANGES_REQUESTED in verdicts:
                 decision = ReviewState.CHANGES_REQUESTED
-            elif ReviewState.APPROVED in verdicts:
+            elif ReviewState.APPROVED in verdicts and not again:
                 decision = ReviewState.APPROVED
+            else:  # someone asked to review again has the next move
+                decision = None
         if decision is ReviewState.CHANGES_REQUESTED:
             return WipStage.CHANGES
         if decision is ReviewState.APPROVED:
@@ -652,14 +672,16 @@ class WipItem:
     @property
     def stage_since(self) -> datetime:
         """Since when the work stands where it is: the last hand-over to the
-        reviewers (opening, commit or request), the newest verdict that set
-        it back or approved it, or its start for a draft or a branch."""
+        reviewers (opening, commit or request), the newest verdict still
+        standing that set it back or approved it, or its start for a draft or
+        a branch."""
         stage = self.stage
         if stage is WipStage.REVIEW:
-            return max(filter(None, (self.started_at, self.last_commit_at, self.requested_at)))
+            opened = self.opened_at or self.started_at
+            return max(filter(None, (opened, self.last_commit_at, self.requested_at)))
         if stage in (WipStage.CHANGES, WipStage.APPROVED):
             wanted = ReviewState.CHANGES_REQUESTED if stage is WipStage.CHANGES else ReviewState.APPROVED
-            return max((r.at for r in self.reviews if r.state is wanted), default=self.last_commit_at)
+            return max((r.at for r in self._standing() if r.state is wanted), default=self.last_commit_at)
         return self.started_at
 
     @property

@@ -87,6 +87,10 @@ class GithubClient:
         headers["Authorization"] = f"Bearer {self.token()}"
         try:
             response = self._http.request(method, path, headers=headers, **kwargs)
+        except httpx.TimeoutException:
+            raise GithubTimeout(
+                "GitHub took too long to answer: it may be having trouble. Try again in a moment."
+            ) from None
         except httpx.HTTPError as error:
             raise GithubError(f"Could not reach GitHub: {error}") from None
         self._track_rate(response)

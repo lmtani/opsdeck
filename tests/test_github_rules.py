@@ -229,6 +229,37 @@ CHANGES = WipReview("cid", ReviewState.CHANGES_REQUESTED, ts("2026-12-04T10:00:0
         ({}, WipStage.REVIEW),
         # one approval of the two required leaves it waiting
         ({"review_required": True, "reviews": (APPROVAL,)}, WipStage.REVIEW),
+        # cid, who asked for changes, is asked to review again: GitHub's decision rests on an old verdict
+        (
+            {
+                "decision": ReviewState.CHANGES_REQUESTED,
+                "reviews": (CHANGES,),
+                "requested": ("cid",),
+                "requested_at": ts("2026-12-05T10:00:00Z"),
+            },
+            WipStage.REVIEW,
+        ),
+        ({"reviews": (APPROVAL, CHANGES), "requested": ("cid",), "requested_at": None}, WipStage.REVIEW),
+        # another reviewer's request for changes still stands
+        (
+            {
+                "decision": ReviewState.CHANGES_REQUESTED,
+                "reviews": (APPROVAL, CHANGES),
+                "requested": ("ana",),
+                "requested_at": ts("2026-12-05T10:00:00Z"),
+            },
+            WipStage.CHANGES,
+        ),
+        # asked before the verdict, not again: the verdict stands
+        (
+            {
+                "decision": ReviewState.CHANGES_REQUESTED,
+                "reviews": (CHANGES,),
+                "requested": ("cid",),
+                "requested_at": ts("2026-12-03T10:00:00Z"),
+            },
+            WipStage.CHANGES,
+        ),
     ],
 )
 def test_the_stage_of_work_in_progress_says_whose_move_it_is(fields, stage):
@@ -246,8 +277,14 @@ def test_the_stage_starts_at_the_last_hand_over_or_verdict():
     waiting = wip_item(started_at=started, last_commit_at=committed, requested_at=asked)
     assert waiting.stage_since == asked
     assert wip_item(started_at=started, last_commit_at=committed).stage_since == committed
+    # commits written long before the pull request was opened: the wait starts at the opening
+    opened = ts("2026-12-10T10:00:00Z")
+    late = wip_item(started_at=started, last_commit_at=committed, opened_at=opened)
+    assert late.stage_since == opened
     changes = wip_item(decision=ReviewState.CHANGES_REQUESTED, reviews=(APPROVAL, CHANGES))
     assert changes.stage_since == CHANGES.at
+    again = wip_item(reviews=(APPROVAL, CHANGES), requested=("cid",), requested_at=asked)
+    assert (again.stage, again.stage_since, again.asked_again) == (WipStage.REVIEW, asked, {"cid"})
     approved = wip_item(decision=ReviewState.APPROVED, reviews=(APPROVAL, CHANGES))
     assert approved.stage_since == APPROVAL.at
     assert wip_item(draft=True, started_at=started).stage_since == started
@@ -263,3 +300,12 @@ def test_kept_wip_hides_bots_when_the_feed_does_and_sorts_by_author():
     kept = kept_wip(items, FeedSpec("acme"))  # feeds hide bots by default
     assert [(item.author, item.number) for item in kept] == [("Ana", 8), ("bob", 7), ("bob", 9)]
     assert len(kept_wip(items, FeedSpec("acme", hide_bots=False))) == 4
+
+
+def test_kept_wip_hides_bot_reviewers_when_the_feed_hides_bots():
+    verdict = WipReview("lint[bot]", ReviewState.CHANGES_REQUESTED, ts("2026-12-03T10:00:00Z"))
+    item = wip_item(requested=("ana", "copilot-pull-request-reviewer[bot]"), reviews=(APPROVAL, verdict))
+    [kept] = kept_wip([item], FeedSpec("acme"))
+    assert (kept.requested, kept.reviews) == (("ana",), (APPROVAL,))
+    [shown] = kept_wip([item], FeedSpec("acme", hide_bots=False))
+    assert shown == item
