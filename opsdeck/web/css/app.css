@@ -3344,8 +3344,38 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .al-cursor { position: absolute; top: 0; bottom: 0; z-index: 2; width: 1px; background: color-mix(in srgb, var(--accent) 60%, transparent); pointer-events: none; }
 .al-cursor span { position: absolute; top: 5px; left: 5px; padding: 1px 6px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--bg-elev); color: var(--accent); font: 10.5px/15px var(--font-mono); white-space: nowrap; }
 .al-cursor.is-left span { right: 5px; left: auto; }
-.al-row { display: grid; grid-template-columns: var(--al-name) minmax(0, 1fr) var(--al-sum); gap: 14px; align-items: center; padding: 0 16px; }
-.al-axis { height: 28px; border-bottom: 1px solid var(--border); }
+.al-row { position: relative; display: grid; grid-template-columns: var(--al-name) minmax(0, 1fr) var(--al-sum); gap: 14px; align-items: center; padding: 0 16px; }
+.al-axis { height: 28px; }
+/* a row's handle, in the gutter on its left: dragged it moves the row, clicked it offers the same moves */
+.al-grip { position: absolute; top: 0; bottom: 0; left: 2px; display: grid; place-items: center; width: 12px; cursor: grab; opacity: 0; transition: opacity var(--speed) ease; }
+.al-grip::before { content: ""; width: 8px; height: 12px; background: radial-gradient(circle, var(--text-dim) 1px, transparent 1.4px) 0 0 / 4px 4px; }
+.al-grip:hover::before { background-image: radial-gradient(circle, var(--accent) 1px, transparent 1.4px); }
+.al-row:hover > .al-grip, .al-grip:focus-visible { opacity: 1; }
+.al-grip:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: none) { .al-grip { opacity: 0.6; } }
+.al-board.is-dragging .al-grip { cursor: grabbing; }
+.al-board .is-dragged { opacity: 0.4; }
+.al-board .is-drop-before { box-shadow: inset 0 2px 0 var(--accent); }
+.al-board .is-drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
+.al-board .is-drop-into { background: var(--accent-soft); }
+/* a section: related projects under a name of the reader's */
+.al-section-head { min-height: 34px; border-top: 1px solid var(--border); background: color-mix(in srgb, var(--text-dim) 7%, transparent); }
+.al-section-name { min-width: 0; overflow: hidden; font: 600 12px var(--font-display); letter-spacing: 0.07em; text-overflow: ellipsis; text-transform: uppercase; white-space: nowrap; }
+.al-section.is-loose .al-section-name { color: var(--text-dim); }
+.al-name.is-plain { cursor: default; }
+.al-section-title { display: flex; gap: 4px; align-items: center; min-width: 0; }
+.al-section-edit { flex: none; padding: 2px 6px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--text-dim); font-size: 12px; cursor: pointer; opacity: 0; transition: opacity var(--speed) ease, color var(--speed) ease; }
+.al-section-head:hover .al-section-edit, .al-section-edit:focus-visible { opacity: 1; }
+.al-section-edit:hover { color: var(--accent); }
+.al-section-edit:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: none) { .al-section-edit { opacity: 0.6; } }
+.al-section-input { width: 100%; padding: 3px 8px; border: 1px solid var(--accent); border-radius: var(--radius-sm); background: var(--bg-input); color: var(--text); font: 600 12px var(--font-display); letter-spacing: 0.07em; text-transform: uppercase; }
+.al-section-input:focus { outline: none; }
+.al-section-input::placeholder { font-weight: 400; letter-spacing: 0; text-transform: none; }
+.al-section-empty { margin: 0; padding: 10px 16px 12px 29px; border-top: 1px dashed var(--border); font: 11.5px var(--font-mono); color: var(--text-dim); }
+/* with every project in a section, the place for the others shows only while one is dragged */
+.al-section.is-loose.is-empty { display: none; min-height: 30px; }
+.al-board.is-dragging-project .al-section.is-loose.is-empty { display: block; }
 .al-axis-lane { position: relative; height: 100%; font: 10.5px var(--font-mono); color: var(--text-dim); cursor: crosshair; user-select: none; touch-action: pan-y; }
 /* the stretch being picked on the axis, down every lane */
 .al-brush { position: absolute; top: 0; bottom: 0; z-index: 2; border-right: 1px solid var(--accent); border-left: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); pointer-events: none; }
@@ -3360,7 +3390,7 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .al-sizing { cursor: col-resize; user-select: none; }
 .al-axis-lane span { position: absolute; top: 8px; transform: translateX(-50%); white-space: nowrap; }
 .al-axis-lane .al-now { right: 0; transform: none; color: var(--accent); }
-.al-proj + .al-proj { border-top: 1px solid var(--border); }
+.al-proj { border-top: 1px solid var(--border); }
 .al-proj-row { min-height: 48px; }
 .al-proj.is-loading .al-proj-row .al-sum { animation: skel-breathe 1.6s ease-in-out infinite; }
 .al-name { display: flex; gap: 8px; align-items: center; min-width: 0; padding: 8px 0; border: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
