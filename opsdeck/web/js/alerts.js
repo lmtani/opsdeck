@@ -69,6 +69,7 @@ let rounds = 0;
 let lastRefresh = 0;
 let standing = [];
 let mutedShown = false;
+let mutedListed = false; // the list of muted policies, above the board
 // per source id: {overview, problem, loading}. The overview is of the window on
 // screen (chooseWindow drops the others); a problem beside it means it is the
 // last one that could be read
@@ -167,6 +168,59 @@ function setMuted(sourceId, policyId, name, on) {
   if (on) all[mutedKey(sourceId, policyId)] = name;
   else delete all[mutedKey(sourceId, policyId)];
   store(MUTED_KEY, all);
+}
+
+// Every policy muted in this browser, by project then name. A mute outlives
+// the window its policy last fired in, and the project it was made for.
+function mutedPolicies() {
+  return Object.entries(stored(MUTED_KEY, {}))
+    .map(([key, name]) => {
+      const cut = key.indexOf("|");
+      const sourceId = key.slice(0, cut);
+      const policyId = key.slice(cut + 1);
+      const source = sources.find((item) => item.id === sourceId);
+      const overview = project(sourceId).overview;
+      return {
+        sourceId,
+        policyId,
+        source,
+        // as it is called now, when the project's reading says
+        name:
+          overview?.roster?.find((brief) => brief.id === policyId)?.name ||
+          name ||
+          policyId.slice(policyId.lastIndexOf("/") + 1),
+        fired: Boolean(overview?.activity.some((item) => item.policy_id === policyId)),
+      };
+    })
+    .sort(
+      (a, b) =>
+        (a.source?.name || "\uffff").localeCompare(b.source?.name || "\uffff") ||
+        a.name.localeCompare(b.name)
+    );
+}
+
+function mutedListHtml(muted) {
+  const rows = muted
+    .map((item) => {
+      const ids = `data-source="${escapeHtml(item.sourceId)}" data-policy="${escapeHtml(item.policyId)}"`;
+      const name = item.fired
+        ? `<button type="button" class="al-jump" data-act="jump-policy" ${ids} data-hint="Show its lane">${escapeHtml(item.name)}</button>`
+        : `<span>${escapeHtml(item.name)}</span>`;
+      return (
+        `<li>${name}<span class="al-project">${escapeHtml(item.source?.name || "a project no longer read")}</span>` +
+        `<button type="button" class="sh-more" data-act="unmute" ${ids} data-name="${escapeHtml(item.name)}">Unmute</button></li>`
+      );
+    })
+    .join("");
+  return (
+    '<div class="al-muted-box">' +
+    '<p class="al-dim">Muted in this browser: their incidents stay out of Open now, the badge and the notifications. Nothing changes in the projects.</p>' +
+    `<ul>${rows}</ul>` +
+    (muted.length > 1
+      ? '<button type="button" class="sh-more" data-act="unmute-all">Unmute all</button>'
+      : "") +
+    "</div>"
+  );
 }
 
 // ----- what is open --------------------------------------------------------------
@@ -937,9 +991,18 @@ function renderTimeline() {
         `<span style="left:${pct(mark.at, span).toFixed(3)}%">${escapeHtml(mark.label)}</span>`
     )
     .join("");
+  const muted = mutedPolicies();
+  const listed = mutedListed && muted.length > 0;
   setHtml(
     node,
-    `<h2 class="sh-signals-title">Timeline<span>${escapeHtml(currentWindow().words)}, every project on one clock</span></h2>` +
+    '<div class="al-title-row">' +
+      `<h2 class="sh-signals-title">Timeline<span>${escapeHtml(currentWindow().words)}, every project on one clock</span></h2>` +
+      (muted.length
+        ? `<button type="button" class="sh-more" data-act="muted-list" aria-expanded="${listed}" data-hint="Policies muted in this browser" data-hint-sub="Also the ones that did not fire in this window.">` +
+          `${listed ? "▾" : "▸"} ${escapeHtml(plural(muted.length, "muted policy", "muted policies"))}</button>`
+        : "") +
+      "</div>" +
+      (listed ? mutedListHtml(muted) : "") +
       `<div class="al-board" style="--al-ticks:${ruled || "none"}">` +
       `<div class="al-row al-axis" aria-hidden="true"><span></span><div class="al-axis-lane">${labels}<span class="al-now">now</span></div><span></span></div>` +
       sources.map((source) => projectHtml(source, span, dense.get(source.id), top)).join("") +
@@ -1230,6 +1293,14 @@ function onClick(event) {
   } else if (act === "muted") {
     mutedShown = !mutedShown;
     renderAll();
+  } else if (act === "muted-list") {
+    mutedListed = !mutedListed;
+    renderAll();
+  } else if (act === "unmute-all") {
+    store(MUTED_KEY, {});
+    toast("Unmuted: every policy counts again");
+    renderAll();
+    renderBadge();
   } else if (act === "mute" || act === "unmute") {
     setMuted(sourceId, policyId, target.dataset.name || "", act === "mute");
     toast(

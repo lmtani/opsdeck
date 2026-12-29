@@ -3328,6 +3328,15 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .al-noguide { max-width: 60ch; margin: 0; font-size: 13px; color: var(--text-dim); }
 
 /* the timeline: every project and every policy on one clock */
+.al-title-row { display: flex; gap: 16px; align-items: baseline; justify-content: space-between; }
+.al-title-row .sh-more { flex: none; margin-bottom: 10px; padding: 0; }
+.al-muted-box { margin-bottom: 12px; padding: 12px 16px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-panel); }
+.al-muted-box p { margin: 0 0 8px; max-width: 78ch; font-size: 12.5px; }
+.al-muted-box ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.al-muted-box li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 220px) 64px; gap: 14px; align-items: baseline; padding: 3px 0; font-size: 13px; }
+.al-muted-box li > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.al-muted-box li .sh-more { padding: 0; text-align: right; }
+.al-muted-box > .sh-more { padding-top: 8px; }
 .al-board { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); }
 .al-row { display: grid; grid-template-columns: var(--al-name) minmax(0, 1fr) var(--al-sum); gap: 14px; align-items: center; padding: 0 16px; }
 .al-axis { height: 28px; border-bottom: 1px solid var(--border); }
