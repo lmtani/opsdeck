@@ -3346,6 +3346,13 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .al-row { display: grid; grid-template-columns: var(--al-name) minmax(0, 1fr) var(--al-sum); gap: 14px; align-items: center; padding: 0 16px; }
 .al-axis { height: 28px; border-bottom: 1px solid var(--border); }
 .al-axis-lane { position: relative; height: 100%; font: 10.5px var(--font-mono); color: var(--text-dim); }
+/* the divider between the names and the lanes, the reader's to place */
+.al-axis-name { position: relative; align-self: stretch; }
+.al-divider { position: absolute; top: 0; right: -12px; bottom: 0; width: 10px; padding: 0; border: 0; background: none; cursor: col-resize; touch-action: none; }
+.al-divider::before { content: ""; position: absolute; top: 7px; bottom: 7px; left: 3px; width: 4px; border-right: 1px solid var(--border-strong); border-left: 1px solid var(--border-strong); transition: border-color var(--speed) ease; }
+.al-divider:hover::before, .al-divider:focus-visible::before, .al-sizing .al-divider::before { border-color: var(--accent); }
+.al-divider:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.al-sizing { cursor: col-resize; user-select: none; }
 .al-axis-lane span { position: absolute; top: 8px; transform: translateX(-50%); white-space: nowrap; }
 .al-axis-lane .al-now { right: 0; transform: none; color: var(--accent); }
 .al-proj + .al-proj { border-top: 1px solid var(--border); }

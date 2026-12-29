@@ -17,6 +17,9 @@ import { escapeHtml, LOCALE, messageHtml, toast } from "./ui.js";
 const WINDOW_KEY = "opsdeck.alerts.window";
 const FOLDED_KEY = "opsdeck.alerts.folded";
 const MUTED_KEY = "opsdeck.alerts.muted";
+const NAMES_KEY = "opsdeck.alerts.names"; // the width given to the names, in px
+const NAMES_MIN = 140;
+const NAMES_STEP = 16; // what an arrow key moves the divider by
 const STALE_MS = 60_000; // the backend keeps a reading this long
 const LISTED = 8; // incidents of a policy listed before "show all"
 const BUCKETS = 96; // stretches a project's own lane is cut into
@@ -1114,7 +1117,9 @@ function renderTimeline() {
       "</div>" +
       (listed ? mutedListHtml(muted) : "") +
       `<div class="al-board" style="--al-ticks:${ruled || "none"}">` +
-      `<div class="al-row al-axis" aria-hidden="true"><span></span><div class="al-axis-lane">${labels}<span class="al-now">now</span></div><span></span></div>` +
+      '<div class="al-row al-axis"><span class="al-axis-name">' +
+      '<button type="button" class="al-divider" aria-label="Width of the names" data-hint="Drag to give the names more or less room" data-hint-sub="Double-click to set it back; ← and → move it too."></button></span>' +
+      `<div class="al-axis-lane" aria-hidden="true">${labels}<span class="al-now">now</span></div><span></span></div>` +
       sources.map((source) => projectHtml(source, span, dense.get(source.id), top)).join("") +
       "</div>"
   );
@@ -1139,6 +1144,7 @@ function placeCursor() {
   const box = board?.getBoundingClientRect();
   const inside =
     pointer &&
+    !document.body.classList.contains("al-sizing") && // the divider is being dragged
     lane &&
     lane.width > 0 &&
     pointer.x >= lane.left &&
@@ -1168,6 +1174,62 @@ function lightIncident(event) {
   )) {
     if (node.dataset.source === source) node.classList.add("is-lit");
   }
+}
+
+// ----- the width of the names ---------------------------------------------------------
+
+/* Policy names are long and the lanes want the room too: the divider between
+   them is the reader's to place. The width is this browser's own, capped at
+   60 % of the board so a narrow window still has lanes. */
+function applyNames(width = stored(NAMES_KEY, null)) {
+  const view = document.getElementById("view-alerts");
+  if (typeof width === "number") view.style.setProperty("--al-name", `min(${width}px, 60%)`);
+  else view.style.removeProperty("--al-name");
+}
+
+const namesWidth = () =>
+  document.querySelector("#alerts-timeline .al-axis-name")?.getBoundingClientRect().width || 0;
+
+function clampNames(width) {
+  const board = document.querySelector("#alerts-timeline .al-board");
+  return Math.round(Math.min(Math.max(width, NAMES_MIN), (board?.clientWidth || 1200) * 0.6));
+}
+
+function dragNames(event) {
+  if (!event.target.closest?.(".al-divider") || event.button !== 0) return;
+  event.preventDefault();
+  const from = event.clientX;
+  const start = namesWidth();
+  let width = start;
+  // on the document: a refresh may draw the board again under the pointer
+  const move = (moved) => {
+    width = clampNames(start + moved.clientX - from);
+    applyNames(width);
+  };
+  const up = () => {
+    document.removeEventListener("pointermove", move);
+    document.removeEventListener("pointerup", up);
+    document.body.classList.remove("al-sizing");
+    if (width !== start) store(NAMES_KEY, width);
+  };
+  document.body.classList.add("al-sizing");
+  document.addEventListener("pointermove", move);
+  document.addEventListener("pointerup", up);
+}
+
+function resetNames() {
+  store(NAMES_KEY, null);
+  applyNames(null);
+}
+
+function keyNames(event) {
+  if (!event.target.closest?.(".al-divider")) return;
+  if (event.key === "Home") return resetNames();
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  event.preventDefault();
+  const width = clampNames(namesWidth() + (event.key === "ArrowLeft" ? -NAMES_STEP : NAMES_STEP));
+  store(NAMES_KEY, width);
+  applyNames(width);
 }
 
 // ----- the whole view ---------------------------------------------------------------
@@ -1541,6 +1603,12 @@ export async function initAlerts() {
   timeline.addEventListener("pointerleave", () => {
     pointer = null;
     placeCursor();
+  });
+  applyNames();
+  timeline.addEventListener("pointerdown", dragNames);
+  timeline.addEventListener("keydown", keyNames);
+  timeline.addEventListener("dblclick", (event) => {
+    if (event.target.closest(".al-divider")) resetNames();
   });
   // the side panel pushes the page aside: the lanes move under the pointer
   new ResizeObserver(placeCursor).observe(timeline);
