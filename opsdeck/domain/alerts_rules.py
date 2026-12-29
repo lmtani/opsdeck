@@ -50,6 +50,20 @@ class PolicyCount:
     silent: int = 0
 
 
+@dataclass(frozen=True)
+class PolicyBrief:
+    """One policy as a list of them shows it: what it is called, how bad its
+    author said its incidents are, whether it is turned on and whether, turned
+    on, it notifies nobody (`silent`)."""
+
+    id: str
+    name: str
+    severity: Severity = Severity.NONE
+    enabled: bool = True
+    silent: bool = False
+    url: str = ""
+
+
 def by_urgency(incidents: Iterable[Incident]) -> list[Incident]:
     """The worst severity first and, within one, the newest: an incident
     that just opened is news, one open for months is furniture."""
@@ -81,6 +95,22 @@ def activity(incidents: Iterable[Incident], start: datetime, end: datetime) -> l
             )
         )
     return sorted(found, key=lambda item: (item.open == 0, -item.last_opened_at.timestamp(), item.policy))
+
+
+def roster(policies: Iterable[AlertPolicy]) -> list[PolicyBrief]:
+    """Every policy of a source by name, the ones that fired and the ones
+    that did not: a count of silent policies is no use without their names."""
+    return [
+        PolicyBrief(
+            id=policy.id,
+            name=policy.name,
+            severity=policy.severity,
+            enabled=policy.enabled,
+            silent=policy.enabled and policy.channels == 0,
+            url=policy.url,
+        )
+        for policy in sorted(policies, key=lambda policy: (policy.name.casefold(), policy.id))
+    ]
 
 
 def policy_count(policies: Iterable[AlertPolicy]) -> PolicyCount:

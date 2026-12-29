@@ -81,6 +81,7 @@ const reports = new Map();
 const shown = new Set();
 const policiesOpen = new Set(); // `source|policy` rows listing their incidents
 const policiesAll = new Set(); // the ones listing every incident
+const quietOpen = new Set(); // the projects listing the policies that did not fire
 const drawn = new WeakMap(); // the HTML each section holds
 
 const notifier = createNotifier({
@@ -719,7 +720,18 @@ function incidentsOf(overview) {
   return overview.activity.flatMap((item) => item.incidents);
 }
 
-function policyHtml(source, item, span) {
+// How a policy is set, where that is worth a look: it would tell nobody, or
+// it is turned off.
+function setChips(brief) {
+  if (!brief) return "";
+  if (!brief.enabled)
+    return '<span class="al-chip" data-hint="Turned off" data-hint-sub="It opens no incident until someone turns it on in the console.">turned off</span>';
+  return brief.silent
+    ? '<span class="al-chip is-silent" data-hint="No notification channel" data-hint-sub="An incident of it opens without telling anyone: it shows here and in the console only.">notifies nobody</span>'
+    : "";
+}
+
+function policyHtml(source, item, span, brief) {
   const key = mutedKey(source.id, item.policy_id);
   const open = policiesOpen.has(key);
   const muted = isMuted(source.id, item.policy_id);
@@ -727,7 +739,9 @@ function policyHtml(source, item, span) {
   const chips =
     (item.restless
       ? `<span class="al-chip is-restless" data-hint="Keeps firing" data-hint-sub="${escapeHtml(`${item.count} incidents in ${currentWindow().words}: its threshold sits where the measure usually is, or the trouble comes and goes.`)}">keeps firing</span>`
-      : "") + (muted ? '<span class="al-chip">muted</span>' : "");
+      : "") +
+    setChips(brief) +
+    (muted ? '<span class="al-chip">muted</span>' : "");
   const sum =
     `<b>${item.count.toLocaleString(LOCALE)}×</b>` +
     `<span data-hint="Time with an incident open" data-hint-sub="Within ${escapeHtml(currentWindow().words)}, every incident of this policy added up.">${escapeHtml(openWords(item.seconds_open * 1000))}</span>`;
@@ -748,7 +762,7 @@ function policyHtml(source, item, span) {
       "</div>";
   }
   return (
-    `<div class="al-policy sev-${escapeHtml(item.severity)}${open ? " is-open" : ""}${muted ? " is-muted" : ""}" data-policy-row="${escapeHtml(key)}">` +
+    `<div class="al-policy sev-${escapeHtml(item.severity)}${open ? " is-open" : ""}${muted ? " is-muted" : ""}${brief?.silent ? " is-silent" : ""}" data-policy-row="${escapeHtml(key)}">` +
     '<div class="al-row">' +
     `<button type="button" class="al-name" data-act="policy" data-source="${escapeHtml(source.id)}" data-policy="${escapeHtml(item.policy_id)}" aria-expanded="${open}">` +
     `<span class="al-caret" aria-hidden="true"></span><span class="al-mark" aria-hidden="true">${item.open ? severity.mark : "·"}</span>` +
@@ -763,9 +777,42 @@ function policyHtml(source, item, span) {
 
 const openWords = (ms) => (ms < 60_000 && ms > 0 ? "< 1 min" : span(ms));
 
-// What a project's policies are, in one line: how many watch it, and the ones
-// that would fire without telling anyone.
-function policiesNote(overview) {
+// The policies with no incident in the window: the ones that would tell
+// nobody first, the ones turned off last.
+function quietOf(overview) {
+  const fired = new Set(overview.activity.map((item) => item.policy_id));
+  const rank = (brief) => (brief.silent ? 0 : brief.enabled ? 1 : 2);
+  return (overview.roster || [])
+    .filter((brief) => !fired.has(brief.id))
+    .sort((a, b) => rank(a) - rank(b));
+}
+
+// A policy that did not fire: a lane with nothing on it, and the way to it in
+// the console.
+function quietHtml(source, brief) {
+  const name = `<span class="al-name-text" data-tip="${escapeHtml(brief.name)}">${escapeHtml(brief.name)}</span>`;
+  return (
+    `<div class="al-policy is-quiet sev-${escapeHtml(brief.severity)}${brief.silent ? " is-silent" : ""}${brief.enabled ? "" : " is-off"}" data-policy-row="${escapeHtml(mutedKey(source.id, brief.id))}">` +
+    '<div class="al-row">' +
+    `<div class="al-name"><span class="al-caret is-none" aria-hidden="true"></span><span class="al-mark" aria-hidden="true">·</span>${name}${setChips(brief)}` +
+    (isMuted(source.id, brief.id) ? '<span class="al-chip">muted</span>' : "") +
+    "</div>" +
+    '<div class="al-lane"></div>' +
+    `<div class="al-sum">${
+      brief.url
+        ? `<a href="${escapeHtml(brief.url)}" target="_blank" rel="noopener" data-hint="Open the policy in the console">${brief.enabled ? "quiet" : "off"} ↗</a>`
+        : brief.enabled
+          ? "quiet"
+          : "off"
+    }</div>` +
+    "</div></div>"
+  );
+}
+
+// What a project's policies are, in one line: how many watch it, the ones
+// that would fire without telling anyone, and the way to the ones that did
+// not fire, which have no lane until asked for.
+function policiesNote(source, overview) {
   if (overview.policies_problem) {
     return `<p class="sh-quiet">Its policies could not be read, so the incidents come without their guides. ${messageHtml(overview.policies_problem)}</p>`;
   }
@@ -773,14 +820,23 @@ function policiesNote(overview) {
   if (!total) {
     return '<p class="sh-quiet">No alert policy is set up in this project, so nothing can fire here.</p>';
   }
+  const quiet = quietOf(overview);
+  const open = quietOpen.has(source.id);
+  const id = escapeHtml(source.id);
   const parts = [
     `${plural(total - disabled, "policy watches", "policies watch")} this project`,
     silent
-      ? `<b class="al-warn" data-hint="${silent === 1 ? "A policy" : "Policies"} with no notification channel" data-hint-sub="An incident of ${silent === 1 ? "it" : "them"} opens without telling anyone: it shows here and in the console only.">${plural(silent, "notifies", "notify")} nobody</b>`
+      ? `<button type="button" class="al-note-btn al-warn" data-act="silent" data-source="${id}" data-hint="${silent === 1 ? "A policy" : "Policies"} with no notification channel" data-hint-sub="An incident of ${silent === 1 ? "it" : "them"} opens without telling anyone: it shows here and in the console only. Click to see which.">${plural(silent, "notifies", "notify")} nobody</button>`
       : "",
     disabled ? `${plural(disabled, "is", "are")} turned off` : "",
+    quiet.length
+      ? `<button type="button" class="al-note-btn" data-act="quiet" data-source="${id}" aria-expanded="${open}">${open ? "▾" : "▸"} ${quiet.length.toLocaleString(LOCALE)} did not fire in ${escapeHtml(currentWindow().short)}</button>`
+      : "",
   ].filter(Boolean);
-  return `<p class="al-policies">${parts.join(" · ")}</p>`;
+  return (
+    `<p class="al-policies">${parts.join(" · ")}</p>` +
+    (open ? quiet.map((brief) => quietHtml(source, brief)).join("") : "")
+  );
 }
 
 function folded(source) {
@@ -803,6 +859,7 @@ function projectHtml(source, span, density, top) {
       severityOf(incident.severity).rank < severityOf(found).rank ? incident.severity : found,
     "none"
   );
+  const briefs = new Map((overview?.roster || []).map((brief) => [brief.id, brief]));
   // the last read failed: what shows is the reading before it
   const outdated = state.problem && overview ? clock(new Date(overview.end)) : "";
   let sum = "";
@@ -831,12 +888,14 @@ function projectHtml(source, span, density, top) {
           ? `<p class="sh-problem">The last read failed, so this is what was read at ${escapeHtml(outdated)}. ${messageHtml(state.problem)}</p>`
           : "") +
         (overview.activity.length
-          ? overview.activity.map((item) => policyHtml(source, item, span)).join("")
+          ? overview.activity
+              .map((item) => policyHtml(source, item, span, briefs.get(item.policy_id)))
+              .join("")
           : `<p class="sh-quiet">Nothing fired in ${escapeHtml(currentWindow().words)}.</p>`) +
         (overview.capped
           ? '<p class="sh-quiet">There were more incidents than one reading holds: the oldest of this window are missing.</p>'
           : "") +
-        policiesNote(overview);
+        policiesNote(source, overview);
     }
   }
   return (
@@ -1154,6 +1213,17 @@ function onClick(event) {
     if (policiesOpen.has(key)) policiesOpen.delete(key);
     else policiesOpen.add(key);
     renderAll();
+  } else if (act === "quiet") {
+    if (quietOpen.has(sourceId)) quietOpen.delete(sourceId);
+    else quietOpen.add(sourceId);
+    renderAll();
+  } else if (act === "silent") {
+    // the ones that would tell nobody: among the lanes, or among the quiet ones
+    const row = `.al-proj[data-source="${CSS.escape(sourceId)}"] .al-policy.is-silent`;
+    if (!document.querySelector(row)) quietOpen.add(sourceId);
+    renderAll();
+    for (const node of document.querySelectorAll(row)) node.classList.add("is-flash");
+    document.querySelector(row)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   } else if (act === "more") {
     policiesAll.add(mutedKey(sourceId, policyId));
     renderAll();

@@ -79,13 +79,18 @@ def test_the_incidents_show_even_when_the_policies_cannot_be_read(world):
     overview = service.overview("s1", "7d")
     assert [item.id for item in overview.open] == ["i"]
     assert overview.policies is None and "No permission" in overview.policies_problem
+    assert overview.roster == ()
     report = service.incident("s1", "i", "7d")
     assert report.policy is None and "No permission" in report.policies_problem
     # a failed read is not kept: the next one asks again
     provider.policies_error = None
     provider.policy_list = [AlertPolicy("policies/errors", "errors", channels=1)]
     clock.tick(seconds=61)
-    assert service.overview("s1", "7d").policies.total == 1
+    overview = service.overview("s1", "7d")
+    assert overview.policies.total == 1
+    assert [(item.id, item.name, item.silent) for item in overview.roster] == [
+        ("policies/errors", "errors", False)
+    ]
 
 
 def test_an_incident_reports_its_policy_the_condition_that_fired_and_the_guide(world):

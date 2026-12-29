@@ -17,7 +17,15 @@ from opsdeck.domain.alerts import (
     Incidents,
     alert_window,
 )
-from opsdeck.domain.alerts_rules import PolicyActivity, PolicyCount, activity, open_now, policy_count
+from opsdeck.domain.alerts_rules import (
+    PolicyActivity,
+    PolicyBrief,
+    PolicyCount,
+    activity,
+    open_now,
+    policy_count,
+    roster,
+)
 from opsdeck.domain.common import utc_now
 from opsdeck.domain.errors import DomainError, ExternalServiceError, NotFoundError, ValidationError
 from opsdeck.domain.sources import Feature, Source, SourceKind, SourceRepository
@@ -28,8 +36,9 @@ class AlertsOverview:
     """A source's alerting over [start, end): what is open now, the most
     urgent first and however old, and what each policy did in the window.
     `policies` counts how the policies are set up, None with the reason in
-    `policies_problem` when they could not be read. `capped` says the reading
-    was full, so the oldest incidents of the window are missing."""
+    `policies_problem` when they could not be read, and `roster` names every
+    one of them, whether it fired in the window or not. `capped` says the
+    reading was full, so the oldest incidents of the window are missing."""
 
     source: Source
     window: AlertWindow
@@ -38,6 +47,7 @@ class AlertsOverview:
     open: tuple[Incident, ...] = ()
     activity: tuple[PolicyActivity, ...] = ()
     policies: PolicyCount | None = None
+    roster: tuple[PolicyBrief, ...] = ()
     policies_problem: str = ""
     capped: bool = False
 
@@ -120,6 +130,7 @@ class AlertService:
             open=tuple(open_now(found.incidents)),
             activity=tuple(activity(found.incidents, start, read_at)),
             policies=None if problem else policy_count(policies),
+            roster=tuple(roster(policies)),
             policies_problem=problem,
             capped=found.capped,
         )

@@ -3373,10 +3373,23 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .al-policy.is-muted { --k: var(--text-dim); }
 .al-policy.is-muted .al-name-text { color: var(--text-dim); }
 .al-chip { flex: none; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--text-dim) 16%, transparent); color: var(--text-dim); font: 500 10.5px/16px var(--font-mono); white-space: nowrap; }
-.al-chip.is-restless { background: color-mix(in srgb, var(--sh-client) 18%, transparent); color: var(--sh-client); }
+.al-chip.is-restless, .al-chip.is-silent { background: color-mix(in srgb, var(--sh-client) 18%, transparent); color: var(--sh-client); }
+/* a policy that did not fire in the window: nothing to open, an empty lane */
+.al-policy.is-quiet .al-name { cursor: default; color: var(--text-dim); }
+.al-policy.is-quiet.is-silent .al-name { color: var(--text); }
+.al-policy.is-quiet .al-mark { color: var(--text-dim); }
+.al-policy.is-off .al-name-text { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--text-dim) 60%, transparent); }
+.al-caret.is-none { visibility: hidden; }
+.al-sum a { color: inherit; text-decoration: none; }
+.al-sum a:hover { color: var(--accent); }
+.al-note-btn { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; }
+.al-note-btn.al-warn { color: var(--sh-client); }
+.al-note-btn:hover { text-decoration: underline; }
+.al-note-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .al-policy-body { padding: 6px 16px 12px 43px; }
 .al-policy-acts { display: flex; gap: 18px; }
 .al-policies { font: 11.5px var(--font-mono); color: var(--text-dim); }
+.al-proj-body > .al-policies + .al-policy { margin-top: 8px; }
 
 @media (max-width: 1080px) {
   #view-alerts { --al-name: minmax(150px, 34%); --al-sum: 112px; }
