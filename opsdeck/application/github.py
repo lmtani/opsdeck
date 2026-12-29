@@ -24,6 +24,7 @@ from opsdeck.domain.github import (
     GithubFeedRepository,
     GithubProvider,
     GithubRepo,
+    GithubWip,
     TokenStatus,
     validate_org,
 )
@@ -34,6 +35,7 @@ from opsdeck.domain.github_rules import (
     daily_contributions,
     is_unseen,
     keep_event,
+    kept_wip,
     merge_realtime,
 )
 from opsdeck.domain.ordering import next_position, ordered
@@ -43,6 +45,7 @@ MAX_FEED_EVENTS = 500
 # also asked from the provider's near-real-time source.
 REALTIME_WINDOW = timedelta(hours=12)
 MAX_CONTRIBUTION_DAYS = 92
+MAX_WIP_DAYS = 92
 
 
 class GithubFeedService:
@@ -173,6 +176,28 @@ class GithubActivityService:
             raise ValidationError(f"{day} is outside the last {days} days")
         snapshot = self._provider.contributions(feed.spec, datetime.combine(since, time.min, tzinfo=zone))
         return contributions_on(snapshot.contributions, feed.spec, zone, login, day)
+
+    def feed_wip(self, feed_id: str, days: int) -> GithubWip:
+        """A saved feed's work in progress: every open pull request, and the
+        branches without one that had a commit in the last `days` days.
+
+        The start is rounded down to the hour, so the provider's cache
+        answers the reads of the same hour."""
+        feed = self._feeds.get(feed_id)
+        if feed is None:
+            raise NotFoundError(f"Feed '{feed_id}' not found")
+        if not 1 <= days <= MAX_WIP_DAYS:
+            raise ValidationError(f"Pick between 1 and {MAX_WIP_DAYS} days")
+        since = (utc_now() - timedelta(days=days)).replace(minute=0, second=0, microsecond=0)
+        snapshot = self._provider.work_in_progress(feed.spec, since)
+        return GithubWip(
+            since=since,
+            items=kept_wip(snapshot.items, feed.spec),
+            viewer=snapshot.viewer,
+            fetched_at=snapshot.fetched_at,
+            warnings=snapshot.warnings,
+            quota=snapshot.quota,
+        )
 
     def _contribution_window(self, feed_id: str, days: int, zone_name: str):
         feed = self._feeds.get(feed_id)

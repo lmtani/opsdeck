@@ -25,6 +25,9 @@ from opsdeck.domain.github import (
     ReviewDetails,
     ReviewState,
     SubjectType,
+    WipItem,
+    WipKind,
+    WipSnapshot,
 )
 from opsdeck.domain.links import ImageStore, Link, LinkRepository
 from opsdeck.domain.logs import LogCount, LogEntry, LogFilter, LogFilterRepository, LogProvider, LogQuery
@@ -57,6 +60,22 @@ from opsdeck.domain.updates import Release, ReleaseFeed
 def ts(text: str):
     """Shorthand for an aware datetime in tests."""
     return parse_timestamp(text)
+
+
+def wip_item(**fields) -> WipItem:
+    """An open pull request by bob unless `fields` say otherwise."""
+    values = {
+        "kind": WipKind.PULL,
+        "repo": "acme/core",
+        "branch": "feat/it",
+        "author": "bob",
+        "started_at": ts("2026-12-01T10:00:00Z"),
+        "last_commit_at": ts("2026-12-02T10:00:00Z"),
+        "number": 7,
+        "title": "Add it",
+        "base": "main",
+    }
+    return WipItem(**(values | fields))
 
 
 # ----- repositories --------------------------------------------------------
@@ -572,6 +591,9 @@ class FakeGithubProvider(GithubProvider):
         self.contributed = []  # Contribution list, or an Exception
         self.contribution_warnings = []
         self.contribution_calls = []  # (spec, since)
+        self.wip = []  # WipItem list, or an Exception
+        self.wip_warnings = []
+        self.wip_calls = []  # (spec, since)
 
     def activity(self, spec, realtime_since):
         self.activity_calls.append((spec, realtime_since))
@@ -616,6 +638,14 @@ class FakeGithubProvider(GithubProvider):
             contributions=list(self.contributed),
             warnings=list(self.contribution_warnings),
             quota=self.quota,
+        )
+
+    def work_in_progress(self, spec, since):
+        self.wip_calls.append((spec, since))
+        if isinstance(self.wip, Exception):
+            raise self.wip
+        return WipSnapshot(
+            viewer="alice", items=list(self.wip), warnings=list(self.wip_warnings), quota=self.quota
         )
 
     def org_repos(self, org):

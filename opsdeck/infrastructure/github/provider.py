@@ -5,6 +5,7 @@ GithubClient (token, conditional GETs, rate limit, viewer):
 
 - activity.py       the timeline: event windows, real-time PR search, PR titles
 - contributions.py  the contributors and network views
+- wip.py            the wip view: open pull requests and branches without one
 - context.py        the side panel with an event's full context
 - repos.py          an org's repositories
 - token.py          the token's kind, scopes and the instructions to fix it
@@ -29,11 +30,13 @@ from opsdeck.domain.github import (
     PullRequestInfo,
     Quota,
     TokenStatus,
+    WipSnapshot,
 )
 from opsdeck.infrastructure.github import context, repos, token
 from opsdeck.infrastructure.github.activity import EVENTS_RESYNC_SECONDS, ActivityReader
 from opsdeck.infrastructure.github.client import API_URL, GithubClient
 from opsdeck.infrastructure.github.contributions import ContributionsReader
+from opsdeck.infrastructure.github.wip import WipReader
 
 
 class GithubApiProvider(GithubProvider):
@@ -48,6 +51,7 @@ class GithubApiProvider(GithubProvider):
         pr_cache_seconds: float = 300.0,
         search_cache_seconds: float = 60.0,
         contributions_cache_seconds: float = 600.0,
+        wip_cache_seconds: float = 120.0,
         events_resync_seconds: float = EVENTS_RESYNC_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -62,6 +66,7 @@ class GithubApiProvider(GithubProvider):
             events_resync_seconds=events_resync_seconds,
         )
         self._contributions = ContributionsReader(self._client, clock, contributions_cache_seconds)
+        self._wip = WipReader(self._client, clock, wip_cache_seconds)
 
     def is_available(self) -> bool:
         return bool(self._client.token(raise_if_missing=False))
@@ -92,6 +97,9 @@ class GithubApiProvider(GithubProvider):
 
     def contributions(self, spec: FeedSpec, since: datetime) -> ContributionsSnapshot:
         return self._contributions.contributions(spec, since)
+
+    def work_in_progress(self, spec: FeedSpec, since: datetime) -> WipSnapshot:
+        return self._wip.work_in_progress(spec, since)
 
     def org_repos(self, org: str) -> list[GithubRepo]:
         return repos.org_repos(self._client, org)

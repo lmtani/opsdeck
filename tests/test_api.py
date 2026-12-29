@@ -34,6 +34,7 @@ from opsdeck.domain.github import (
     ReviewState,
     SubjectType,
     ThreadComment,
+    WipReview,
 )
 from opsdeck.domain.logs import LogEntry, SeverityBand
 from opsdeck.domain.shield import (
@@ -79,6 +80,7 @@ from tests.fakes import (
     make_push,
     traffic_of,
     ts,
+    wip_item,
 )
 
 
@@ -662,6 +664,27 @@ def test_github_feed_contributions_route(world):
     assert client.post(url, json={"days": 7, "tz": "Nowhere/Here"}).status_code == 422
     assert client.post("/api/github/feeds/ghost/contributions", json={}).status_code == 404
     world.github.contributed = GithubError("GitHub GraphQL failed: boom")
+    assert client.post(url, json={}).status_code == 502
+
+
+def test_github_feed_wip_route(world):
+    client = world.client
+    feed = client.post("/api/github/feeds", json={"name": "Org", "org": "acme"}).json()
+    review = WipReview("ana", ReviewState.APPROVED, utc_now())
+    world.github.wip = [
+        wip_item(decision=ReviewState.APPROVED, reviews=(review,), requested=("acme/platform",))
+    ]
+    world.github.quota = Quota(remaining=4000, limit=5000)
+    url = f"/api/github/feeds/{feed['id']}/wip"
+
+    body = client.post(url, json={"days": 14}).json()
+    (item,) = body["items"]
+    assert (item["kind"], item["stage"], item["waits_on_reviewers"]) == ("pull", "approved", False)
+    assert item["stage_since"] == item["reviews"][0]["at"] and item["requested"] == ["acme/platform"]
+    assert (body["rate_remaining"], body["rate_limit"], body["viewer"]) == (4000, 5000, "alice")
+    assert client.post(url, json={"days": 0}).status_code == 422
+    assert client.post("/api/github/feeds/ghost/wip", json={}).status_code == 404
+    world.github.wip = GithubError("GitHub GraphQL failed: boom")
     assert client.post(url, json={}).status_code == 502
 
 

@@ -4,6 +4,7 @@ import pytest
 
 from opsdeck.domain.common import parse_timestamp
 from opsdeck.domain.github import (
+    CheckState,
     CodeCommentDetails,
     ContributionKind,
     EventKind,
@@ -16,15 +17,20 @@ from opsdeck.domain.github import (
     Reviewer,
     ReviewState,
     SubjectType,
+    WipKind,
+    WipReview,
+    WipStage,
 )
 from opsdeck.domain.github_rules import compare_url, is_bot
 from opsdeck.infrastructure.github.parsing import (
+    branch_wip,
     commit_contributions,
     context_from_api,
     events_from_search_pull,
     parse_event,
     pull_number,
     pull_stats_from_api,
+    pull_wip,
     review_thread,
     search_contributions,
 )
@@ -517,3 +523,154 @@ def test_search_contributions_of_a_pull_request_and_its_reviews():
     assert search_contributions(older, since) == []  # updated in the window, opened before it
     issue = {**pull, "__typename": "Issue"}
     assert [c.kind.value for c in search_contributions(issue, since)] == ["issue"]
+
+
+# ----- work in progress ------------------------------------------------------
+
+
+def _pull_node(**fields):
+    node = {
+        "number": 41,
+        "title": "Retry webhook deliveries",
+        "url": "https://github.com/acme/core/pull/41",
+        "state": "OPEN",
+        "isDraft": False,
+        "createdAt": "2026-12-10T12:00:00Z",
+        "headRefName": "feat/retries",
+        "baseRefName": "main",
+        "additions": 120,
+        "deletions": 30,
+        "changedFiles": 6,
+        "mergeable": "CONFLICTING",
+        "reviewDecision": "CHANGES_REQUESTED",
+        "repository": {"nameWithOwner": "acme/core"},
+        "author": {"__typename": "User", "login": "bob", "avatarUrl": "https://a/bob"},
+        "commits": {
+            "totalCount": 3,
+            "nodes": [
+                # written before the pull request was opened, then rebased
+                {"commit": {"authoredDate": "2026-12-08T09:00:00Z", "committedDate": "2026-12-11T09:00:00Z"}},
+                {"commit": {"authoredDate": "2026-12-09T09:00:00Z", "committedDate": "2026-12-11T09:00:00Z"}},
+                {"commit": {"authoredDate": "2026-12-11T08:00:00Z", "committedDate": "2026-12-11T09:00:00Z"}},
+            ],
+        },
+        "head": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]},
+        "reviewRequests": {
+            "nodes": [
+                {"requestedReviewer": None},  # someone GitHub no longer shows
+                {"requestedReviewer": {"__typename": "User", "login": "ana"}},
+                {"requestedReviewer": {"__typename": "Bot", "login": "copilot-pull-request-reviewer"}},
+                {
+                    "requestedReviewer": {
+                        "__typename": "Team",
+                        "slug": "platform",
+                        "organization": {"login": "acme"},
+                    }
+                },
+            ]
+        },
+        "latestOpinionatedReviews": {
+            "nodes": [
+                {
+                    "state": "CHANGES_REQUESTED",
+                    "submittedAt": "2026-12-12T10:00:00Z",
+                    "author": {"login": "cid"},
+                },
+                {"state": "COMMENTED", "submittedAt": "2026-12-12T11:00:00Z", "author": {"login": "dan"}},
+                {
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-12T12:00:00Z",
+                    "author": {"login": "bob"},
+                },  # own
+            ]
+        },
+        "timelineItems": {"nodes": [{"createdAt": "2026-12-10T12:05:00Z"}]},
+    }
+    return node | fields
+
+
+def test_pull_wip_reads_review_state_checks_conflicts_and_commits():
+    item = pull_wip(_pull_node())
+    assert (item.kind, item.repo, item.number, item.branch, item.base) == (
+        WipKind.PULL,
+        "acme/core",
+        41,
+        "feat/retries",
+        "main",
+    )
+    assert (item.author, item.avatar, item.title) == ("bob", "https://a/bob", "Retry webhook deliveries")
+    assert item.started_at == parse_timestamp("2026-12-08T09:00:00Z")  # the oldest commit beats the opening
+    assert item.opened_at == parse_timestamp("2026-12-10T12:00:00Z")
+    assert item.last_commit_at == parse_timestamp("2026-12-11T09:00:00Z")
+    assert item.commits[0] == parse_timestamp("2026-12-11T08:00:00Z") and item.commit_count == 3
+    assert item.conflicting and item.checks is CheckState.FAILING
+    assert item.requested == ("ana", "copilot-pull-request-reviewer[bot]", "acme/platform")
+    assert item.requested_at == parse_timestamp("2026-12-10T12:05:00Z")
+    assert item.reviews == (
+        WipReview("cid", ReviewState.CHANGES_REQUESTED, parse_timestamp("2026-12-12T10:00:00Z")),
+    )
+    assert item.stage is WipStage.CHANGES and (item.additions, item.deletions, item.files) == (120, 30, 6)
+
+
+def test_pull_wip_of_a_draft_without_checks_and_of_a_node_that_is_not_a_pull():
+    node = _pull_node(isDraft=True, mergeable="UNKNOWN", reviewDecision="REVIEW_REQUIRED", head={"nodes": []})
+    item = pull_wip(node | {"url": "https://evil.example/x"})
+    assert item.stage is WipStage.DRAFT and item.review_required and item.decision is None
+    assert item.checks is None and not item.conflicting and item.url == ""
+    assert pull_wip({}) is None
+
+
+@pytest.mark.parametrize("state", ["MERGED", "CLOSED", None])
+def test_pull_wip_leaves_out_a_pull_request_that_is_no_longer_open(state):
+    assert pull_wip(_pull_node(state=state)) is None
+
+
+def test_branch_wip_is_owned_by_the_author_of_its_newest_commit():
+    compare = {
+        "aheadBy": 2,
+        "behindBy": 40,
+        "commits": {
+            "totalCount": 2,
+            "nodes": [
+                {
+                    "authoredDate": "2026-12-01T10:00:00Z",
+                    "committedDate": "2026-12-01T10:00:00Z",
+                    "author": {"user": {"login": "ana", "avatarUrl": "https://a/ana"}},
+                },
+                {
+                    "authoredDate": "2026-12-03T10:00:00Z",
+                    "committedDate": "2026-12-03T10:00:00Z",
+                    "author": {"user": {"login": "bob", "avatarUrl": "https://a/bob"}},
+                },
+            ],
+        },
+    }
+    item = branch_wip("acme/core", "main", "spike/cache#2", compare)
+    assert (item.kind, item.author, item.ahead, item.behind, item.base) == (
+        WipKind.BRANCH,
+        "bob",
+        2,
+        40,
+        "main",
+    )
+    assert item.started_at == parse_timestamp("2026-12-01T10:00:00Z")
+    assert item.last_commit_at == parse_timestamp("2026-12-03T10:00:00Z")
+    assert item.url == "https://github.com/acme/core/compare/main...spike/cache%232"
+    assert item.stage is WipStage.BRANCH and item.number == 0
+
+    # rebased by bob: every commit has the same date, and the last one is his
+    rebased = {
+        "aheadBy": 2,
+        "commits": {
+            "nodes": [
+                node | {"committedDate": "2026-12-05T10:00:00Z"} for node in compare["commits"]["nodes"]
+            ]
+        },
+    }
+    assert branch_wip("acme/core", "main", "x", rebased).author == "bob"
+
+    unlinked = compare | {
+        "commits": {"nodes": [{"committedDate": "2026-12-03T10:00:00Z", "author": {"user": None}}]}
+    }
+    assert branch_wip("acme/core", "main", "x", unlinked).author == ""
+    assert branch_wip("acme/core", "main", "x", compare | {"aheadBy": 0}) is None  # merged already
