@@ -2,6 +2,36 @@
 
 Every release of OpsDeck, from its Conventional Commits. Install with `uv tool install git+https://github.com/lmtani/opsdeck@stable` and update with `uv tool upgrade opsdeck`; images are at `ghcr.io/lmtani/opsdeck`.
 
+## 0.6.0 (2026-12-29)
+
+### Features
+
+- **github:** Add a wip view of each person's unmerged work ([aec2f34](https://github.com/lmtani/opsdeck/commit/aec2f34e792b0a0017156de826064809471a68df))
+- **alerts:** Name the policies that did not fire, notify nobody or are off ([2e7d7fd](https://github.com/lmtani/opsdeck/commit/2e7d7fdd13a0fc2ef9da505a99d7bf06f054579e))
+- **alerts:** List the muted policies and unmute them from there ([fd2ea6e](https://github.com/lmtani/opsdeck/commit/fd2ea6e1044fe07aa8d4d6da4fd430baac51b837))
+- **alerts:** Follow the pointer with a time hairline across the lanes ([c58b407](https://github.com/lmtani/opsdeck/commit/c58b4074f830f9e40a3bd41db39d37517efcb2c3))
+- **alerts:** Read an incident in a side panel, the timeline staying in sight ([24b38d8](https://github.com/lmtani/opsdeck/commit/24b38d8e6078cb641fd4e63abc36a938d26edeec))
+- **alerts:** Light an incident's bar from its line and its line from its bar ([7565f6e](https://github.com/lmtani/opsdeck/commit/7565f6eccd5370530eedbf336539e1a0fca64fd1))
+- **alerts:** Drag the divider to give the names more or less room ([5f1eedc](https://github.com/lmtani/opsdeck/commit/5f1eedce99584bf562fe9f92d0459601448438d9))
+- **alerts:** Zoom into a stretch of the timeline by dragging over the axis ([459daa4](https://github.com/lmtani/opsdeck/commit/459daa4667ff8776f3d439b7a528cfb10ce69998))
+- **alerts:** Arrange the board into sections and move rows by their handles ([508f568](https://github.com/lmtani/opsdeck/commit/508f56852f9afbe4583c205430a1cc35e122d994))
+
+### Bug fixes
+
+- **github:** Read open pull requests in small batches so GitHub does not time out ([affa4ae](https://github.com/lmtani/opsdeck/commit/affa4ae82d2f3996f064d50ee359e60d00892fe8))
+- **github:** Correct wip stages and owners, and stop retrying when GitHub struggles ([dd24210](https://github.com/lmtani/opsdeck/commit/dd242103c04d40201543d51e05a319e9f430b70b))
+- **alerts:** Draw a project's own lane as a density strip ([cc894af](https://github.com/lmtani/opsdeck/commit/cc894af3bebb1c61357513a707964311d289519e))
+- **alerts:** Make a thin bar easier to hit ([ed606f9](https://github.com/lmtani/opsdeck/commit/ed606f985a9726b82e8242e0bd442ecf6bf6c36d))
+
+### Documentation
+
+- **readme:** Say what the alerts board lets you arrange ([852dd7e](https://github.com/lmtani/opsdeck/commit/852dd7ee7778820d06e82c195ce958a13e4cac33))
+- Pin examples to 0.6.0 ([a96c263](https://github.com/lmtani/opsdeck/commit/a96c263eef588d519dc36474779ad4157d7c6fc8))
+
+### Dependencies
+
+- Bump the python group with 7 updates ([a371db8](https://github.com/lmtani/opsdeck/commit/a371db876e1e90361f49441ffbbe758451b28d4d))
+
 ## 0.5.0 (2026-12-17)
 
 ### Features
