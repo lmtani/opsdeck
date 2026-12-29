@@ -1,8 +1,9 @@
 // Alerts view: what the alert policies of every project (sources.js) say is
 // wrong right now, and what they said over the window, on one time axis so
 // that incidents of different projects line up. The backend reads the
-// incidents and the policies; this module draws them. Muting a policy is
-// this browser's own state: nothing changes in the provider.
+// incidents and the policies; this module draws them. An incident is read in
+// a side panel, so the timeline stays in sight. Muting a policy is this
+// browser's own state: nothing changes in the provider.
 
 import { api } from "./api.js";
 import { setBadgeCount } from "./badge.js";
@@ -77,9 +78,10 @@ const projects = new Map();
 // what was asked about an incident, by `source|incident`: {loading, report,
 // problem, window}; `window` is the one the report counted over
 const reports = new Map();
-// the rows showing their detail, by `place|source|incident`: an open incident
-// is listed under "Open now" and under its policy, and each opens by itself
-const shown = new Set();
+// the incident the side panel shows: {place, sourceId, policyId, incidentId}.
+// `place` is the list it was opened from, "open" or "policy", which is the
+// list ↑ and ↓ step through
+let reading = null;
 const policiesOpen = new Set(); // `source|policy` rows listing their incidents
 const policiesAll = new Set(); // the ones listing every incident
 const quietOpen = new Set(); // the projects listing the policies that did not fire
@@ -246,13 +248,15 @@ function openIncidents() {
 
 const rowKey = (place, sourceId, incidentId) => `${place}|${sourceId}|${incidentId}`;
 const reportKey = (sourceId, incidentId) => `${sourceId}|${incidentId}`;
+const isReading = (sourceId, incidentId) =>
+  reading?.sourceId === sourceId && reading.incidentId === incidentId;
 
-// One incident as a line that opens into its detail. `place` is where it is
-// listed: "open" (with its project and how long it has been open) or "policy"
-// (under its policy in the timeline: when it opened and closed).
+// One incident as a line that opens the side panel on it. `place` is where it
+// is listed: "open" (with its project and how long it has been open) or
+// "policy" (under its policy in the timeline: when it opened and closed).
 function incidentHtml(place, source, incident) {
   const key = rowKey(place, source.id, incident.id);
-  const open = shown.has(key);
+  const open = isReading(source.id, incident.id);
   const severity = severityOf(incident.severity);
   const opened = new Date(incident.opened_at);
   const subject = subjectWords(incident);
@@ -277,16 +281,16 @@ function incidentHtml(place, source, incident) {
         place === "open" ? `<small>since ${escapeHtml(stamp(opened))}</small>` : ""
       }</span>`;
   return (
-    `<li class="al-item sev-${escapeHtml(incident.severity)}${open ? " is-shown" : ""}${incident.closed_at ? " is-closed" : ""}" data-row="${escapeHtml(key)}">` +
+    `<li class="al-item sev-${escapeHtml(incident.severity)}${open ? " is-current" : ""}${incident.closed_at ? " is-closed" : ""}" data-row="${escapeHtml(key)}">` +
     '<div class="al-item-line">' +
     `<button type="button" class="al-item-main is-${place}" data-act="incident" data-place="${place}" ` +
-    `data-source="${escapeHtml(source.id)}" data-incident="${escapeHtml(incident.id)}" aria-expanded="${open}">` +
+    `data-source="${escapeHtml(source.id)}" data-policy="${escapeHtml(incident.policy_id)}" data-incident="${escapeHtml(incident.id)}" ` +
+    `aria-expanded="${open}" aria-controls="alerts-drawer">` +
     `<span class="al-mark" aria-hidden="true">${severity.mark}</span>${what}${age}</button>` +
     (incident.url
       ? `<a class="al-ext" href="${escapeHtml(incident.url)}" target="_blank" rel="noopener" data-hint="Open the incident in the console" aria-label="Open the incident in the console">↗</a>`
       : "") +
     "</div>" +
-    (open ? detailHtml(source, incident) : "") +
     "</li>"
   );
 }
@@ -494,8 +498,10 @@ function setupHtml(policy, fired) {
   ]);
 }
 
-function detailHtml(source, listed) {
-  const entry = reports.get(reportKey(source.id, listed.id));
+// What the side panel says about an incident, top to bottom: the facts, what
+// to do with it, what its policy says, how the policy is set.
+function detailHtml(source, incidentId) {
+  const entry = reports.get(reportKey(source.id, incidentId));
   if (!entry || (entry.loading && !entry.report)) {
     return '<div class="al-detail"><div class="skeleton sh-skel-line"></div><div class="skeleton sh-skel-line"></div></div>';
   }
@@ -563,10 +569,113 @@ function detailHtml(source, listed) {
     "</div>";
   return (
     `<div class="al-detail${entry.loading ? " is-loading" : ""}">` +
-    `<div class="al-detail-side">${facts}${setup}${actions}</div>` +
-    `<div class="al-detail-guide"><h4>What the policy says</h4>${said}</div>` +
+    `${facts}${actions}<h4>What the policy says</h4>${said}${setup}` +
     "</div>"
   );
+}
+
+// ----- the side panel -------------------------------------------------------------
+
+// The incident as the lists have it: from its project's reading, or from the
+// badge's while that one is on its way.
+function listedIncident(sourceId, incidentId) {
+  const overview = project(sourceId).overview;
+  return (
+    (overview ? incidentsOf(overview) : []).find((incident) => incident.id === incidentId) ||
+    openOf(sourceId).find((incident) => incident.id === incidentId) ||
+    reports.get(reportKey(sourceId, incidentId))?.report?.incident ||
+    null
+  );
+}
+
+// The list ↑ and ↓ step through: what is open (the muted apart from the
+// others, as they are listed), or the incidents of the policy, newest first.
+function neighbours() {
+  if (!reading) return [];
+  if (reading.place === "open") {
+    const muted = isMuted(reading.sourceId, reading.policyId);
+    return openIncidents()
+      .filter(({ source, incident }) => isMuted(source.id, incident.policy_id) === muted)
+      .map(({ source, incident }) => ({ sourceId: source.id, incident }));
+  }
+  const item = project(reading.sourceId).overview?.activity.find(
+    (found) => found.policy_id === reading.policyId
+  );
+  return (item?.incidents || []).map((incident) => ({ sourceId: reading.sourceId, incident }));
+}
+
+const placeOf = (found) =>
+  found.findIndex(
+    (item) => item.sourceId === reading.sourceId && item.incident.id === reading.incidentId
+  );
+
+function renderDrawer() {
+  const drawer = document.getElementById("alerts-drawer");
+  if (!reading) return;
+  const source = sources.find((item) => item.id === reading.sourceId);
+  if (!source) return closeReading();
+  const incident = listedIncident(reading.sourceId, reading.incidentId);
+  const found = neighbours();
+  const at = placeOf(found);
+  const where =
+    at < 0
+      ? ""
+      : ` · ${at + 1} of ${found.length.toLocaleString(LOCALE)} ${reading.place === "open" ? "open now" : "of this policy"}`;
+  setHtml(
+    document.getElementById("alerts-drawer-head"),
+    `<span class="ctx-what"><b>${escapeHtml(source.name)}</b>${escapeHtml(where)}</span>`
+  );
+  setHtml(
+    document.getElementById("alerts-drawer-title"),
+    escapeHtml(incident?.policy || "Incident")
+  );
+  let meta = "";
+  if (incident) {
+    const severity = severityOf(incident.severity);
+    const opened = new Date(incident.opened_at);
+    const closed = incident.closed_at ? new Date(incident.closed_at) : null;
+    meta =
+      `<span class="sev-${escapeHtml(incident.severity)} al-sev">${severity.mark}${severity.word ? ` ${severity.word}` : ""}</span>` +
+      `<span>${escapeHtml(subjectWords(incident) || "the whole project")}</span>` +
+      (closed
+        ? `<span>${escapeHtml(`${stamp(opened)} → ${sameDay(opened, closed) ? clock(closed) : stamp(closed)} · ${span(lasted(incident))}`)}</span>`
+        : `<span class="sev-${escapeHtml(incident.severity)} al-sev">open for ${escapeHtml(span(lasted(incident)))}</span>`);
+  }
+  setHtml(document.getElementById("alerts-drawer-meta"), meta);
+  setHtml(document.getElementById("alerts-drawer-body"), detailHtml(source, reading.incidentId));
+  if (drawer.hidden) {
+    drawer.hidden = false;
+    requestAnimationFrame(() => drawer.classList.add("is-open"));
+  }
+}
+
+function openReading(place, sourceId, policyId, incidentId) {
+  const moved = !isReading(sourceId, incidentId);
+  reading = { place, sourceId, policyId, incidentId };
+  if (moved) document.getElementById("alerts-drawer-body").scrollTop = 0;
+  if (isRead(sourceId, incidentId)) renderAll();
+  else loadReport(sourceId, incidentId);
+  // the line it was opened from, or the one it stepped to, stays in sight
+  document
+    .querySelector(`[data-row="${CSS.escape(rowKey(place, sourceId, incidentId))}"]`)
+    ?.scrollIntoView({ block: "nearest" });
+}
+
+function closeReading() {
+  const drawer = document.getElementById("alerts-drawer");
+  if (!reading && drawer.hidden) return;
+  reading = null;
+  drawer.classList.remove("is-open");
+  drawer.hidden = true;
+  renderAll();
+}
+
+function stepReading(delta) {
+  const found = neighbours();
+  const next = found[placeOf(found) + delta];
+  // a reading that left its list has no neighbours: placeOf is -1, and +1 would be the first
+  if (!next || placeOf(found) < 0) return;
+  openReading(reading.place, next.sourceId, next.incident.policy_id, next.incident.id);
 }
 
 async function loadReport(sourceId, incidentId, quiet = false) {
@@ -698,7 +807,7 @@ function barHtml(source, incident, span) {
       : `${stamp(new Date(opened))} → ${sameDay(new Date(opened), new Date(closed)) ? clock(new Date(closed)) : stamp(new Date(closed))} · ${lastedWords(incident)}`;
   const named = subjectWords(incident) || incident.policy;
   return (
-    `<i class="al-bar sev-${escapeHtml(incident.severity)}${closed === null ? " is-open" : ""}${muted ? " is-muted" : ""}" ` +
+    `<i class="al-bar sev-${escapeHtml(incident.severity)}${closed === null ? " is-open" : ""}${muted ? " is-muted" : ""}${isReading(source.id, incident.id) ? " is-current" : ""}" ` +
     `style="${place}" data-act="bar" data-source="${escapeHtml(source.id)}" data-incident="${escapeHtml(incident.id)}" ` +
     `data-policy="${escapeHtml(incident.policy_id)}" data-hint="${escapeHtml(named)}" data-hint-sub="${escapeHtml(when)}"></i>`
   );
@@ -1089,6 +1198,7 @@ function renderAll() {
   renderSub();
   renderOpen();
   renderTimeline();
+  renderDrawer();
 }
 
 // ----- badge and notifications --------------------------------------------------------
@@ -1209,10 +1319,7 @@ async function refresh() {
   );
   if (round !== rounds) return;
   // what is shown about an incident may have moved on: it closed, it fired again
-  for (const key of shown) {
-    const [, sourceId, incidentId] = key.split("|");
-    loadReport(sourceId, incidentId, true);
-  }
+  if (reading) loadReport(reading.sourceId, reading.incidentId, true);
 }
 
 function round() {
@@ -1244,40 +1351,21 @@ function isRead(sourceId, incidentId) {
   return Boolean(entry?.report) && entry.window === windowKey;
 }
 
-function toggleIncident(place, sourceId, incidentId) {
-  const key = rowKey(place, sourceId, incidentId);
-  if (shown.has(key)) {
-    shown.delete(key);
-    renderAll();
-    return;
-  }
-  shown.add(key);
-  if (isRead(sourceId, incidentId)) renderAll();
-  else loadReport(sourceId, incidentId);
+// A line opens the panel on its incident; the line being read closes it.
+function toggleIncident(place, sourceId, policyId, incidentId) {
+  if (isReading(sourceId, incidentId) && reading.place === place) closeReading();
+  else openReading(place, sourceId, policyId, incidentId);
 }
 
 function unfold(sourceId) {
   store(FOLDED_KEY, { ...stored(FOLDED_KEY, {}), [sourceId]: false });
 }
 
-// From a bar to its incident's line: under "Open now" when it is listed
-// there, else under its policy in the timeline.
+// From a bar to its incident, in the panel: the bar says which one is being
+// read, and ↑ ↓ step through the other incidents of its policy.
 function showIncident(sourceId, policyId, incidentId) {
-  const listedOpen = openIncidents().some(
-    ({ source, incident }) =>
-      source.id === sourceId && incident.id === incidentId && !isMuted(sourceId, policyId)
-  );
-  const place = listedOpen ? "open" : "policy";
-  if (place === "policy") {
-    unfold(sourceId);
-    policiesOpen.add(mutedKey(sourceId, policyId));
-    policiesAll.add(mutedKey(sourceId, policyId)); // it may be past the ones listed
-  }
-  const key = rowKey(place, sourceId, incidentId);
-  shown.add(key);
-  if (isRead(sourceId, incidentId)) renderAll();
-  else loadReport(sourceId, incidentId);
-  flash(`[data-row="${CSS.escape(key)}"]`);
+  if (isReading(sourceId, incidentId)) closeReading();
+  else openReading("policy", sourceId, policyId, incidentId);
 }
 
 function showPolicy(sourceId, policyId) {
@@ -1291,7 +1379,7 @@ function onClick(event) {
   const target = event.target.closest("[data-act]");
   if (!target) return;
   const { act, source: sourceId, policy: policyId, incident: incidentId } = target.dataset;
-  if (act === "incident") toggleIncident(target.dataset.place, sourceId, incidentId);
+  if (act === "incident") toggleIncident(target.dataset.place, sourceId, policyId, incidentId);
   else if (act === "bar") showIncident(sourceId, policyId, incidentId);
   else if (act === "dense") {
     if (incidentId) showIncident(sourceId, policyId, incidentId);
@@ -1358,12 +1446,12 @@ function chooseWindow(key) {
     state.overview = null;
     state.problem = "";
   }
-  // How often a policy fired is counted over the window. The details on screen
-  // stay, dimmed, until refresh() reads them again; the others are asked again
-  // when opened.
-  const onScreen = new Set([...shown].map((key) => key.slice(key.indexOf("|") + 1)));
+  // How often a policy fired is counted over the window. The incident in the
+  // panel stays, dimmed, until refresh() reads it again; the others are asked
+  // again when opened.
+  const onScreen = reading ? reportKey(reading.sourceId, reading.incidentId) : "";
   for (const [reportId, entry] of reports) {
-    if (onScreen.has(reportId) && entry.report) reports.set(reportId, { ...entry, loading: true });
+    if (reportId === onScreen && entry.report) reports.set(reportId, { ...entry, loading: true });
     else reports.delete(reportId);
   }
   poller?.ran();
@@ -1410,6 +1498,20 @@ export async function initAlerts() {
   setupTooltips(view);
   view.addEventListener("click", onClick);
   view.addEventListener("animationend", (event) => event.target.classList.remove("is-flash"));
+  const drawer = document.getElementById("alerts-drawer");
+  setupTooltips(drawer);
+  drawer.addEventListener("click", onClick);
+  document.getElementById("alerts-drawer-close").addEventListener("click", closeReading);
+  document.addEventListener("keydown", (event) => {
+    if (!reading || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (document.querySelector(".modal-backdrop:not([hidden])")) return;
+    if (event.target.closest?.("input, textarea, select, [contenteditable]")) return;
+    if (event.key === "Escape") closeReading();
+    else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      stepReading(event.key === "ArrowDown" ? 1 : -1);
+    }
+  });
   const timeline = document.getElementById("alerts-timeline");
   timeline.addEventListener("pointermove", (event) => {
     // over the rows that have a lane: among the lines of a policy it would name nothing
@@ -1421,6 +1523,8 @@ export async function initAlerts() {
     pointer = null;
     placeCursor();
   });
+  // the side panel pushes the page aside: the lanes move under the pointer
+  new ResizeObserver(placeCursor).observe(timeline);
   document.getElementById("alerts-window").addEventListener("click", (event) => {
     const button = event.target.closest("[data-window]");
     if (button) chooseWindow(button.dataset.window);
@@ -1438,6 +1542,7 @@ export async function initAlerts() {
 
   document.addEventListener("view:change", (event) => {
     visible = event.detail === "alerts";
+    if (!visible) closeReading();
     if (visible && sources.length && Date.now() - lastRefresh > STALE_MS) refresh();
   });
   // a project added, renamed, removed or turned off for the alerts
