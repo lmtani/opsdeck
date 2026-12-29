@@ -1008,6 +1008,40 @@ function renderTimeline() {
       sources.map((source) => projectHtml(source, span, dense.get(source.id), top)).join("") +
       "</div>"
   );
+  placeCursor();
+}
+
+// ----- the time under the pointer -------------------------------------------------------
+
+/* The lanes share one clock, so one hairline says what time the pointer is
+   at in all of them: whether two incidents of different projects happened
+   together is read off it. It is an element of its own, put back on the board
+   after each drawing, since a drawing replaces the board. */
+const cursor = document.createElement("div");
+cursor.className = "al-cursor";
+cursor.setAttribute("aria-hidden", "true");
+cursor.append(document.createElement("span"));
+let pointer = null; // where the pointer is over a lane's row, in the viewport
+
+function placeCursor() {
+  const board = document.querySelector("#alerts-timeline .al-board");
+  const lane = board?.querySelector(".al-proj-row .al-lane")?.getBoundingClientRect();
+  const box = board?.getBoundingClientRect();
+  const inside =
+    pointer &&
+    lane &&
+    lane.width > 0 &&
+    pointer.x >= lane.left &&
+    pointer.x <= lane.right &&
+    pointer.y >= box.top &&
+    pointer.y <= box.bottom;
+  if (!inside) return cursor.remove();
+  const span = frame();
+  const ratio = (pointer.x - lane.left) / lane.width;
+  cursor.style.left = `${pointer.x - box.left - board.clientLeft}px`;
+  cursor.classList.toggle("is-left", ratio > 0.86);
+  cursor.firstChild.textContent = stamp(new Date(span.start + ratio * (span.end - span.start)));
+  if (cursor.parentElement !== board) board.append(cursor);
 }
 
 // ----- the whole view ---------------------------------------------------------------
@@ -1376,6 +1410,17 @@ export async function initAlerts() {
   setupTooltips(view);
   view.addEventListener("click", onClick);
   view.addEventListener("animationend", (event) => event.target.classList.remove("is-flash"));
+  const timeline = document.getElementById("alerts-timeline");
+  timeline.addEventListener("pointermove", (event) => {
+    // over the rows that have a lane: among the lines of a policy it would name nothing
+    const onRow = event.pointerType !== "touch" && event.target.closest?.(".al-row");
+    pointer = onRow ? { x: event.clientX, y: event.clientY } : null;
+    placeCursor();
+  });
+  timeline.addEventListener("pointerleave", () => {
+    pointer = null;
+    placeCursor();
+  });
   document.getElementById("alerts-window").addEventListener("click", (event) => {
     const button = event.target.closest("[data-window]");
     if (button) chooseWindow(button.dataset.window);

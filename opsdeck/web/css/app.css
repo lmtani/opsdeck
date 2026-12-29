@@ -3337,7 +3337,11 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .al-muted-box li > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .al-muted-box li .sh-more { padding: 0; text-align: right; }
 .al-muted-box > .sh-more { padding-top: 8px; }
-.al-board { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); }
+.al-board { position: relative; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); }
+/* the time under the pointer, across every lane */
+.al-cursor { position: absolute; top: 0; bottom: 0; z-index: 2; width: 1px; background: color-mix(in srgb, var(--accent) 60%, transparent); pointer-events: none; }
+.al-cursor span { position: absolute; top: 5px; left: 5px; padding: 1px 6px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--bg-elev); color: var(--accent); font: 10.5px/15px var(--font-mono); white-space: nowrap; }
+.al-cursor.is-left span { right: 5px; left: auto; }
 .al-row { display: grid; grid-template-columns: var(--al-name) minmax(0, 1fr) var(--al-sum); gap: 14px; align-items: center; padding: 0 16px; }
 .al-axis { height: 28px; border-bottom: 1px solid var(--border); }
 .al-axis-lane { position: relative; height: 100%; font: 10.5px var(--font-mono); color: var(--text-dim); }
