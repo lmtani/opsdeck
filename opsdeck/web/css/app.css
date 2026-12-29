@@ -3269,7 +3269,8 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .al-item.is-flash { animation: entry-flash 1.6s var(--ease); }
 .al-item-line { display: flex; align-items: stretch; }
 .al-item-main { flex: 1; display: grid; grid-template-columns: 14px minmax(0, 1fr) minmax(0, 190px) 150px; gap: 14px; align-items: center; min-width: 0; padding: 10px 14px; border: 0; border-radius: var(--radius-sm) 0 0 var(--radius-sm); background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: background var(--speed) ease; }
-.al-item-main:hover { background: color-mix(in srgb, var(--k) 9%, transparent); }
+.al-item-main:hover, .al-item.is-lit .al-item-main { background: color-mix(in srgb, var(--k) 9%, transparent); }
+.al-list.is-compact .al-item.is-lit { border-color: var(--border-strong); border-left-color: var(--k); }
 .al-item-main:focus-visible, .al-ext:focus-visible, .al-name:focus-visible, .al-jump:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .al-what { display: grid; gap: 2px; min-width: 0; }
 .al-what b, .al-subject, .al-project { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -3361,7 +3362,7 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .al-lane::before { content: ""; position: absolute; top: 50%; right: 0; left: 0; height: 1px; background: var(--border); }
 .al-proj-row .al-lane { height: 28px; }
 .al-bar { position: absolute; top: 4px; bottom: 4px; min-width: 3px; border-radius: 2px; background: var(--k); opacity: 0.8; cursor: pointer; }
-.al-bar:hover { z-index: 1; opacity: 1; outline: 1px solid var(--text); }
+.al-bar:hover, .al-bar.is-lit { z-index: 1; opacity: 1; outline: 1px solid var(--text); }
 /* the incident the side panel shows */
 .al-bar.is-current { z-index: 1; opacity: 1; outline: 2px solid var(--accent); outline-offset: 1px; }
 .al-bar.is-open { border-radius: 2px 0 0 2px; opacity: 1; }

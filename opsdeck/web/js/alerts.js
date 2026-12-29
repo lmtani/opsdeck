@@ -281,7 +281,8 @@ function incidentHtml(place, source, incident) {
         place === "open" ? `<small>since ${escapeHtml(stamp(opened))}</small>` : ""
       }</span>`;
   return (
-    `<li class="al-item sev-${escapeHtml(incident.severity)}${open ? " is-current" : ""}${incident.closed_at ? " is-closed" : ""}" data-row="${escapeHtml(key)}">` +
+    `<li class="al-item sev-${escapeHtml(incident.severity)}${open ? " is-current" : ""}${incident.closed_at ? " is-closed" : ""}" data-row="${escapeHtml(key)}" ` +
+    `data-source="${escapeHtml(source.id)}" data-incident="${escapeHtml(incident.id)}">` +
     '<div class="al-item-line">' +
     `<button type="button" class="al-item-main is-${place}" data-act="incident" data-place="${place}" ` +
     `data-source="${escapeHtml(source.id)}" data-policy="${escapeHtml(incident.policy_id)}" data-incident="${escapeHtml(incident.id)}" ` +
@@ -1153,6 +1154,22 @@ function placeCursor() {
   if (cursor.parentElement !== board) board.append(cursor);
 }
 
+// An incident shows in up to three places: its line under "Open now", its
+// line under its policy and its bar. Pointing at one lights the others, so a
+// line can be found on the clock and a bar among the lines.
+function lightIncident(event) {
+  const view = document.getElementById("view-alerts");
+  for (const node of view.querySelectorAll(".is-lit")) node.classList.remove("is-lit");
+  const from = event.type === "pointerover" ? event.target.closest?.("[data-incident]") : null;
+  if (!from) return;
+  const { source, incident } = from.dataset;
+  for (const node of view.querySelectorAll(
+    `.al-bar[data-incident="${CSS.escape(incident)}"], .al-item[data-incident="${CSS.escape(incident)}"]`
+  )) {
+    if (node.dataset.source === source) node.classList.add("is-lit");
+  }
+}
+
 // ----- the whole view ---------------------------------------------------------------
 
 function renderSub() {
@@ -1498,6 +1515,8 @@ export async function initAlerts() {
   setupTooltips(view);
   view.addEventListener("click", onClick);
   view.addEventListener("animationend", (event) => event.target.classList.remove("is-flash"));
+  view.addEventListener("pointerover", lightIncident);
+  view.addEventListener("pointerleave", lightIncident);
   const drawer = document.getElementById("alerts-drawer");
   setupTooltips(drawer);
   drawer.addEventListener("click", onClick);
