@@ -3362,6 +3362,8 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .al-lane::before { content: ""; position: absolute; top: 50%; right: 0; left: 0; height: 1px; background: var(--border); }
 .al-proj-row .al-lane { height: 28px; }
 .al-bar { position: absolute; top: 4px; bottom: 4px; min-width: 3px; border-radius: 2px; background: var(--k); opacity: 0.8; cursor: pointer; }
+/* most bars are a few pixels wide: the pointer catches them over the lane's whole height and a little to each side */
+.al-bar::before { content: ""; position: absolute; inset: -4px -3px; }
 .al-bar:hover, .al-bar.is-lit { z-index: 1; opacity: 1; outline: 1px solid var(--text); }
 /* the incident the side panel shows */
 .al-bar.is-current { z-index: 1; opacity: 1; outline: 2px solid var(--accent); outline-offset: 1px; }
