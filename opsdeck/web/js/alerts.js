@@ -25,6 +25,7 @@ const LISTED = 8; // incidents of a policy listed before "show all"
 const BUCKETS = 96; // stretches a project's own lane is cut into
 const DENSE_FLOOR = 4; // incidents at once a full-height column stands for, at least
 const NAMED = 3; // policies a stretch names in its tooltip
+const MINUTE = 60_000;
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
@@ -73,6 +74,9 @@ let rounds = 0;
 let lastRefresh = 0;
 let standing = [];
 let mutedShown = false;
+// the stretch of the window the reader zoomed into, {start, end} in ms; null
+// is the whole window
+let zoom = null;
 let mutedListed = false; // the list of muted policies, above the board
 // per source id: {overview, problem, loading}. The overview is of the window on
 // screen (chooseWindow drops the others); a problem beside it means it is the
@@ -759,8 +763,10 @@ function renderOpen() {
 
 // ----- the timeline ---------------------------------------------------------------
 
-// The window on screen: it ends when the projects were last read.
+// The stretch of time on screen: the one zoomed into, else the whole window,
+// which ends when the projects were last read.
 function frame() {
+  if (zoom) return { ...zoom };
   const end = lastRefresh || Date.now();
   return { start: end - currentWindow().ms, end };
 }
@@ -771,6 +777,7 @@ const pct = (at, { start, end }) =>
 // Where the lanes are ruled and what the rulers are called: every 3 hours of
 // a day, every midnight of a week, every fifth midnight of a month.
 function ticks(span) {
+  if (zoom) return zoomTicks(span);
   const found = [];
   const at = new Date(span.start);
   if (windowKey === "24h") {
@@ -795,10 +802,38 @@ function ticks(span) {
   return found;
 }
 
+// The rulers of a stretch of any length: the widest step that leaves at most
+// ten of them, counted from local midnight, a midnight named by its day.
+const STEPS = [MINUTE, 5 * MINUTE, 15 * MINUTE, 30 * MINUTE, HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR];
+const RULERS = 10;
+
+function zoomTicks(span) {
+  const length = span.end - span.start;
+  const found = [];
+  const at = new Date(span.start);
+  const step = STEPS.find((item) => length / item <= RULERS);
+  if (!step) {
+    const days = Math.ceil(length / DAY / RULERS);
+    at.setHours(24, 0, 0, 0);
+    for (; at.getTime() < span.end; at.setDate(at.getDate() + days)) {
+      found.push({ at: at.getTime(), label: day(at) });
+    }
+    return found;
+  }
+  at.setHours(0, 0, 0, 0);
+  let next = at.getTime() + Math.ceil((span.start - at.getTime()) / step) * step;
+  for (; next < span.end; next += step) {
+    const mark = new Date(next);
+    const midnight = mark.getHours() === 0 && mark.getMinutes() === 0;
+    found.push({ at: next, label: midnight ? day(mark) : clock(mark) });
+  }
+  return found;
+}
+
 function barHtml(source, incident, span) {
   const opened = Date.parse(incident.opened_at);
   const closed = incident.closed_at ? Date.parse(incident.closed_at) : null;
-  if (closed !== null && closed < span.start) return "";
+  if ((closed !== null && closed < span.start) || opened >= span.end) return "";
   const left = pct(opened, span);
   const muted = isMuted(source.id, incident.policy_id);
   const place =
@@ -818,6 +853,8 @@ function barHtml(source, incident, span) {
 }
 
 const lastedWords = (incident) => span(lasted(incident));
+// span() under another name where a frame is called `span`
+const spanWords = (ms) => span(ms);
 
 /* A project's own lane sums its policies up. Drawn bar by bar, a month of a
    noisy policy is one solid band, so the lane is cut into BUCKETS stretches
@@ -879,7 +916,8 @@ function densityHtml(source, buckets, span, top) {
       severityOf(incident.severity).rank < severityOf(found).rank ? incident.severity : found,
     "none"
   );
-  const live = open.length ? `<i class="al-live sev-${escapeHtml(worst)}"></i>` : "";
+  // the lane's right edge is now only while the whole window is on screen
+  const live = open.length && !zoom ? `<i class="al-live sev-${escapeHtml(worst)}"></i>` : "";
   return columns.join("") + live;
 }
 
@@ -1109,21 +1147,31 @@ function renderTimeline() {
   setHtml(
     node,
     '<div class="al-title-row">' +
-      `<h2 class="sh-signals-title">Timeline<span>${escapeHtml(currentWindow().words)}, every project on one clock</span></h2>` +
+      `<h2 class="sh-signals-title">Timeline<span>${escapeHtml(
+        zoom
+          ? `${stamp(new Date(span.start))} → ${stamp(new Date(span.end))}, ${spanWords(span.end - span.start)} of ${currentWindow().words}`
+          : `${currentWindow().words}, every project on one clock`
+      )}</span></h2>` +
+      '<span class="al-title-acts">' +
+      (zoom
+        ? '<button type="button" class="sh-more" data-act="unzoom" data-hint="Show the whole window again" data-hint-sub="Esc or a double-click on the axis does the same.">⤢ Whole window</button>'
+        : "") +
       (muted.length
         ? `<button type="button" class="sh-more" data-act="muted-list" aria-expanded="${listed}" data-hint="Policies muted in this browser" data-hint-sub="Also the ones that did not fire in this window.">` +
           `${listed ? "▾" : "▸"} ${escapeHtml(plural(muted.length, "muted policy", "muted policies"))}</button>`
         : "") +
-      "</div>" +
+      "</span></div>" +
       (listed ? mutedListHtml(muted) : "") +
       `<div class="al-board" style="--al-ticks:${ruled || "none"}">` +
       '<div class="al-row al-axis"><span class="al-axis-name">' +
+      `<span class="al-axis-hint" aria-hidden="true">${zoom ? "double-click for the whole window" : "drag over the dates to zoom"} →</span>` +
       '<button type="button" class="al-divider" aria-label="Width of the names" data-hint="Drag to give the names more or less room" data-hint-sub="Double-click to set it back; ← and → move it too."></button></span>' +
-      `<div class="al-axis-lane" aria-hidden="true">${labels}<span class="al-now">now</span></div><span></span></div>` +
+      `<div class="al-axis-lane" aria-hidden="true">${labels}${zoom ? "" : '<span class="al-now">now</span>'}</div><span></span></div>` +
       sources.map((source) => projectHtml(source, span, dense.get(source.id), top)).join("") +
       "</div>"
   );
   placeCursor();
+  placeBrush();
 }
 
 // ----- the time under the pointer -------------------------------------------------------
@@ -1174,6 +1222,79 @@ function lightIncident(event) {
   )) {
     if (node.dataset.source === source) node.classList.add("is-lit");
   }
+}
+
+// ----- zooming into a stretch -----------------------------------------------------------
+
+/* A window is the least that can be read from the backend, and a month of a
+   policy that keeps firing is a row of 3 px bars. Dragging over the axis
+   picks a stretch of the window, and every lane is drawn again over it: the
+   incidents are all there already, so it costs no read. The counts beside
+   the lanes stay the window's. */
+const ZOOM_MIN = 5 * MINUTE;
+const BRUSH_MIN = 6; // px: less than this was a click
+const brush = document.createElement("div");
+brush.className = "al-brush";
+brush.setAttribute("aria-hidden", "true");
+brush.append(document.createElement("span"));
+let brushing = null; // {from, to} in the viewport, while the axis is dragged
+
+const axisBox = () =>
+  document.querySelector("#alerts-timeline .al-axis-lane")?.getBoundingClientRect();
+
+function placeBrush() {
+  const board = document.querySelector("#alerts-timeline .al-board");
+  const lane = axisBox();
+  if (!brushing || !board || !lane?.width) return brush.remove();
+  const box = board.getBoundingClientRect();
+  const left = Math.max(lane.left, Math.min(brushing.from, brushing.to));
+  const right = Math.min(lane.right, Math.max(brushing.from, brushing.to));
+  const span = frame();
+  brush.style.left = `${left - box.left - board.clientLeft}px`;
+  brush.style.width = `${Math.max(0, right - left)}px`;
+  brush.firstChild.textContent = spanWords(((right - left) / lane.width) * (span.end - span.start));
+  if (brush.parentElement !== board) board.append(brush);
+}
+
+function dragZoom(event) {
+  if (!event.target.closest?.(".al-axis-lane") || event.button !== 0) return;
+  event.preventDefault();
+  brushing = { from: event.clientX, to: event.clientX };
+  const move = (moved) => {
+    brushing.to = moved.clientX;
+    placeBrush();
+  };
+  const up = () => {
+    document.removeEventListener("pointermove", move);
+    document.removeEventListener("pointerup", up);
+    const lane = axisBox();
+    const { from, to } = brushing;
+    brushing = null;
+    placeBrush();
+    if (!lane?.width || Math.abs(to - from) < BRUSH_MIN) return;
+    const span = frame();
+    const at = (x) =>
+      span.start +
+      ((Math.min(Math.max(x, lane.left), lane.right) - lane.left) / lane.width) *
+        (span.end - span.start);
+    let start = at(Math.min(from, to));
+    let end = at(Math.max(from, to));
+    if (end - start < ZOOM_MIN) {
+      const middle = (start + end) / 2;
+      start = middle - ZOOM_MIN / 2;
+      end = middle + ZOOM_MIN / 2;
+    }
+    zoom = { start: Math.round(start), end: Math.round(end) };
+    renderAll();
+  };
+  document.addEventListener("pointermove", move);
+  document.addEventListener("pointerup", up);
+}
+
+function unzoom() {
+  if (!zoom) return;
+  zoom = null;
+  renderAll();
 }
 
 // ----- the width of the names ---------------------------------------------------------
@@ -1494,7 +1615,8 @@ function onClick(event) {
   } else if (act === "muted") {
     mutedShown = !mutedShown;
     renderAll();
-  } else if (act === "muted-list") {
+  } else if (act === "unzoom") unzoom();
+  else if (act === "muted-list") {
     mutedListed = !mutedListed;
     renderAll();
   } else if (act === "unmute-all") {
@@ -1517,6 +1639,7 @@ function onClick(event) {
 function chooseWindow(key) {
   if (key === windowKey || !WINDOWS.some((item) => item.key === key)) return;
   windowKey = key;
+  zoom = null; // a stretch of the other window
   store(WINDOW_KEY, key);
   renderWindow();
   // A reading is of its window: one of another is not drawn on this axis, nor
@@ -1584,9 +1707,14 @@ export async function initAlerts() {
   drawer.addEventListener("click", onClick);
   document.getElementById("alerts-drawer-close").addEventListener("click", closeReading);
   document.addEventListener("keydown", (event) => {
-    if (!reading || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     if (document.querySelector(".modal-backdrop:not([hidden])")) return;
     if (event.target.closest?.("input, textarea, select, [contenteditable]")) return;
+    // Esc closes the panel first, then goes back to the whole window
+    if (!reading) {
+      if (event.key === "Escape" && visible) unzoom();
+      return;
+    }
     if (event.key === "Escape") closeReading();
     else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
@@ -1605,10 +1733,12 @@ export async function initAlerts() {
     placeCursor();
   });
   applyNames();
+  timeline.addEventListener("pointerdown", dragZoom);
   timeline.addEventListener("pointerdown", dragNames);
   timeline.addEventListener("keydown", keyNames);
   timeline.addEventListener("dblclick", (event) => {
     if (event.target.closest(".al-divider")) resetNames();
+    else if (event.target.closest(".al-axis-lane")) unzoom();
   });
   // the side panel pushes the page aside: the lanes move under the pointer
   new ResizeObserver(placeCursor).observe(timeline);
