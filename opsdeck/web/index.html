@@ -555,6 +555,20 @@
     <div class="ctx-body" id="shield-drawer-body"></div>
   </aside>
 
+  <aside class="ctx-drawer al-drawer" id="alerts-drawer" aria-label="Incident" hidden>
+    <header class="ctx-head">
+      <div class="ctx-head-what" id="alerts-drawer-head"></div>
+      <div class="ctx-head-actions">
+        <span class="ctx-keys" title="Previous / next incident · close">↑ ↓ · esc</span>
+        <button type="button" class="icon-btn" id="alerts-drawer-close" aria-label="Close" title="Close (Esc)">✕</button>
+      </div>
+    </header>
+    <!-- biome-ignore lint/a11y/useHeadingContent: alerts.js fills it with the policy's name -->
+    <h2 class="ctx-title" id="alerts-drawer-title"></h2>
+    <div class="ctx-meta" id="alerts-drawer-meta"></div>
+    <div class="ctx-body" id="alerts-drawer-body"></div>
+  </aside>
+
   <div class="toasts" id="toasts" aria-live="polite"></div>
 
   <script type="module" src="/js/main.js"></script>

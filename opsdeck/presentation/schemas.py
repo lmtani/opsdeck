@@ -1426,6 +1426,17 @@ class PolicyCountOut(BaseModel):
     silent: int  # enabled, notifying nobody
 
 
+class PolicyBriefOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    name: str
+    severity: Severity
+    enabled: bool
+    silent: bool  # enabled, notifying nobody
+    url: str = ""
+
+
 class AlertsOverviewOut(BaseModel):
     source_id: str
     window: AlertWindow
@@ -1434,6 +1445,7 @@ class AlertsOverviewOut(BaseModel):
     open: list[IncidentOut]  # the most urgent first, however old
     activity: list[PolicyActivityOut]
     policies: PolicyCountOut | None = None  # None: could not be read, see policies_problem
+    roster: list[PolicyBriefOut] = []  # every policy by name, the ones that did not fire too
     policies_problem: str = ""
     capped: bool = False
 
@@ -1447,6 +1459,7 @@ class AlertsOverviewOut(BaseModel):
             open=[IncidentOut.model_validate(item) for item in overview.open],
             activity=[PolicyActivityOut.from_entity(item) for item in overview.activity],
             policies=PolicyCountOut.model_validate(overview.policies) if overview.policies else None,
+            roster=[PolicyBriefOut.model_validate(item) for item in overview.roster],
             policies_problem=overview.policies_problem,
             capped=overview.capped,
         )

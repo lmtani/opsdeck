@@ -5,7 +5,7 @@ A personal devops dashboard that runs on your machine:
 - **GitHub**: activity feeds for an organization or some of its repositories, with contributors, network and work-in-progress views.
 - **Logs**: saved Google Cloud Logging queries, with click-to-refine, trace drill-down and filters watched in the background.
 - **Shield**: what each Google Cloud project exposes to the internet (Cloud Armor, load balancers, Cloud Run, App Engine, Cloud SQL), its traffic against what is usual and, for what stands out, since when, what was asked for, by whom (telling a scanner from the people using a service, and a request the sign-in page answered from one the service did) and what changed just before, the changes to access and defenses, who is being refused, how each service lets requests in (open, IAM, sign-in), which networks reach each database, which Cloud Storage buckets anyone may read and who reads their files, which Cloud Armor policy and sign-in stand on each way in through the load balancers (also drawn as a map of the ways in), which rules of each policy are enforced and which only log (preview), with what those would have denied, what reaches the services around the protection, everything one address did across the projects, and a warning when a door, a route or a database starts letting more in than what you last accepted, or a policy stops enforcing a rule, or a new account reads the files.
-- **Alerts**: the incidents the Cloud Monitoring alert policies of every project opened, in one place: what is open now, what each policy did over the last day, week or month on one clock, and what the policy's author wrote to do about it.
+- **Alerts**: the incidents the Cloud Monitoring alert policies of every project opened, in one place: what is open now, what each policy did over the last day, week or month on one clock, and what the policy's author wrote to do about it. The board is yours to arrange: sections group related projects, rows move by drag and drop, a stretch of the timeline zooms in, and an incident opens beside the timeline instead of over it.
 - **Links**: cards for the consoles, dashboards and tools you open every day.
 
 What each tab does is described in [docs/features.md](docs/features.md).
@@ -30,7 +30,7 @@ The Links tab works right away; the other two need [credentials](#credentials). 
 uv tool upgrade opsdeck
 ```
 
-`stable` is the latest [release](https://github.com/lmtani/opsdeck/releases), and OpsDeck shows a newer one in the top bar (`OPSDECK_UPDATE_CHECK=off` turns that off). The database migrates itself on the next start. To stay on one release, install its tag instead (`…/opsdeck@v0.5.0`); to follow every merged change, install without `@stable`.
+`stable` is the latest [release](https://github.com/lmtani/opsdeck/releases), and OpsDeck shows a newer one in the top bar (`OPSDECK_UPDATE_CHECK=off` turns that off). The database migrates itself on the next start. To stay on one release, install its tag instead (`…/opsdeck@v0.6.0`); to follow every merged change, install without `@stable`.
 
 ### Start at login (optional)
 
@@ -76,7 +76,7 @@ chmod 644 secrets/gcp-adc.json
 docker compose pull && docker compose up -d    # http://127.0.0.1:8765
 ```
 
-Run the same pull and up to update. `OPSDECK_VERSION=0.5.0` in `.env` pins a release, and `docker compose up -d --build` builds the image from the checkout instead.
+Run the same pull and up to update. `OPSDECK_VERSION=0.6.0` in `.env` pins a release, and `docker compose up -d --build` builds the image from the checkout instead.
 
 ## Configuration
 

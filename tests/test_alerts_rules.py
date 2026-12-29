@@ -4,7 +4,7 @@ did over a window."""
 from datetime import timedelta
 
 from opsdeck.domain.alerts import AlertPolicy, Condition, Severity
-from opsdeck.domain.alerts_rules import RESTLESS, activity, by_urgency, open_now, policy_count
+from opsdeck.domain.alerts_rules import RESTLESS, activity, by_urgency, open_now, policy_count, roster
 from tests.fakes import incident_of, ts
 
 START, END = ts("2026-10-24T12:00:00Z"), ts("2026-10-31T12:00:00Z")
@@ -73,6 +73,25 @@ def test_policies_are_counted_by_how_they_are_set_up():
     ]
     count = policy_count(policies)
     assert (count.total, count.disabled, count.silent) == (3, 1, 1)
+
+
+def test_the_roster_names_every_policy_and_says_which_would_tell_nobody():
+    policies = [
+        AlertPolicy("3", "off", enabled=False),  # turned off: its silence is not news
+        AlertPolicy("2", "Silent", severity=Severity.ERROR, url="https://console.example/2"),
+        AlertPolicy("1", "notifies", channels=2),
+    ]
+    listed = roster(policies)
+    assert [(item.name, item.enabled, item.silent) for item in listed] == [
+        ("notifies", True, False),
+        ("off", False, False),
+        ("Silent", True, True),
+    ]
+    assert (listed[2].id, listed[2].severity, listed[2].url) == (
+        "2",
+        Severity.ERROR,
+        "https://console.example/2",
+    )
 
 
 def test_the_condition_that_fired_is_told_only_when_it_cannot_be_another():

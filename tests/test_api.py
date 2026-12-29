@@ -1447,6 +1447,17 @@ def test_alerts_overview_lists_what_is_open_and_what_each_policy_did(world):
     )
     assert [item["id"] for item in errors["incidents"]] == ["i2", "i1"]
     assert body["policies"] == {"total": 2, "disabled": 1, "silent": 1}
+    assert body["roster"] == [
+        {
+            "id": "policies/errors",
+            "name": "errors",
+            "severity": "none",
+            "enabled": True,
+            "silent": True,
+            "url": "",
+        },
+        {"id": "policies/x", "name": "x", "severity": "none", "enabled": False, "silent": False, "url": ""},
+    ]
     assert not body["capped"] and body["policies_problem"] == ""
 
 
