@@ -18,6 +18,9 @@ const FOLDED_KEY = "opsdeck.alerts.folded";
 const MUTED_KEY = "opsdeck.alerts.muted";
 const STALE_MS = 60_000; // the backend keeps a reading this long
 const LISTED = 8; // incidents of a policy listed before "show all"
+const BUCKETS = 96; // stretches a project's own lane is cut into
+const DENSE_FLOOR = 4; // incidents at once a full-height column stands for, at least
+const NAMED = 3; // policies a stretch names in its tooltip
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
@@ -624,7 +627,7 @@ function ticks(span) {
   return found;
 }
 
-function barHtml(source, incident, span, by) {
+function barHtml(source, incident, span) {
   const opened = Date.parse(incident.opened_at);
   const closed = incident.closed_at ? Date.parse(incident.closed_at) : null;
   if (closed !== null && closed < span.start) return "";
@@ -638,7 +641,7 @@ function barHtml(source, incident, span, by) {
     closed === null
       ? `open since ${stamp(new Date(opened))} · ${lastedWords(incident)}`
       : `${stamp(new Date(opened))} → ${sameDay(new Date(opened), new Date(closed)) ? clock(new Date(closed)) : stamp(new Date(closed))} · ${lastedWords(incident)}`;
-  const named = by === "policy" ? subjectWords(incident) || incident.policy : incident.policy;
+  const named = subjectWords(incident) || incident.policy;
   return (
     `<i class="al-bar sev-${escapeHtml(incident.severity)}${closed === null ? " is-open" : ""}${muted ? " is-muted" : ""}" ` +
     `style="${place}" data-act="bar" data-source="${escapeHtml(source.id)}" data-incident="${escapeHtml(incident.id)}" ` +
@@ -647,6 +650,70 @@ function barHtml(source, incident, span, by) {
 }
 
 const lastedWords = (incident) => span(lasted(incident));
+
+/* A project's own lane sums its policies up. Drawn bar by bar, a month of a
+   noisy policy is one solid band, so the lane is cut into BUCKETS stretches
+   and each says how many incidents were open in it: the column's height, on
+   one scale for every project, in the color of the worst of them. Muted
+   policies are left out: they would bury the others. */
+function densityOf(source, span) {
+  const overview = project(source.id).overview;
+  const buckets = Array.from({ length: BUCKETS }, () => null);
+  if (!overview) return buckets;
+  const width = (span.end - span.start) / BUCKETS;
+  for (const incident of incidentsOf(overview)) {
+    if (isMuted(source.id, incident.policy_id)) continue;
+    const opened = Date.parse(incident.opened_at);
+    const closed = incident.closed_at ? Date.parse(incident.closed_at) : span.end;
+    if (closed < span.start || opened >= span.end) continue;
+    const first = Math.max(0, Math.floor((opened - span.start) / width));
+    const last = Math.min(BUCKETS - 1, Math.floor((closed - span.start) / width));
+    for (let index = first; index <= last; index++) {
+      buckets[index] ||= { incidents: [], policies: new Map(), severity: "none" };
+      const bucket = buckets[index];
+      bucket.incidents.push(incident);
+      const policy = bucket.policies.get(incident.policy_id) || { name: incident.policy, count: 0 };
+      policy.count++;
+      bucket.policies.set(incident.policy_id, policy);
+      if (severityOf(incident.severity).rank < severityOf(bucket.severity).rank)
+        bucket.severity = incident.severity;
+    }
+  }
+  return buckets;
+}
+
+function densityHtml(source, buckets, span, top) {
+  const width = (span.end - span.start) / BUCKETS;
+  const columns = buckets.map((bucket, index) => {
+    if (!bucket) return "";
+    const count = bucket.incidents.length;
+    const start = new Date(span.start + index * width);
+    const end = new Date(span.start + (index + 1) * width);
+    const policies = [...bucket.policies.entries()].sort((a, b) => b[1].count - a[1].count);
+    const named = policies
+      .slice(0, NAMED)
+      .map(([, policy]) => (policy.count > 1 ? `${policy.name} ×${policy.count}` : policy.name));
+    if (policies.length > NAMED) named.push(`+${policies.length - NAMED} more`);
+    const when = `${stamp(start)} → ${sameDay(start, end) ? clock(end) : stamp(end)}`;
+    // one incident opens by itself; several lead to the policy with the most
+    const only = count === 1 ? ` data-incident="${escapeHtml(bucket.incidents[0].id)}"` : "";
+    const height = 0.3 + (0.7 * (count - 1)) / (Math.max(top, DENSE_FLOOR) - 1);
+    return (
+      `<i class="al-dense sev-${escapeHtml(bucket.severity)}" data-act="dense" data-source="${escapeHtml(source.id)}" ` +
+      `data-policy="${escapeHtml(policies[0][0])}"${only} ` +
+      `style="left:${((index / BUCKETS) * 100).toFixed(3)}%;width:${(100 / BUCKETS).toFixed(3)}%;--h:${Math.min(1, height).toFixed(3)}" ` +
+      `data-hint="${escapeHtml(`${plural(count, "incident", "incidents")} open`)}" data-hint-sub="${escapeHtml(`${when} · ${named.join(" · ")}`)}"></i>`
+    );
+  });
+  const open = openOf(source.id).filter((incident) => !isMuted(source.id, incident.policy_id));
+  const worst = open.reduce(
+    (found, incident) =>
+      severityOf(incident.severity).rank < severityOf(found).rank ? incident.severity : found,
+    "none"
+  );
+  const live = open.length ? `<i class="al-live sev-${escapeHtml(worst)}"></i>` : "";
+  return columns.join("") + live;
+}
 
 function incidentsOf(overview) {
   return overview.activity.flatMap((item) => item.incidents);
@@ -686,7 +753,7 @@ function policyHtml(source, item, span) {
     `<button type="button" class="al-name" data-act="policy" data-source="${escapeHtml(source.id)}" data-policy="${escapeHtml(item.policy_id)}" aria-expanded="${open}">` +
     `<span class="al-caret" aria-hidden="true"></span><span class="al-mark" aria-hidden="true">${item.open ? severity.mark : "·"}</span>` +
     `<span class="al-name-text" data-tip="${escapeHtml(item.policy)}">${escapeHtml(item.policy)}</span>${chips}</button>` +
-    `<div class="al-lane">${item.incidents.map((incident) => barHtml(source, incident, span, "policy")).join("")}</div>` +
+    `<div class="al-lane">${item.incidents.map((incident) => barHtml(source, incident, span)).join("")}</div>` +
     `<div class="al-sum">${sum}</div>` +
     "</div>" +
     body +
@@ -723,7 +790,7 @@ function folded(source) {
   return !openOf(source.id).some((incident) => !isMuted(source.id, incident.policy_id));
 }
 
-function projectHtml(source, span) {
+function projectHtml(source, span, density, top) {
   const state = project(source.id);
   const { overview } = state;
   const isFolded = folded(source);
@@ -778,11 +845,7 @@ function projectHtml(source, span) {
     `<button type="button" class="al-name" data-act="fold" data-source="${escapeHtml(source.id)}" aria-expanded="${!isFolded}">` +
     `<span class="al-caret" aria-hidden="true"></span><b class="al-name-text" data-tip="${escapeHtml(source.name)}">${escapeHtml(source.name)}</b>` +
     `<span class="al-id" data-tip="${escapeHtml(source.config?.project || "")}">${escapeHtml(source.config?.project || "")}</span></button>` +
-    // a muted policy shows in its own lane only: here it would bury the others
-    `<div class="al-lane is-merged">${incidents
-      .filter((incident) => !isMuted(source.id, incident.policy_id))
-      .map((incident) => barHtml(source, incident, span, "project"))
-      .join("")}</div>` +
+    `<div class="al-lane is-merged">${densityHtml(source, density, span, top)}</div>` +
     `<div class="al-sum">${sum}</div>` +
     "</div>" +
     (isFolded ? "" : `<div class="al-proj-body">${body}</div>`) +
@@ -795,6 +858,13 @@ function renderTimeline() {
   if (!sources.length) return setHtml(node, "");
   const span = frame();
   const marks = ticks(span);
+  const dense = new Map(sources.map((source) => [source.id, densityOf(source, span)]));
+  const top = Math.max(
+    0,
+    ...[...dense.values()].flatMap((buckets) =>
+      buckets.map((bucket) => bucket?.incidents.length || 0)
+    )
+  );
   const ruled = marks
     .map(
       (mark) =>
@@ -813,7 +883,7 @@ function renderTimeline() {
     `<h2 class="sh-signals-title">Timeline<span>${escapeHtml(currentWindow().words)}, every project on one clock</span></h2>` +
       `<div class="al-board" style="--al-ticks:${ruled || "none"}">` +
       `<div class="al-row al-axis" aria-hidden="true"><span></span><div class="al-axis-lane">${labels}<span class="al-now">now</span></div><span></span></div>` +
-      sources.map((source) => projectHtml(source, span)).join("") +
+      sources.map((source) => projectHtml(source, span, dense.get(source.id), top)).join("") +
       "</div>"
   );
 }
@@ -1067,7 +1137,10 @@ function onClick(event) {
   const { act, source: sourceId, policy: policyId, incident: incidentId } = target.dataset;
   if (act === "incident") toggleIncident(target.dataset.place, sourceId, incidentId);
   else if (act === "bar") showIncident(sourceId, policyId, incidentId);
-  else if (act === "jump-policy") showPolicy(sourceId, policyId);
+  else if (act === "dense") {
+    if (incidentId) showIncident(sourceId, policyId, incidentId);
+    else showPolicy(sourceId, policyId);
+  } else if (act === "jump-policy") showPolicy(sourceId, policyId);
   else if (act === "fold") {
     const source = sources.find((item) => item.id === sourceId);
     if (!source) return;

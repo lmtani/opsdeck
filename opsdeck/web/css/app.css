@@ -3348,12 +3348,15 @@ button.sh-node:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .al-lane::before { content: ""; position: absolute; top: 50%; right: 0; left: 0; height: 1px; background: var(--border); }
 .al-proj-row .al-lane { height: 28px; }
 .al-bar { position: absolute; top: 4px; bottom: 4px; min-width: 3px; border-radius: 2px; background: var(--k); opacity: 0.8; cursor: pointer; }
-.al-lane.is-merged .al-bar { opacity: 0.55; }
 .al-bar:hover { z-index: 1; opacity: 1; outline: 1px solid var(--text); }
-.al-bar.is-open, .al-lane.is-merged .al-bar.is-open { border-radius: 2px 0 0 2px; opacity: 1; }
+.al-bar.is-open { border-radius: 2px 0 0 2px; opacity: 1; }
 .al-bar.is-open::after { content: ""; position: absolute; top: -3px; right: 0; bottom: -3px; width: 2px; border-radius: 1px; background: var(--k); animation: al-live 1.6s ease-in-out infinite; }
-.al-bar.is-muted, .al-lane.is-merged .al-bar.is-muted { background: var(--text-dim); opacity: 0.3; }
+.al-bar.is-muted { background: var(--text-dim); opacity: 0.3; }
 .al-bar.is-muted::after { display: none; }
+/* a project's own lane: how many incidents were open in each stretch, the height on one scale for every project */
+.al-dense { position: absolute; top: calc(50% - var(--h) * 50%); height: calc(var(--h) * 100%); background: var(--k); opacity: 0.7; cursor: pointer; }
+.al-dense:hover { z-index: 1; opacity: 1; outline: 1px solid var(--text); }
+.al-live { position: absolute; top: 0; right: 0; bottom: 0; width: 2px; border-radius: 1px; background: var(--k); animation: al-live 1.6s ease-in-out infinite; }
 @keyframes al-live { 50% { opacity: 0.2; } }
 .al-sum { display: flex; gap: 10px; align-items: baseline; justify-content: flex-end; font: 11.5px var(--font-mono); color: var(--text-dim); white-space: nowrap; }
 .al-sum b { font-weight: 600; color: var(--text); }
