@@ -76,6 +76,14 @@ def bands_clause(bands: tuple[SeverityBand, ...]) -> str:
     return clauses[0] if len(clauses) == 1 else f"({' OR '.join(clauses)})"
 
 
+def grouped(expression: str) -> str:
+    """An expression in parentheses, ready to be ANDed with more. One that
+    may hold a comment (`--`, to the end of its line) closes on a line of
+    its own: on the same line the parenthesis, and whatever is ANDed after
+    it, would be part of the comment."""
+    return f"({expression}\n)" if "--" in expression else f"({expression})"
+
+
 def refined_expression(query: LogQuery) -> str:
     """The saved expression, parenthesized, ANDed with each refinement and
     with the severity bands; never the time range, so it can be saved."""
@@ -85,11 +93,11 @@ def refined_expression(query: LogQuery) -> str:
     if not clauses:
         return query.expression
     joined = " AND ".join(clauses)
-    return f"({query.expression}) AND {joined}" if query.expression else joined
+    return f"{grouped(query.expression)} AND {joined}" if query.expression else joined
 
 
 def _and(expression: str, clause: str) -> str:
-    return f"({expression}) AND {clause}" if expression else clause
+    return f"{grouped(expression)} AND {clause}" if expression else clause
 
 
 def _instant(at: datetime) -> str:
@@ -149,6 +157,4 @@ def api_filter(query: LogQuery, now: datetime) -> str:
         return expression
     cutoff = now - freshness_to_timedelta(query.freshness)
     clause = f'timestamp>="{cutoff.strftime("%Y-%m-%dT%H:%M:%S")}Z"'
-    if not expression:
-        return clause
-    return f"({expression}) AND {clause}"
+    return _and(expression, clause)
