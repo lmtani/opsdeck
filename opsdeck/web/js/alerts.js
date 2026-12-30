@@ -1006,20 +1006,43 @@ function scheduleLogs(sourceId, incidentId) {
   }, LOGS_WAIT);
 }
 
-// The stretch in the Logs tab, with the way back to this incident's panel
-// (which leaving the tab closes).
-function openInLogs(sourceId, incidentId) {
+// Whether a reading of the logs stops short of the incident as it is now: it
+// was made while the incident was open, which has closed since.
+const logsBehind = (incident, logs) =>
+  Boolean(incident?.closed_at) && Date.parse(logs.end) < Date.parse(incident.closed_at);
+
+// The logs of the incident in the panel again, when it closed after they were
+// read: the stretch they cover ends before its closing.
+function rereadLogsBehind() {
+  if (!reading) return;
+  const { sourceId, incidentId } = reading;
   const logs = evidence.get(reportKey(sourceId, incidentId))?.logs;
-  const incident = listedIncident(sourceId, incidentId);
-  if (!logs || !incident || !reading) return;
+  if (logs && logsBehind(listedIncident(sourceId, incidentId), logs))
+    loadLogs(sourceId, incidentId);
+}
+
+// The stretch in the Logs tab, with the way back to this incident's panel
+// (which leaving the tab closes). A reading the incident has outlived is made
+// again first, so the stretch handed over reaches its closing.
+async function openInLogs(sourceId, incidentId) {
+  if (!reading) return;
   const { place, policyId } = reading;
+  const kept = () => evidence.get(reportKey(sourceId, incidentId))?.logs;
+  if (kept() && logsBehind(listedIncident(sourceId, incidentId), kept())) {
+    await loadLogs(sourceId, incidentId);
+  }
+  const logs = kept();
+  const incident = listedIncident(sourceId, incidentId);
+  if (!logs || !incident) return;
+  // still open, or closed past a reading that could not be made again: up to now
+  const open = !incident.closed_at || logsBehind(incident, logs);
   const opened = openIncidentLogs({
     sourceId: logs.logs_source_id,
     title: `Incident · ${incident.policy}`,
     expression: logs.expression,
     bands: logs.bands,
     since: logs.start,
-    until: incident.closed_at ? logs.end : null, // still open: up to now
+    until: open ? null : logs.end,
     back: () => {
       document.querySelector('.tab[data-view="alerts"]')?.click();
       openReading(place, sourceId, policyId, incidentId);
@@ -2304,6 +2327,7 @@ async function refresh() {
   if (round !== rounds) return;
   // what is shown about an incident may have moved on: it closed, it fired again
   if (reading) loadReport(reading.sourceId, reading.incidentId, true);
+  rereadLogsBehind();
 }
 
 function round() {

@@ -512,6 +512,15 @@ def test_a_log_match_policy_names_its_entries_itself_narrowed_to_the_thing_it_fi
     )
     bare = incident_of("b", "2026-10-31T11:00:00Z")
     assert evidence_of(matching, bare) == ('severity>=ERROR\n"boom"', LogsRelation.MATCHED, ())
+    # a filter ending in a comment closes on its own line, or the clause would be part of it
+    commented = AlertPolicy(
+        "p",
+        "errors",
+        conditions=(Condition("boom", rule="severity>=ERROR -- pages us", kind=ConditionKind.LOG),),
+    )
+    assert evidence_of(commented, incident)[0] == f"(severity>=ERROR -- pages us\n) AND {RUN_CLAUSE}"
+    counted = evidence_of(None, incident, 'textPayload:"boom" -- counted')
+    assert counted[0] == f'(textPayload:"boom" -- counted\n) AND {RUN_CLAUSE}'
     # two conditions the incident does not tell apart: by its resource
     both = replace(
         matching, conditions=(*matching.conditions, Condition("other", rule="x", kind=ConditionKind.LOG))
@@ -535,6 +544,15 @@ def test_the_logs_are_in_the_project_the_resource_lives_in():
     assert log_project("proj-x", hosted) == "proj-other"
     odd = incident_of("c", "2026-10-31T11:00:00Z", labels={"project_id": "Not A Project"})
     assert log_project("proj-x", odd) == "proj-x"
+    # a source saved by its project number cannot be compared with the label, always an ID
+    assert log_project("123456789012", hosted) == "123456789012"
+
+
+def test_a_source_saved_by_its_project_number_reads_the_logs_as_its_own():
+    numbered = gcp_source("123456789012", id_="s9")
+    incident = incident_of("a", "2026-10-31T11:00:00Z", **RUN)  # its label names the project by ID
+    found = provider().evidence(numbered, None, incident)
+    assert found.source == numbered and found.expression == RUN_CLAUSE
 
 
 def metrics(handler):

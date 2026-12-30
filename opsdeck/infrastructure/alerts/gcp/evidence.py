@@ -13,7 +13,7 @@ counts.
 
 from opsdeck.domain.alerts import AlertPolicy, ConditionKind, Incident, LogsRelation
 from opsdeck.domain.logs import Refinement, SeverityBand
-from opsdeck.infrastructure.logs.gcp.expression import PROJECT_REFERENCE, refinement_clause
+from opsdeck.infrastructure.logs.gcp.expression import PROJECT_REFERENCE, grouped, refinement_clause
 
 USER_METRIC = "logging.googleapis.com/user/"
 # What a thing logged is read from a warning up: the rest is its routine.
@@ -32,9 +32,14 @@ UNLOGGED = frozenset({"uptime_url", "global", "metric", "generic_node", "generic
 
 def log_project(project: str, incident: Incident) -> str:
     """The project whose logs tell about the incident: the one its resource
-    lives in, which a project hosting a metrics scope is not always."""
+    lives in, which a project hosting a metrics scope is not always. The
+    label is always a project ID, so a source saved by its project number
+    cannot be compared with it: its resources are taken to be its own, which
+    they are unless it hosts a metrics scope."""
     named = incident.labels.get(PLACE, "")
-    return named if PROJECT_REFERENCE.match(named) else project
+    if project.isdigit() or not PROJECT_REFERENCE.match(named):
+        return project
+    return named
 
 
 def counted_metric(incident: Incident) -> str:
@@ -61,7 +66,7 @@ def resource_clause(incident: Incident) -> str:
 
 
 def _narrowed(rule: str, clause: str) -> str:
-    return f"({rule}) AND {clause}" if clause else rule
+    return f"{grouped(rule)} AND {clause}" if clause else rule
 
 
 def evidence_of(
