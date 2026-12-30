@@ -18,7 +18,15 @@ from opsdeck.application.sharing import SharingService
 from opsdeck.application.shield import ShieldService
 from opsdeck.application.sources import SourceService
 from opsdeck.application.updates import UpdateService
-from opsdeck.domain.alerts import AlertPolicy, Combiner, Condition, ConditionKind, Severity
+from opsdeck.domain.alerts import (
+    AlertPolicy,
+    Combiner,
+    Condition,
+    ConditionKind,
+    LogEvidence,
+    LogsRelation,
+    Severity,
+)
 from opsdeck.domain.common import utc_now
 from opsdeck.domain.deploys import Deploy, DeployKind, DeployPlatform, DeployTarget
 from opsdeck.domain.errors import AlertsError, GithubError, LogProviderError, ShieldError
@@ -137,7 +145,12 @@ def world(tmp_path):
             InMemoryBaselineRepository(),
             clock=lambda: fakes.now,
         ),
-        alerts=AlertService({SourceKind.GCP: fakes.alerts}, fakes.sources, clock=lambda: fakes.now),
+        alerts=AlertService(
+            {SourceKind.GCP: fakes.alerts},
+            fakes.sources,
+            clock=lambda: fakes.now,
+            log_providers={SourceKind.GCP: fakes.logs},
+        ),
     )
     web = tmp_path / "web"
     web.mkdir()
@@ -1535,6 +1548,65 @@ def test_an_incident_comes_with_its_policy_and_the_guide_filled_for_it(world):
         "url": "https://console.example/policy",
     }
     assert world.client.get(f"/api/alerts/sources/{source}/incidents/nope").status_code == 404
+
+
+def test_an_incident_comes_with_what_the_logs_say_around_it(world):
+    source = add_source(world)["id"]
+    world.alerts.found = [incident_of("0.a", "2026-10-31T11:00:00Z", subject="orders")]
+    url = f"/api/alerts/sources/{source}/incidents/0.a/logs"
+    nothing = world.client.get(url).json()
+    assert (nothing["relation"], nothing["entries"], nothing["logs_source_id"]) == (None, [], "")
+
+    world.alerts.evidence_for = lambda source, policy, incident: LogEvidence(
+        source, "about orders", LogsRelation.LOGGED, (SeverityBand.ERROR, SeverityBand.WARNING)
+    )
+    world.logs.entries = [LogEntry("2026-10-31T11:01:00Z", "ERROR", "boom", "svc", {"name": "api"}, {"a": 1})]
+    body = world.client.get(url, params={"window": "24h"}).json()
+    assert body == {
+        "start": "2026-10-31T10:55:00Z",
+        "end": "2026-10-31T12:00:00Z",
+        "relation": "logged",
+        "expression": "about orders",
+        "bands": ["error", "warning"],
+        "shown": "about orders",
+        "entries": [
+            {
+                "timestamp": "2026-10-31T11:01:00Z",
+                "severity": "ERROR",
+                "summary": "boom",
+                "resource_type": "svc",
+                "resource_labels": {"name": "api"},
+                "payload": {"a": 1},
+                "log_name": "",
+                "insert_id": "",
+                "trace": "",
+                "span_id": "",
+                "operation_id": "",
+                "fields": {},
+            }
+        ],
+        "capped": False,
+        "console_url": "https://console.example/p",
+        "logs_source_id": source,
+        "place": {},
+        "problem": "",
+    }
+    # what the panel hands to the Logs tab runs as an ad hoc query over the same stretch
+    handed = {"source_id": source, "expression": body["expression"], "bands": body["bands"]}
+    ran = world.client.post("/api/logs/query", json=handed | {"since": body["start"], "until": body["end"]})
+    assert ran.status_code == 200
+    query = world.logs.last_query
+    assert (query.time_range.start, query.time_range.end) == (
+        ts("2026-10-31T10:55:00Z"),
+        ts("2026-10-31T12:00:00Z"),
+    )
+    assert query.bands == (SeverityBand.ERROR, SeverityBand.WARNING)
+    assert world.client.post("/api/logs/query", json=handed | {"since": body["start"]}).status_code == 422
+
+    world.logs.error = LogProviderError("No permission to read the logs.")
+    failed = world.client.get(url).json()
+    assert (failed["problem"], failed["entries"]) == ("No permission to read the logs.", [])
+    assert world.client.get(f"/api/alerts/sources/{source}/incidents/nope/logs").status_code == 404
 
 
 def test_alerts_reject_an_unknown_window_an_unknown_source_and_a_source_turned_off(world):

@@ -5,6 +5,7 @@ google-api-core, so each one is checked to become a LogProviderError that
 says what to do, instead of an unhandled 500.
 """
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -164,6 +165,23 @@ def test_refinements_become_clauses_with_quoted_paths_and_literals():
     assert provider.expression(LogQuery(expression="x")) == "x"
     only_refined = LogQuery(refinements=(Refinement(path=("severity",), value="ERROR"),))
     assert provider.expression(only_refined) == 'severity="ERROR"'
+
+
+def test_an_expression_ending_in_a_comment_closes_on_its_own_line_before_what_is_anded_onto_it():
+    commented = "severity>=ERROR -- what pages us"
+    provider = CloudLoggingApiProvider()
+    refined = LogQuery(expression=commented, refinements=(Refinement(path=("severity",), value="ERROR"),))
+    # on one line the parenthesis and the clause would be part of the comment
+    assert provider.expression(refined) == '(severity>=ERROR -- what pages us\n) AND severity="ERROR"'
+    client = FakeClient()
+    reader, _ = _provider(client)
+    reader.query(SOURCE, LogQuery(expression=commented))
+    assert client.calls[0]["filter_"].startswith('(severity>=ERROR -- what pages us\n) AND timestamp>="')
+    stretch = TimeRange(datetime(2026, 10, 26, 10, tzinfo=UTC), datetime(2026, 10, 26, 11, tzinfo=UTC))
+    reader.query(SOURCE, LogQuery(expression=commented, time_range=stretch))
+    assert client.calls[1]["filter_"].startswith('(severity>=ERROR -- what pages us\n) AND timestamp>="')
+    # an expression without one reads as before
+    assert provider.expression(replace(refined, expression="x")) == '(x) AND severity="ERROR"'
 
 
 def test_the_query_sent_carries_refinements_and_the_freshness_cutoff():

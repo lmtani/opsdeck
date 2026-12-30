@@ -15,7 +15,7 @@ concrete implementations — and the only place that reads the environment
   log provider.
 - alerts: one provider per kind of source; GCP sources read Cloud
   Monitoring's incidents and alert policies over REST with the same
-  credentials.
+  credentials, and the logs around an incident through the log provider.
 - github: REST/GraphQL API with GITHUB_TOKEN or, locally, the
   token of the `gh` CLI login.
 - updates: the latest GitHub release of OpsDeck itself, unless
@@ -52,7 +52,7 @@ from opsdeck.domain.settings import SettingsRepository
 from opsdeck.domain.shield import ShieldProvider
 from opsdeck.domain.shield_exposure import BaselineRepository
 from opsdeck.domain.sources import Feature, SourceKind, SourceRepository
-from opsdeck.infrastructure.alerts.gcp import AlertingClient, GcpAlertProvider
+from opsdeck.infrastructure.alerts.gcp import AlertingClient, GcpAlertProvider, LogMetricsClient
 from opsdeck.infrastructure.github import GithubApiProvider, GithubReleaseFeed, resolve_github_token
 from opsdeck.infrastructure.host import LocalImageStore
 from opsdeck.infrastructure.logs.gcp import CloudLoggingApiProvider
@@ -159,7 +159,9 @@ def build_services(data_dir: Path, settings: Settings) -> Services:
             MonitoringClient(), log_providers[SourceKind.GCP].read_entries, admin=ServiceAdminClient()
         )
     }
-    alerts: dict[SourceKind, AlertProvider] = {SourceKind.GCP: GcpAlertProvider(AlertingClient())}
+    alerts: dict[SourceKind, AlertProvider] = {
+        SourceKind.GCP: GcpAlertProvider(AlertingClient(), LogMetricsClient())
+    }
     return Services(
         links=LinkService(repositories.links),
         sources=SourceService(
@@ -172,7 +174,7 @@ def build_services(data_dir: Path, settings: Settings) -> Services:
         watch=LogWatchService(providers, repositories.sources, repositories.filters),
         deploys=DeployService(deploy_feeds, repositories.sources),
         shield=ShieldService(shields, repositories.sources, repositories.baselines),
-        alerts=AlertService(alerts, repositories.sources),
+        alerts=AlertService(alerts, repositories.sources, log_providers=providers),
         settings=SettingsService(repositories.settings),
         images=images,
         github_feeds=GithubFeedService(repositories.feeds),

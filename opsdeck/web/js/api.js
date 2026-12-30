@@ -85,6 +85,10 @@ export const api = {
   alertsOverview: (id, window) => request(`/api/alerts/sources/${id}?window=${window}`),
   alertsIncident: (id, incident, window) =>
     request(`/api/alerts/sources/${id}/incidents/${encodeURIComponent(incident)}?window=${window}`),
+  alertsIncidentLogs: (id, incident, window) =>
+    request(
+      `/api/alerts/sources/${id}/incidents/${encodeURIComponent(incident)}/logs?window=${window}`
+    ),
 
   listGithubFeeds: () => request("/api/github/feeds"),
   createGithubFeed: (data) => request("/api/github/feeds", json("POST", data)),

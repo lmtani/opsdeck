@@ -1,15 +1,25 @@
-"""The alerts' pure rules: which open incident comes first, and what a
-policy did over a window. No I/O."""
+"""The alerts' pure rules: which open incident comes first, what a policy
+did over a window and which stretch of the logs tells about an incident. No
+I/O."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from opsdeck.domain.alerts import AlertPolicy, Incident, Severity, newest_first
+from opsdeck.domain.alerts import AlertPolicy, Condition, Incident, Severity, newest_first
 
 # A policy that fired this many times in the window keeps firing: its
 # threshold sits where the measure usually is, or the trouble comes and goes.
 RESTLESS = 5
+
+# The logs of an incident are read from before it opened, since what made it
+# fire came first: the time its condition looks back on, plus LEAD, LEAD_MAX
+# at most. And to TAIL after it closed, when the last of it is logged.
+LEAD = timedelta(minutes=5)
+LEAD_MAX = timedelta(hours=1)
+TAIL = timedelta(minutes=2)
+# An incident open for weeks is read over its newest EVIDENCE_MAX only.
+EVIDENCE_MAX = timedelta(days=7)
 
 
 @dataclass(frozen=True)
@@ -121,3 +131,22 @@ def policy_count(policies: Iterable[AlertPolicy]) -> PolicyCount:
         disabled=len(listed) - len(enabled),
         silent=sum(1 for policy in enabled if policy.channels == 0),
     )
+
+
+def evidence_span(
+    incident: Incident, condition: Condition | None, now: datetime
+) -> tuple[datetime, datetime]:
+    """The stretch [start, end) of the logs that tells about an incident.
+
+    It starts before the opening by what the condition that fired looks back
+    on (how long it must hold and the window each of its points sums up; no
+    time when it cannot be told) plus LEAD, and ends TAIL after the closing,
+    or now while it is open. Longer than EVIDENCE_MAX, it is the newest part.
+    """
+    looked = timedelta(0)
+    if condition is not None:
+        looked = (condition.held or timedelta(0)) + (condition.window or timedelta(0))
+    start = incident.opened_at - min(looked + LEAD, LEAD_MAX)
+    end = now if incident.closed_at is None else min(incident.closed_at + TAIL, now)
+    end = max(end, incident.opened_at + TAIL)  # a clock behind the provider's still reads the opening
+    return max(start, end - EVIDENCE_MAX), end

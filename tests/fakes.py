@@ -208,6 +208,9 @@ class FakeShieldProvider(ShieldProvider):
         self.asked_urls: list = []  # (surface name, measure, start, end)
         self.check_result = SourceCheck(ok=True)
         self.checked: list[Source] = []
+        self.evidence_for = None  # (source, policy, incident) -> LogEvidence | None
+        self.evidence_error: Exception | None = None
+        self.asked_evidence: list = []  # (source id, policy id, incident id)
 
     def check(self, source):
         self.checked.append(source)
@@ -352,6 +355,9 @@ class FakeAlertProvider(AlertProvider):
         self.asked_policies: list[str] = []
         self.check_result = SourceCheck(ok=True)
         self.checked: list[Source] = []
+        self.evidence_for = None  # (source, policy, incident) -> LogEvidence | None
+        self.evidence_error: Exception | None = None
+        self.asked_evidence: list = []  # (source id, policy id, incident id)
 
     def check(self, source):
         self.checked.append(source)
@@ -374,6 +380,13 @@ class FakeAlertProvider(AlertProvider):
 
     def guide(self, policy, incident):
         return policy.guide.replace("{subject}", incident.subject)
+
+    def evidence(self, source, policy, incident):
+        """What `evidence_for` answers, a function of the three; None for none."""
+        self.asked_evidence.append((source.id, policy.id if policy else None, incident.id))
+        if self.evidence_error:
+            raise self.evidence_error
+        return self.evidence_for(source, policy, incident) if self.evidence_for else None
 
 
 class FakeLogProvider(LogProvider):

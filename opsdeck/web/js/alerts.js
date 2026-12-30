@@ -2,12 +2,14 @@
 // wrong right now, and what they said over the window, on one time axis so
 // that incidents of different projects line up. The backend reads the
 // incidents and the policies; this module draws them. An incident is read in
-// a side panel, so the timeline stays in sight. Muting a policy is this
+// a side panel, so the timeline stays in sight, with what the logs say around
+// it, which the Logs tab opens whole (logs.js). Muting a policy is this
 // browser's own state: nothing changes in the provider.
 
 import { api } from "./api.js";
 import { setBadgeCount } from "./badge.js";
 import { bellIcon } from "./icons.js";
+import { openIncidentLogs } from "./logs.js";
 import { openChoiceMenu } from "./menu.js";
 import { createNotifier, notificationsBlocked, notificationsSupported } from "./notifications.js";
 import { createPoller } from "./poller.js";
@@ -24,6 +26,8 @@ const NAMES_MIN = 140;
 const NAMES_STEP = 16; // what an arrow key moves the divider by
 const STALE_MS = 60_000; // the backend keeps a reading this long
 const LISTED = 8; // incidents of a policy listed before "show all"
+const LOGS_SHOWN = 8; // log entries of an incident listed before "show all"
+const LOGS_WAIT = 300; // ms an incident stays in the panel before its logs are read
 const BUCKETS = 96; // stretches a project's own lane is cut into
 const DENSE_FLOOR = 4; // incidents at once a full-height column stands for, at least
 const NAMED = 3; // policies a stretch names in its tooltip
@@ -87,6 +91,14 @@ const projects = new Map();
 // what was asked about an incident, by `source|incident`: {loading, report,
 // problem, window}; `window` is the one the report counted over
 const reports = new Map();
+// what the logs say around an incident, by `source|incident`: {loading, logs,
+// problem, at}; `at` is when it was read. Read when the incident is opened,
+// once it stayed in the panel for LOGS_WAIT, so stepping through a list with
+// ↑ ↓ costs no read per step
+const evidence = new Map();
+const logsAll = new Set(); // the `source|incident` listing every entry read
+const logsOpen = new Set(); // `source|incident|entry` lines showing their body
+let logsTimer = 0;
 // the incident the side panel shows: {place, sourceId, policyId, incidentId}.
 // `place` is the list it was opened from, "open" or "policy", which is the
 // list ↑ and ↓ step through
@@ -805,8 +817,243 @@ function setupHtml(policy, fired) {
   ]);
 }
 
+// ----- what the logs say around an incident -----------------------------------
+
+const clockSeconds = (date) =>
+  date.toLocaleTimeString(LOCALE, {
+    hourCycle: "h23",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+// the severities as the four bands the logs color by (logs.js's lsev-*)
+const LOG_BANDS = {
+  EMERGENCY: "error",
+  ALERT: "error",
+  CRITICAL: "error",
+  ERROR: "error",
+  WARNING: "warning",
+  NOTICE: "info",
+  INFO: "info",
+};
+const logBand = (severity) => LOG_BANDS[severity] || "other";
+const entryKey = (key, entry, index) => `${key}|${entry.insert_id || index}`;
+
+// what a line already says of its entry, or says nothing to a reader
+const LOG_SAID = new Set(["timestamp", "severity", "insertId", "receiveTimestamp", "logName"]);
+
+const LOG_LAST = new Set(["resource", "labels"]);
+
+// An entry's opened body: the record as the provider keeps it (the request,
+// the labels and the trace are where a line's reason often is), without what
+// its line already says; its payload alone when no record came.
+function logBody(entry) {
+  const record = Object.entries(entry.fields || {})
+    .filter(([name]) => !LOG_SAID.has(name))
+    // where it came from last: the request and the payload are what is read first
+    .sort(([a], [b]) => LOG_LAST.has(a) - LOG_LAST.has(b));
+  if (record.length) return JSON.stringify(Object.fromEntries(record), null, 2);
+  return typeof entry.payload === "string"
+    ? entry.payload
+    : JSON.stringify(entry.payload ?? {}, null, 2);
+}
+
+// What the entries have to do with the incident, as a sentence's start.
+function logsSay(incident, logs) {
+  if (logs.relation === "matched") return "The entries this policy matches";
+  if (logs.relation === "counted") return "The entries its metric counts";
+  const subject = incident.subject || resourceWord(incident.resource) || "it";
+  return `What <b>${escapeHtml(subject)}</b> logged, from a warning up`;
+}
+
+// A line between the entries logged before and after the incident opened or
+// closed, so the list reads against it.
+const logMark = (word, at) =>
+  `<div class="al-log-mark"><span>${escapeHtml(`${word} ${stamp(new Date(at))}`)}</span></div>`;
+
+function logLines(key, incident, logs, shown) {
+  const opened = Date.parse(incident.opened_at);
+  const closed = incident.closed_at ? Date.parse(incident.closed_at) : null;
+  const whole = shown.length === logs.entries.length && !logs.capped;
+  let lines = "";
+  let previous = null;
+  // newest first: a mark comes before the first entry older than it
+  let marks = [
+    closed === null ? null : { at: closed, word: "closed" },
+    { at: opened, word: "opened" },
+  ].filter(Boolean);
+  shown.forEach((entry, index) => {
+    const at = new Date(entry.timestamp);
+    // above the first line only the opening is worth a mark: everything read came before it
+    const passed = marks.filter((mark) => at.getTime() < mark.at);
+    lines += passed
+      .filter((mark) => index > 0 || mark.word === "opened")
+      .map((mark) => logMark(mark.word, mark.at))
+      .join("");
+    marks = marks.filter((mark) => !passed.includes(mark));
+    const id = entryKey(key, entry, index);
+    const open = logsOpen.has(id);
+    const time =
+      previous && !sameDay(previous, at) ? `${day(at)} ${clockSeconds(at)}` : clockSeconds(at);
+    previous = at;
+    lines +=
+      `<div class="al-log lsev-${logBand(entry.severity)}${open ? " is-open" : ""}">` +
+      `<button type="button" class="al-log-line" data-act="log" data-entry="${escapeHtml(id)}" aria-expanded="${open}">` +
+      `<span class="al-log-time">${escapeHtml(time)}</span>` +
+      `<span class="al-log-sev">${escapeHtml(entry.severity || "DEFAULT")}</span>` +
+      `<span class="al-log-text">${escapeHtml(entry.summary)}</span></button>` +
+      (open ? `<pre class="al-log-body">${escapeHtml(logBody(entry))}</pre>` : "") +
+      "</div>";
+  });
+  // everything read is on screen and all of it came after: it opened below
+  if (whole && shown.length && marks.some((mark) => mark.word === "opened")) {
+    lines += logMark("opened", opened);
+  }
+  return lines;
+}
+
+function logsHtml(source, incident) {
+  const key = reportKey(source.id, incident.id);
+  const entry = evidence.get(key);
+  if (!entry || (entry.loading && !entry.logs)) {
+    return '<div class="al-logs"><div class="skeleton sh-skel-line"></div><div class="skeleton sh-skel-line"></div><div class="skeleton sh-skel-line"></div></div>';
+  }
+  if (entry.problem && !entry.logs) {
+    return `<div class="al-logs"><p class="sh-problem">${messageHtml(entry.problem)}</p></div>`;
+  }
+  const { logs } = entry;
+  if (!logs.relation) {
+    return (
+      '<div class="al-logs"><p class="al-noguide">Nothing tells which log entries are about this incident: ' +
+      `${escapeHtml(subjectWords(incident) || "what it fired on")} keeps no log of its own, and its policy reads none.</p></div>`
+    );
+  }
+  const start = new Date(logs.start);
+  const until = incident.closed_at ? stamp(new Date(logs.end)) : "now";
+  const place = Object.values(logs.place).join(" · ");
+  const say =
+    `<p class="al-logs-say">${logsSay(incident, logs)}` +
+    `<span class="al-logs-when" data-hint="${escapeHtml(`${stamp(start)} → ${until}`)}" ` +
+    `data-hint-sub="From before it opened, since what made it fire came first.${incident.closed_at ? "" : " Read up to when this was asked."}">` +
+    ` · ${escapeHtml(`${stamp(start)} → ${until}`)}</span>` +
+    (place ? `<span class="al-logs-when"> · read in ${escapeHtml(place)}</span>` : "") +
+    "</p>" +
+    `<code class="al-logs-expr" data-hint="What was read" data-hint-sub="${escapeHtml(logs.shown)}">${escapeHtml(logs.shown)}</code>`;
+  const all = logsAll.has(key);
+  const shown = all ? logs.entries : logs.entries.slice(0, LOGS_SHOWN);
+  const hidden = logs.entries.length - shown.length;
+  let list;
+  if (logs.problem) list = `<p class="sh-problem">${messageHtml(logs.problem)}</p>`;
+  else if (!logs.entries.length) {
+    list = `<p class="al-noguide">${
+      logs.relation === "logged"
+        ? "Nothing from a warning up in this stretch."
+        : "No entry in this stretch."
+    }</p>`;
+  } else {
+    list = `<div class="al-log-list">${logLines(key, incident, logs, shown)}</div>`;
+  }
+  const attrs = `data-source="${escapeHtml(source.id)}" data-incident="${escapeHtml(incident.id)}"`;
+  const note = hidden
+    ? `<button type="button" class="al-jump" data-act="logs-all" ${attrs}>+ ${hidden.toLocaleString(LOCALE)} more${logs.capped ? ", and older ones not read" : ""}</button>`
+    : logs.capped
+      ? `<span class="al-logs-note">the newest ${logs.entries.length.toLocaleString(LOCALE)}: there are older ones</span>`
+      : "";
+  const turnedOff = !logs.logs_source_id && !place;
+  const foot =
+    '<div class="al-logs-foot">' +
+    `<span class="al-logs-left">${note}</span>` +
+    (logs.logs_source_id
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-act="logs-open" ${attrs} data-hint="Open this stretch in the Logs tab" ` +
+        'data-hint-sub="Every entry of it with the histogram, the deploys and the refinements.">Open in Logs →</button>'
+      : "") +
+    (logs.console_url
+      ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(logs.console_url)}" target="_blank" rel="noopener">Logs Explorer ↗</a>`
+      : "") +
+    `<button type="button" class="btn btn-ghost btn-sm al-logs-again" data-act="logs-again" ${attrs} data-hint="Read the logs again"${entry.loading ? " disabled" : ""}>↻</button>` +
+    "</div>" +
+    (turnedOff
+      ? '<p class="al-logs-note">The Logs tab does not read this project: turn Logs on for it to open this stretch there.</p>'
+      : "");
+  return `<div class="al-logs${entry.loading ? " is-loading" : ""}">${say}${list}${foot}</div>`;
+}
+
+async function loadLogs(sourceId, incidentId) {
+  const key = reportKey(sourceId, incidentId);
+  const entry = evidence.get(key) || {};
+  if (entry.loading) return;
+  evidence.set(key, { ...entry, loading: true });
+  renderAll();
+  try {
+    const logs = await api.alertsIncidentLogs(sourceId, incidentId, windowKey);
+    evidence.set(key, { logs, at: Date.now() });
+  } catch (error) {
+    // what was read before stays, with the reason it could not be read again
+    evidence.set(key, entry.logs ? { ...entry, loading: false } : { problem: error.message });
+    if (entry.logs) toast(error.message, "error");
+  }
+  renderAll();
+}
+
+// The logs of the incident in the panel, unless a fresh reading is kept: read
+// once it stayed there for a moment.
+function scheduleLogs(sourceId, incidentId) {
+  clearTimeout(logsTimer);
+  const entry = evidence.get(reportKey(sourceId, incidentId));
+  if (entry?.loading || (entry?.logs && Date.now() - entry.at < STALE_MS)) return;
+  logsTimer = setTimeout(() => {
+    if (isReading(sourceId, incidentId)) loadLogs(sourceId, incidentId);
+  }, LOGS_WAIT);
+}
+
+// Whether a reading of the logs stops short of the incident as it is now: it
+// was made while the incident was open, which has closed since.
+const logsBehind = (incident, logs) =>
+  Boolean(incident?.closed_at) && Date.parse(logs.end) < Date.parse(incident.closed_at);
+
+// The logs of the incident in the panel again, when it closed after they were
+// read: the stretch they cover ends before its closing.
+function rereadLogsBehind() {
+  if (!reading) return;
+  const { sourceId, incidentId } = reading;
+  const logs = evidence.get(reportKey(sourceId, incidentId))?.logs;
+  if (logs && logsBehind(listedIncident(sourceId, incidentId), logs))
+    loadLogs(sourceId, incidentId);
+}
+
+// The stretch in the Logs tab, with the way back to this incident's panel
+// (which leaving the tab closes). A reading the incident has outlived is made
+// again first, so the stretch handed over reaches its closing.
+async function openInLogs(sourceId, incidentId) {
+  if (!reading) return;
+  const { place, policyId } = reading;
+  const kept = () => evidence.get(reportKey(sourceId, incidentId))?.logs;
+  if (kept() && logsBehind(listedIncident(sourceId, incidentId), kept())) {
+    await loadLogs(sourceId, incidentId);
+  }
+  const logs = kept();
+  const incident = listedIncident(sourceId, incidentId);
+  if (!logs || !incident) return;
+  // still open, or closed past a reading that could not be made again: up to now
+  const open = !incident.closed_at || logsBehind(incident, logs);
+  const opened = openIncidentLogs({
+    sourceId: logs.logs_source_id,
+    title: `Incident · ${incident.policy}`,
+    expression: logs.expression,
+    bands: logs.bands,
+    since: logs.start,
+    until: open ? null : logs.end,
+    back: () => {
+      document.querySelector('.tab[data-view="alerts"]')?.click();
+      openReading(place, sourceId, policyId, incidentId);
+    },
+  });
+  if (!opened) toast("The Logs tab does not read this project: turn Logs on for it", "info", 5000);
+}
+
 // What the side panel says about an incident, top to bottom: the facts, what
-// to do with it, what its policy says, how the policy is set.
+// to do with it, what the logs say around it, what its policy says, how the
+// policy is set.
 function detailHtml(source, incidentId) {
   const entry = reports.get(reportKey(source.id, incidentId));
   if (!entry || (entry.loading && !entry.report)) {
@@ -876,7 +1123,8 @@ function detailHtml(source, incidentId) {
     "</div>";
   return (
     `<div class="al-detail${entry.loading ? " is-loading" : ""}">` +
-    `${facts}${actions}<h4>What the policy says</h4>${said}${setup}` +
+    `${facts}${actions}<h4>In the logs</h4>${logsHtml(source, incident)}` +
+    `<h4>What the policy says</h4>${said}${setup}` +
     "</div>"
   );
 }
@@ -962,6 +1210,7 @@ function openReading(place, sourceId, policyId, incidentId) {
   if (moved) document.getElementById("alerts-drawer-body").scrollTop = 0;
   if (isRead(sourceId, incidentId)) renderAll();
   else loadReport(sourceId, incidentId);
+  scheduleLogs(sourceId, incidentId);
   // the line it was opened from, or the one it stepped to, stays in sight
   document
     .querySelector(`[data-row="${CSS.escape(rowKey(place, sourceId, incidentId))}"]`)
@@ -972,6 +1221,7 @@ function closeReading() {
   const drawer = document.getElementById("alerts-drawer");
   if (!reading && drawer.hidden) return;
   reading = null;
+  clearTimeout(logsTimer);
   drawer.classList.remove("is-open");
   drawer.hidden = true;
   renderAll();
@@ -2077,6 +2327,7 @@ async function refresh() {
   if (round !== rounds) return;
   // what is shown about an incident may have moved on: it closed, it fired again
   if (reading) loadReport(reading.sourceId, reading.incidentId, true);
+  rereadLogsBehind();
 }
 
 function round() {
@@ -2181,7 +2432,17 @@ function onClick(event) {
   } else if (act === "more") {
     policiesAll.add(mutedKey(sourceId, policyId));
     renderAll();
-  } else if (act === "muted") {
+  } else if (act === "log") {
+    const id = target.dataset.entry;
+    if (logsOpen.has(id)) logsOpen.delete(id);
+    else logsOpen.add(id);
+    renderAll();
+  } else if (act === "logs-all") {
+    logsAll.add(reportKey(sourceId, incidentId));
+    renderAll();
+  } else if (act === "logs-open") openInLogs(sourceId, incidentId);
+  else if (act === "logs-again") loadLogs(sourceId, incidentId);
+  else if (act === "muted") {
     mutedShown = !mutedShown;
     renderAll();
   } else if (act === "unzoom") unzoom();

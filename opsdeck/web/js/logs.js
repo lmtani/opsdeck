@@ -66,11 +66,14 @@ const EYE_ICON = eyeIcon();
 // `consoleUrl`. A trace view keeps `parent` — the previous view plus its
 // entries — so "back" needs no query. A filter view with `unseen` shows the
 // new entries of a watched filter instead of its window: what its count
-// covered, [status.since, status.until), in the chosen severity `bands`.
+// covered, [status.since, status.until), in the chosen severity `bands`. A
+// filter view with `range` reads [since, until) of a filter nobody saved (an
+// incident's logs, handed over by the Alerts tab, see openIncidentLogs).
 let view = { mode: "idle" };
 
 const TRACE_WINDOW_MS = 60 * 60 * 1000; // ±1 h around the origin entry
 const TRACE_LIMIT = 300;
+const RANGE_LIMIT = 300; // entries of a stretch handed over by another tab
 const MAX_REFINE_VALUE_LENGTH = 120;
 const MAX_DETAIL_CHIPS = 24;
 // leaf keys that are unique per request or otherwise useless as a filter
@@ -513,6 +516,7 @@ const bandsWithNews = (status) => SEVERITY_BANDS.filter(({ band }) => status[ban
 // toggles, the way back to the window and "mark seen".
 function renderUnseenBar() {
   const bar = document.getElementById("unseen-bar");
+  if (view.mode === "filter" && view.range) return renderRangeBar(bar);
   const inUnseen = view.mode === "filter" && view.unseen;
   const status = inUnseen
     ? view.unseen.status
@@ -562,8 +566,52 @@ function renderUnseenBar() {
   bar.hidden = false;
 }
 
+// The bands a stretch is read in; none named means all of them.
+const rangeBands = () =>
+  view.range.bands.length ? view.range.bands : SEVERITY_BANDS.map((item) => item.band);
+
+const rangeWords = ({ since, until }) =>
+  `${shortStamp(since)} → ${until ? shortStamp(until) : "now"}`;
+
+// Above the entries of a stretch handed over by another tab: what it is, the
+// severity bands as toggles and the way back to where it came from.
+function renderRangeBar(bar) {
+  const { range } = view;
+  const shown = rangeBands();
+  const chips = SEVERITY_BANDS.map(({ band, label }) => {
+    const on = shown.includes(band);
+    return (
+      `<button type="button" class="log-unseen unseen-band lsev-${band}${on ? " is-on" : ""}" ` +
+      `data-band="${band}" title="${on ? "Shown: click to hide" : "Click to show these too"}">` +
+      `${escapeHtml(label)}</button>`
+    );
+  }).join("");
+  bar.classList.remove("is-outside");
+  bar.innerHTML =
+    `<span class="format-fields-label">${escapeHtml(range.what)} · ${escapeHtml(rangeWords(range))}</span>` +
+    `<div class="unseen-bands">${chips}</div>` +
+    (range.back
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-back>← ${escapeHtml(range.backLabel)}</button>`
+      : "");
+  bar.hidden = false;
+}
+
+function onRangeBarClick(event) {
+  const band = event.target.closest("[data-band]")?.dataset.band;
+  if (band) {
+    const shown = rangeBands();
+    const next = shown.includes(band) ? shown.filter((item) => item !== band) : [...shown, band];
+    if (!next.length) return; // at least one band
+    view.range.bands = next.length === SEVERITY_BANDS.length ? [] : next;
+    loadFilter();
+  } else if (event.target.closest("[data-back]")) {
+    view.range.back?.();
+  }
+}
+
 function onUnseenBarClick(event) {
   if (view.mode !== "filter") return;
+  if (view.range) return onRangeBarClick(event);
   const band = event.target.closest("[data-band]")?.dataset.band;
   if (band && !view.unseen) {
     openUnseen(view.filter, band);
@@ -968,9 +1016,15 @@ async function loadFilter() {
   const { filter, refinements, unseen: news, title } = view;
   const place = view.source?.name || "no source";
   const windowLabel = FRESHNESS_LABELS[filter.freshness] || filter.freshness;
+  const stretch = view.range;
+  // a stretch still going is read up to now, each time it is read
+  if (stretch)
+    stretch.asked = { since: stretch.since, until: stretch.until || new Date().toISOString() };
   const scope = news
     ? `new since ${shortStamp(news.status.since)} · ${news.bands.map(bandLabel).join(" + ")}`
-    : `window ${windowLabel}`;
+    : stretch
+      ? rangeWords(stretch)
+      : `window ${windowLabel}`;
   view.expression = undefined;
   view.consoleUrl = "";
   view.outside = false;
@@ -981,7 +1035,16 @@ async function loadFilter() {
     const range = news
       ? { since: news.status.since, until: news.status.until, bands: news.bands }
       : {};
-    const result = await api.runFilter(filter.id, refinements, range);
+    const result = stretch
+      ? await api.queryLogs({
+          source_id: filter.source_id,
+          expression: filter.expression,
+          limit: filter.limit,
+          refinements,
+          ...stretch.asked,
+          bands: stretch.bands,
+        })
+      : await api.runFilter(filter.id, refinements, range);
     if (view !== current) return; // the user moved on while this ran
     view.queriedAt = Date.now();
     view.expression = result.expression;
@@ -997,7 +1060,9 @@ async function loadFilter() {
     loadDeploys(current);
     const refined = refinements.length ? ` · ${plural(refinements.length, "refinement")}` : "";
     const clipped =
-      news && lastEntries.length >= filter.limit ? ` (newest ${filter.limit} shown)` : "";
+      (news || stretch) && lastEntries.length >= filter.limit
+        ? ` (newest ${filter.limit} shown)`
+        : "";
     setHeader(
       title,
       `${place} · ${scope} · ${plural(lastEntries.length, "entry", "entries")}${clipped}${refined} · ` +
@@ -1033,6 +1098,51 @@ function markSeenIfShown(filter, refinements, news) {
     view.outside = true;
     renderUnseenBar();
   }
+}
+
+// The logs around an incident, handed over by the Alerts tab: a filter view
+// on a filter nobody saved, reading [since, until) of `sourceId` (`until`
+// null: up to now, each time it is read) in the given severity bands. It
+// refines, draws its histogram and its deploys like any filter; `back` goes
+// back to the incident. False when the project is not one the logs read.
+export function openIncidentLogs({ sourceId, title, expression, since, until, bands, back }) {
+  const source = logSources().find((item) => item.id === sourceId);
+  if (!source) return false;
+  document.querySelector('.tab[data-view="logs"]')?.click();
+  activeFilterId = null;
+  renderFilterList();
+  showResultsPanel();
+  liveTemplate = "";
+  document.getElementById("format-input").value = "";
+  const filter = {
+    id: null,
+    name: title,
+    source_id: source.id,
+    expression,
+    freshness: "1h", // what a filter saved from here starts with
+    limit: RANGE_LIMIT,
+    description: "",
+    line_format: "",
+    watch: false,
+  };
+  view = {
+    mode: "filter",
+    filter,
+    source,
+    refinements: [],
+    title,
+    newSince: null,
+    range: {
+      since,
+      until: until || null,
+      bands: [...(bands || [])],
+      what: "around the incident",
+      back,
+      backLabel: "back to the incident",
+    },
+  };
+  loadFilter();
+  return true;
 }
 
 // Drill down from one row into everything that shares its trace/operation,
@@ -1222,6 +1332,11 @@ function histogramRange(times) {
     clipped = times.length >= view.filter.limit;
     end = Math.max(Date.parse(view.unseen.status.until), newest);
     if (!clipped) start = Math.min(Date.parse(view.unseen.status.since), oldest);
+  } else if (view.mode === "filter" && view.range?.asked) {
+    // a stretch covers what was asked, like the new entries
+    clipped = times.length >= view.filter.limit;
+    end = Math.max(Date.parse(view.range.asked.until), newest);
+    if (!clipped) start = Math.min(Date.parse(view.range.asked.since), oldest);
   } else if (view.mode === "filter") {
     const queriedAt = view.queriedAt || Date.now();
     const freshness = FRESHNESS_MS[view.filter.freshness];

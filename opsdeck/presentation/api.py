@@ -254,6 +254,8 @@ def create_app(services: Services, web_dir: Path, images_dir: Path) -> FastAPI:
             freshness=body.freshness,
             limit=body.limit,
             refinements=tuple(item.to_refinement() for item in body.refinements),
+            time_range=body.time_range(),
+            bands=tuple(body.bands),
         )
         return _log_result(services.logs.run_query(body.source_id, query))
 
@@ -357,6 +359,15 @@ def create_app(services: Services, web_dir: Path, images_dir: Path) -> FastAPI:
         """One incident with its policy and the policy's guide, filled for it."""
         report = services.alerts.incident(source_id, incident_id, window)
         return schemas.IncidentReportOut.from_entity(report)
+
+    @app.get(
+        "/api/alerts/sources/{source_id}/incidents/{incident_id}/logs",
+        response_model=schemas.IncidentLogsOut,
+    )
+    def alerts_incident_logs(source_id: str, incident_id: str, window: AlertWindow = AlertWindow.D7):
+        """What the logs say around one incident: the newest entries its
+        policy matched, its metric counted or the thing it fired on logged."""
+        return schemas.IncidentLogsOut.from_entity(services.alerts.logs(source_id, incident_id, window))
 
     # ----- GitHub feeds -------------------------------------------------
 

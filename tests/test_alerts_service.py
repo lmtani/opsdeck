@@ -8,10 +8,18 @@ from datetime import timedelta
 import pytest
 
 from opsdeck.application.alerts import AlertService
-from opsdeck.domain.alerts import AlertPolicy, AlertWindow, Condition, Severity
-from opsdeck.domain.errors import AlertsError, NotFoundError, ValidationError
+from opsdeck.domain.alerts import AlertPolicy, AlertWindow, Condition, LogEvidence, LogsRelation, Severity
+from opsdeck.domain.errors import AlertsError, LogProviderError, NotFoundError, ValidationError
+from opsdeck.domain.logs import LogEntry, SeverityBand
 from opsdeck.domain.sources import Feature, SourceKind
-from tests.fakes import FakeAlertProvider, InMemorySourceRepository, gcp_source, incident_of, ts
+from tests.fakes import (
+    FakeAlertProvider,
+    FakeLogProvider,
+    InMemorySourceRepository,
+    gcp_source,
+    incident_of,
+    ts,
+)
 
 SOURCE = gcp_source("proj-x", id_="s1")
 OTHER = gcp_source("proj-y", id_="s2")
@@ -234,3 +242,97 @@ def test_a_source_must_exist_feed_the_alerts_and_be_of_a_kind_that_can_be_read(w
         service.overview("s1", "7d")
     with pytest.raises(ValidationError, match="cannot be read"):
         AlertService({}, sources).overview("s2", "7d")
+
+
+# ----- the logs around an incident ---------------------------------------------------
+
+
+@pytest.fixture
+def logged():
+    provider, logs, clock = FakeAlertProvider(), FakeLogProvider(), Clock()
+    sources = InMemorySourceRepository([gcp_source("proj-x", id_="s1"), gcp_source("proj-y", id_="s2")])
+    service = AlertService(
+        {SourceKind.GCP: provider}, sources, clock=clock, log_providers={SourceKind.GCP: logs}, logs_limit=3
+    )
+    provider.found = [incident_of("a", "2026-10-31T11:00:00Z", subject="orders")]
+    provider.policy_list = [
+        AlertPolicy("policies/errors", "errors", conditions=(Condition("slow", held=timedelta(minutes=5)),))
+    ]
+    provider.evidence_for = lambda source, policy, incident: LogEvidence(
+        source, f"about {incident.subject}", LogsRelation.LOGGED, (SeverityBand.ERROR,)
+    )
+    return service, provider, logs, sources
+
+
+def test_the_logs_of_an_incident_are_its_evidence_over_its_stretch(logged):
+    service, provider, logs, _ = logged
+    logs.entries = [LogEntry("2026-10-31T11:01:00Z", "ERROR", "boom")]
+    found = service.logs("s1", "a", "24h")
+    assert provider.asked_evidence == [("s1", "policies/errors", "a")]
+    query = logs.last_query
+    assert (query.expression, query.limit, query.bands) == ("about orders", 3, (SeverityBand.ERROR,))
+    # from the condition's five minutes plus the lead before the opening, to now
+    assert (query.time_range.start, query.time_range.end) == (
+        ts("2026-10-31T10:50:00Z"),
+        ts("2026-10-31T12:00:00Z"),
+    )
+    assert (found.start, found.end) == (query.time_range.start, query.time_range.end)
+    assert [entry.summary for entry in found.entries] == ["boom"] and not found.capped
+    assert (found.expression, found.console_url) == ("about orders", "https://console.example/proj-x")
+    assert (found.logs_source_id, found.place, found.problem) == ("s1", {}, "")
+
+
+def test_a_full_reading_of_the_logs_says_there_were_more(logged):
+    service, _, logs, _ = logged
+    logs.entries = [LogEntry(f"2026-10-31T11:0{n}:00Z", "ERROR", "boom") for n in range(3)]
+    assert service.logs("s1", "a", "24h").capped
+
+
+def test_an_incident_nothing_tells_the_logs_of_reads_none(logged):
+    service, provider, logs, _ = logged
+    provider.evidence_for = None
+    found = service.logs("s1", "a", "24h")
+    assert found.evidence is None and found.entries == () and logs.last_query is None
+    assert (found.start, found.end) == (ts("2026-10-31T10:50:00Z"), ts("2026-10-31T12:00:00Z"))
+
+
+def test_logs_that_cannot_be_read_are_a_problem_that_still_says_where_to_look(logged):
+    service, _, logs, _ = logged
+    logs.error = LogProviderError("No permission to read the logs of 'proj-x'.")
+    found = service.logs("s1", "a", "24h")
+    assert found.problem == "No permission to read the logs of 'proj-x'." and found.entries == ()
+    assert found.evidence is not None and found.console_url == "https://console.example/proj-x"
+
+
+def test_the_logs_are_read_where_the_evidence_says_and_opened_only_where_the_logs_tab_reads(logged):
+    service, provider, logs, sources = logged
+    elsewhere = gcp_source("proj-y", id_="s1")  # the incident's source, pointed at another place
+    provider.evidence_for = lambda source, policy, incident: LogEvidence(elsewhere, "x", LogsRelation.COUNTED)
+    found = service.logs("s1", "a", "24h")
+    assert logs.last_source.config == {"project": "proj-y"}
+    assert (found.place, found.logs_source_id) == ({"project": "proj-y"}, "s2")  # proj-y is a source too
+
+    nowhere = gcp_source("proj-z", id_="s1")
+    provider.evidence_for = lambda source, policy, incident: LogEvidence(nowhere, "x", LogsRelation.COUNTED)
+    assert service.logs("s1", "a", "24h").logs_source_id == ""
+
+    # the logs turned off for the incident's own source: read all the same, opened nowhere
+    provider.evidence_for = lambda source, policy, incident: LogEvidence(source, "x", LogsRelation.MATCHED)
+    own = sources.get("s1")
+    own.update(own.name, own.config, off=[Feature.LOGS])
+    sources.save(own)
+    found = service.logs("s1", "a", "24h")
+    assert (found.logs_source_id, found.place, found.problem) == ("", {}, "")
+
+
+def test_the_logs_do_without_a_policy_that_cannot_be_read_and_refuse_an_unknown_incident(logged):
+    service, provider, logs, _ = logged
+    provider.policies_error = AlertsError("No permission")
+    service.logs("s1", "a", "24h")
+    assert provider.asked_evidence == [("s1", None, "a")]
+    assert logs.last_query.time_range.start == ts("2026-10-31T10:55:00Z")  # the lead alone
+    with pytest.raises(NotFoundError):
+        service.logs("s1", "nope", "24h")
+    provider.evidence_error = AlertsError("Cloud Logging did not answer")
+    with pytest.raises(AlertsError):
+        service.logs("s1", "a", "24h")

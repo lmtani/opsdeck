@@ -1,10 +1,22 @@
-"""The alerts' pure rules: which open incident comes first and what a policy
-did over a window."""
+"""The alerts' pure rules: which open incident comes first, what a policy
+did over a window and which stretch of the logs tells about an incident."""
 
 from datetime import timedelta
 
 from opsdeck.domain.alerts import AlertPolicy, Condition, Severity
-from opsdeck.domain.alerts_rules import RESTLESS, activity, by_urgency, open_now, policy_count, roster
+from opsdeck.domain.alerts_rules import (
+    EVIDENCE_MAX,
+    LEAD,
+    LEAD_MAX,
+    RESTLESS,
+    TAIL,
+    activity,
+    by_urgency,
+    evidence_span,
+    open_now,
+    policy_count,
+    roster,
+)
 from tests.fakes import incident_of, ts
 
 START, END = ts("2026-10-24T12:00:00Z"), ts("2026-10-31T12:00:00Z")
@@ -101,3 +113,32 @@ def test_the_condition_that_fired_is_told_only_when_it_cannot_be_another():
     assert AlertPolicy("1", "two", conditions=(age, dead)).fired(incident) is dead
     assert AlertPolicy("1", "same", conditions=(dead, dead)).fired(incident) is None
     assert AlertPolicy("1", "none").fired(incident) is None
+
+
+def test_the_logs_of_an_incident_start_before_it_opened_by_what_its_condition_looks_back_on():
+    now = ts("2026-10-31T12:00:00Z")
+    still = incident_of("a", "2026-10-31T11:00:00Z")
+    held = Condition("slow", held=timedelta(minutes=5), window=timedelta(minutes=1))
+    assert evidence_span(still, held, now) == (ts("2026-10-31T10:49:00Z"), now)
+    # a condition that cannot be told looks back on nothing: the lead alone
+    assert evidence_span(still, None, now) == (still.opened_at - LEAD, now)
+    assert evidence_span(still, Condition("bare"), now) == (still.opened_at - LEAD, now)
+    patient = Condition("patient", held=timedelta(hours=6))
+    assert evidence_span(still, patient, now)[0] == still.opened_at - LEAD_MAX
+
+
+def test_the_logs_of_an_incident_end_a_little_after_it_closed_and_never_before_it_opened():
+    now = ts("2026-10-31T12:00:00Z")
+    over = incident_of("a", "2026-10-31T09:00:00Z", "2026-10-31T09:30:00Z")
+    assert evidence_span(over, None, now) == (ts("2026-10-31T08:55:00Z"), ts("2026-10-31T09:32:00Z"))
+    just = incident_of("b", "2026-10-31T11:00:00Z", "2026-10-31T11:59:30Z")
+    assert evidence_span(just, None, now)[1] == now  # its tail is not logged yet
+    ahead = incident_of("c", "2026-10-31T12:00:30Z")  # the provider's clock runs ahead of ours
+    start, end = evidence_span(ahead, None, now)
+    assert start < ahead.opened_at < end == ahead.opened_at + TAIL
+
+
+def test_an_incident_open_for_weeks_is_read_over_its_newest_part():
+    now = ts("2026-10-31T12:00:00Z")
+    old = incident_of("a", "2026-09-01T00:00:00Z")
+    assert evidence_span(old, None, now) == (now - EVIDENCE_MAX, now)
