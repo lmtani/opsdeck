@@ -8,9 +8,11 @@ from datetime import timedelta
 import httpx
 import pytest
 
-from opsdeck.domain.alerts import AlertPolicy, Combiner, Condition, ConditionKind, Severity
+from opsdeck.domain.alerts import AlertPolicy, Combiner, Condition, ConditionKind, LogsRelation, Severity
 from opsdeck.domain.errors import AlertsError
-from opsdeck.infrastructure.alerts.gcp import AlertingClient, GcpAlertProvider
+from opsdeck.domain.logs import SeverityBand
+from opsdeck.infrastructure.alerts.gcp import AlertingClient, GcpAlertProvider, LogMetricsClient
+from opsdeck.infrastructure.alerts.gcp.evidence import evidence_of, log_project, resource_clause
 from opsdeck.infrastructure.alerts.gcp.parsing import (
     channel_name,
     condition_from,
@@ -452,3 +454,138 @@ def test_the_guide_goes_through_the_parser():
     policy = policy_from("proj-x", POLICY_ITEM)
     incident = incident_from("proj-x", OPEN_ALERT)
     assert provider().guide(policy, incident).startswith("Subscription `orders-push` of proj-x")
+
+
+# ----- which logs tell about an incident ---------------------------------------------
+
+RUN = dict(
+    resource="cloud_run_revision",
+    subject="checkout",
+    labels={"project_id": "proj-x", "service_name": "checkout", "location": "us-east1"},
+)
+RUN_CLAUSE = (
+    'resource.type="cloud_run_revision" AND resource.labels.location="us-east1"'
+    ' AND resource.labels.service_name="checkout"'
+)
+
+
+def test_what_a_thing_logged_is_asked_by_its_type_and_labels_from_a_warning_up():
+    incident = incident_of("a", "2026-10-31T11:00:00Z", measure="run.googleapis.com/request_count", **RUN)
+    assert resource_clause(incident) == RUN_CLAUSE  # never the project: it is where the logs are read
+    assert evidence_of(None, incident) == (
+        RUN_CLAUSE,
+        LogsRelation.LOGGED,
+        (SeverityBand.ERROR, SeverityBand.WARNING),
+    )
+    quoted = incident_of("b", "2026-10-31T11:00:00Z", resource="gce_instance", labels={"zone": 'a"b'})
+    assert resource_clause(quoted) == 'resource.type="gce_instance" AND resource.labels.zone="a\\"b"'
+
+
+def test_a_load_balancer_is_asked_as_the_logs_name_it_with_the_labels_both_have():
+    incident = incident_of(
+        "a",
+        "2026-10-31T11:00:00Z",
+        resource="https_lb_rule",
+        labels={"url_map_name": "front", "backend_name": "api", "project_id": "proj-x"},
+    )
+    assert (
+        resource_clause(incident)
+        == 'resource.type="http_load_balancer" AND resource.labels.url_map_name="front"'
+    )
+
+
+@pytest.mark.parametrize("resource", ["", "uptime_url", "global"])
+def test_what_keeps_no_log_of_its_own_has_no_evidence(resource):
+    incident = incident_of("a", "2026-10-31T11:00:00Z", resource=resource, labels={"host": "example.com"})
+    assert resource_clause(incident) == "" and evidence_of(None, incident) is None
+
+
+def test_a_log_match_policy_names_its_entries_itself_narrowed_to_the_thing_it_fired_on():
+    matching = AlertPolicy(
+        "p", "errors", conditions=(Condition("boom", rule='severity>=ERROR\n"boom"', kind=ConditionKind.LOG),)
+    )
+    incident = incident_of("a", "2026-10-31T11:00:00Z", **RUN)
+    assert evidence_of(matching, incident) == (
+        f'(severity>=ERROR\n"boom") AND {RUN_CLAUSE}',
+        LogsRelation.MATCHED,
+        (),
+    )
+    bare = incident_of("b", "2026-10-31T11:00:00Z")
+    assert evidence_of(matching, bare) == ('severity>=ERROR\n"boom"', LogsRelation.MATCHED, ())
+    # two conditions the incident does not tell apart: by its resource
+    both = replace(
+        matching, conditions=(*matching.conditions, Condition("other", rule="x", kind=ConditionKind.LOG))
+    )
+    assert evidence_of(both, incident)[1] is LogsRelation.LOGGED
+
+
+def test_a_log_based_metric_is_told_by_the_entries_it_counts_when_its_filter_could_be_read():
+    incident = incident_of("a", "2026-10-31T11:00:00Z", measure="logging.googleapis.com/user/boom", **RUN)
+    assert evidence_of(None, incident, "textPayload:boom") == (
+        f"(textPayload:boom) AND {RUN_CLAUSE}",
+        LogsRelation.COUNTED,
+        (),
+    )
+    assert evidence_of(None, incident, "")[1] is LogsRelation.LOGGED
+
+
+def test_the_logs_are_in_the_project_the_resource_lives_in():
+    assert log_project("proj-x", incident_of("a", "2026-10-31T11:00:00Z")) == "proj-x"
+    hosted = incident_of("b", "2026-10-31T11:00:00Z", labels={"project_id": "proj-other"})
+    assert log_project("proj-x", hosted) == "proj-other"
+    odd = incident_of("c", "2026-10-31T11:00:00Z", labels={"project_id": "Not A Project"})
+    assert log_project("proj-x", odd) == "proj-x"
+
+
+def metrics(handler):
+    return LogMetricsClient(
+        load_credentials=lambda: "creds",
+        headers_for=lambda credentials: {"authorization": f"Bearer {credentials}"},
+        transport=httpx.MockTransport(handler),
+    )
+
+
+def test_the_provider_reads_the_metric_an_incident_counts_in_the_project_its_logs_are_in():
+    asked = []
+
+    def handler(request):
+        asked.append(request.url.raw_path.decode())
+        return httpx.Response(200, json={"name": "errors/boom", "filter": "textPayload:boom"})
+
+    reader = GcpAlertProvider(client(lambda request: httpx.Response(500)), metrics(handler))
+    incident = incident_of(
+        "a",
+        "2026-10-31T11:00:00Z",
+        measure="logging.googleapis.com/user/errors/boom",
+        resource="cloud_run_revision",
+        labels={"project_id": "proj-other", "service_name": "checkout"},
+    )
+    found = reader.evidence(SOURCE, None, incident)
+    assert asked == ["/v2/projects/proj-other/metrics/errors%2Fboom"]
+    assert found.relation is LogsRelation.COUNTED
+    assert found.expression == (
+        '(textPayload:boom) AND resource.type="cloud_run_revision"'
+        ' AND resource.labels.service_name="checkout"'
+    )
+    # read where the resource lives, as the same source pointed there
+    assert (found.source.id, found.source.config) == ("s1", {"project": "proj-other"})
+
+
+def test_the_provider_tells_an_incident_by_its_resource_when_its_metric_cannot_be_read():
+    incident = incident_of("a", "2026-10-31T11:00:00Z", measure="logging.googleapis.com/user/boom", **RUN)
+    monitoring = client(lambda request: httpx.Response(500))
+    for answer in (httpx.Response(403, json={"error": {"message": "denied"}}), httpx.Response(404)):
+        found = GcpAlertProvider(monitoring, metrics(lambda request, answer=answer: answer)).evidence(
+            SOURCE, None, incident
+        )
+        assert (found.relation, found.source) == (LogsRelation.LOGGED, SOURCE)
+
+    def unreachable(request):
+        raise httpx.ConnectError("down")
+
+    assert GcpAlertProvider(monitoring, metrics(unreachable)).evidence(SOURCE, None, incident).relation is (
+        LogsRelation.LOGGED
+    )
+    # without a metrics client, and for a measure that is no log-based metric, no read at all
+    assert provider().evidence(SOURCE, None, incident).relation is LogsRelation.LOGGED
+    assert provider().evidence(SOURCE, None, incident_of("b", "2026-10-31T11:00:00Z")) is None

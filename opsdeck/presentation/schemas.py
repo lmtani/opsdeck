@@ -13,10 +13,18 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from opsdeck.application.alerts import AlertsOverview, IncidentReport
+from opsdeck.application.alerts import AlertsOverview, IncidentLogs, IncidentReport
 from opsdeck.application.sharing import Bundle, ImportAction, ImportStatus, ItemType
 from opsdeck.application.shield import AddressReport
-from opsdeck.domain.alerts import AlertPolicy, AlertWindow, Combiner, Condition, ConditionKind, Severity
+from opsdeck.domain.alerts import (
+    AlertPolicy,
+    AlertWindow,
+    Combiner,
+    Condition,
+    ConditionKind,
+    LogsRelation,
+    Severity,
+)
 from opsdeck.domain.alerts_rules import PolicyActivity
 from opsdeck.domain.deploys import DeployKind, DeployPlatform, DeployTarget
 from opsdeck.domain.errors import ValidationError
@@ -196,14 +204,15 @@ class SeenIn(BaseModel):
     seen_at: datetime | None = None
 
 
-class LogQueryIn(BaseModel):
-    """An ad-hoc query on a source; saved filters run through POST /api/filters/{id}/query."""
+class LogQueryIn(SavedQueryIn):
+    """An ad-hoc query on a source; saved filters run through POST
+    /api/filters/{id}/query. Like theirs, its `since` and `until` replace the
+    freshness and its `bands` keep only those severity bands."""
 
     source_id: str = Field(min_length=1)
     expression: str = ""
     freshness: Freshness = Freshness.H1
     limit: int = Field(default=50, ge=1, le=500)
-    refinements: list[RefinementIn] = Field(default_factory=list, max_length=20)
 
 
 class LogEntryOut(BaseModel):
@@ -1551,6 +1560,41 @@ class IncidentReportOut(BaseModel):
             guide=report.guide,
             fired=report.fired,
             policies_problem=report.policies_problem,
+        )
+
+
+class IncidentLogsOut(BaseModel):
+    """What the logs say around an incident, over [start, end)."""
+
+    start: datetime
+    end: datetime
+    relation: LogsRelation | None = None  # None: nothing tells which entries are about it
+    expression: str = ""  # what was read, in the source's language, without the bands
+    bands: list[SeverityBand] = []  # the severity bands read; empty = all
+    shown: str = ""  # the expression with the bands spelled in
+    entries: list[LogEntryOut] = []  # the newest first
+    capped: bool = False  # there were more than the entries read
+    console_url: str = ""
+    logs_source_id: str = ""  # the source the Logs tab can open this in; "" = none
+    place: dict[str, str] = {}  # where it was read, when not the incident's own source
+    problem: str = ""  # why the entries could not be read
+
+    @classmethod
+    def from_entity(cls, logs: IncidentLogs) -> "IncidentLogsOut":
+        evidence = logs.evidence
+        return cls(
+            start=logs.start,
+            end=logs.end,
+            relation=evidence.relation if evidence else None,
+            expression=evidence.expression if evidence else "",
+            bands=list(evidence.bands) if evidence else [],
+            shown=logs.expression,
+            entries=[LogEntryOut.model_validate(item) for item in logs.entries],
+            capped=logs.capped,
+            console_url=logs.console_url,
+            logs_source_id=logs.logs_source_id,
+            place=dict(logs.place),
+            problem=logs.problem,
         )
 
 

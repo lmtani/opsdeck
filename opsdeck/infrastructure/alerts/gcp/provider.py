@@ -2,12 +2,21 @@
 Cloud Monitoring, incidents and policies alike."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 
-from opsdeck.domain.alerts import AlertPolicy, AlertProvider, Incident, Incidents, newest_first
+from opsdeck.domain.alerts import (
+    AlertPolicy,
+    AlertProvider,
+    Incident,
+    Incidents,
+    LogEvidence,
+    newest_first,
+)
 from opsdeck.domain.errors import AlertsError
 from opsdeck.domain.sources import Source, SourceCheck
-from opsdeck.infrastructure.alerts.gcp.client import AlertingClient
+from opsdeck.infrastructure.alerts.gcp.client import AlertingClient, LogMetricsClient
+from opsdeck.infrastructure.alerts.gcp.evidence import counted_metric, evidence_of, log_project
 from opsdeck.infrastructure.alerts.gcp.parsing import (
     channel_name,
     filled_guide,
@@ -21,8 +30,12 @@ OPEN = 'state="OPEN"'
 
 
 class GcpAlertProvider(AlertProvider):
-    def __init__(self, client: AlertingClient):
+    """`metrics` reads the filter of a log-based metric; without it an
+    incident on such a metric is told by its resource alone."""
+
+    def __init__(self, client: AlertingClient, metrics: LogMetricsClient | None = None):
         self._client = client
+        self._metrics = metrics
 
     def check(self, source: Source) -> SourceCheck:
         """One read of each thing the alerts show. A project nobody set an
@@ -77,3 +90,25 @@ class GcpAlertProvider(AlertProvider):
 
     def guide(self, policy: AlertPolicy, incident: Incident) -> str:
         return filled_guide(policy, incident)
+
+    def evidence(self, source: Source, policy: AlertPolicy | None, incident: Incident) -> LogEvidence | None:
+        """The filter comes from `evidence_of`; the one read made here is of
+        the log-based metric the incident measures, when it measures one, in
+        the project its logs are in. A metric that cannot be read costs only
+        the exactness: the incident is still told by its resource."""
+        project = log_project(source.config["project"], incident)
+        metric = counted_metric(incident)
+        counted = ""
+        if metric and self._metrics is not None:
+            try:
+                counted = self._metrics.filter_of(project, metric)
+            except AlertsError:
+                counted = ""
+        found = evidence_of(policy, incident, counted)
+        if found is None:
+            return None
+        expression, relation, bands = found
+        # the logs of a thing living in another project are read there
+        own = project == source.config["project"]
+        place = source if own else replace(source, config={"project": project})
+        return LogEvidence(place, expression, relation, bands)

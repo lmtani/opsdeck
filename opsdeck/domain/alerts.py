@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 
 from opsdeck.domain.errors import ValidationError
+from opsdeck.domain.logs import SeverityBand
 from opsdeck.domain.sources import Source, SourceCheck
 
 
@@ -184,6 +185,29 @@ class AlertPolicy:
         return measuring[0] if len(measuring) == 1 else None
 
 
+class LogsRelation(StrEnum):
+    """What the entries read for an incident have to do with it."""
+
+    MATCHED = "matched"  # the entries its policy matches
+    COUNTED = "counted"  # the entries the metric it measures counts
+    LOGGED = "logged"  # what the thing it fired on logged
+
+
+@dataclass(frozen=True)
+class LogEvidence:
+    """Where the logs that tell about an incident are: the `source` to read
+    (the incident's own, or the place the thing it fired on lives in when
+    that is another), the `expression` in the language of that source's kind
+    and what the entries have to do with the incident. `bands` keeps only
+    those severity bands: what a thing logged is worth reading from a warning
+    up, while what a policy matched or counted is read whole."""
+
+    source: Source
+    expression: str
+    relation: LogsRelation
+    bands: tuple[SeverityBand, ...] = ()
+
+
 class AlertProvider(ABC):
     """Reads the alerting of one kind of source (one per SourceKind)."""
 
@@ -204,6 +228,14 @@ class AlertProvider(ABC):
     def guide(self, policy: AlertPolicy, incident: Incident) -> str:
         """The policy's guide as it reads for this incident: the placeholders
         the provider would fill are filled, the others left as written."""
+
+    @abstractmethod
+    def evidence(self, source: Source, policy: AlertPolicy | None, incident: Incident) -> LogEvidence | None:
+        """Which logs tell about this incident, the most exact the provider
+        can name: what its policy matched, what its metric counted, or what
+        the thing it fired on logged. `policy` is None when it could not be
+        read. None when nothing tells which entries those would be. Reads no
+        log itself: the answer is for a LogProvider of the same kind."""
 
 
 def newest_first(incidents: Iterable[Incident]) -> list[Incident]:

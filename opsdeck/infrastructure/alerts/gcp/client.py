@@ -1,12 +1,16 @@
 """Cloud Monitoring's incidents (`projects.alerts`) and alert policies over
 REST, with Application Default Credentials (roles/monitoring.viewer on each
-project read)."""
+project read), and the filter of a log-based metric, which Cloud Logging
+keeps (roles/logging.viewer)."""
+
+from urllib.parse import quote
 
 from opsdeck.domain.errors import AlertsError
 from opsdeck.infrastructure.logs.gcp.provider import LOGIN_HINT
 from opsdeck.infrastructure.shield.gcp.rest import GoogleRestClient, Params, error_message, json_object
 
 API = "https://monitoring.googleapis.com/v3"
+LOGGING_API = "https://logging.googleapis.com/v2"
 PAGE_SIZE = 1000
 MAX_PAGES = 10
 
@@ -78,3 +82,21 @@ class AlertingClient(GoogleRestClient):
         if status == 429:
             return "Cloud Monitoring is limiting the reads; try again in a minute."
         return f"Cloud Monitoring API failed ({status}): {detail}"
+
+
+class LogMetricsClient(GoogleRestClient):
+    """The log-based metrics of a project, read for one thing: which entries
+    a metric counts."""
+
+    name = "Cloud Logging"
+    scopes = ("https://www.googleapis.com/auth/logging.read",)
+    error = AlertsError
+
+    def filter_of(self, project: str, metric: str) -> str:
+        """The filter of the project's log-based metric `metric`; "" when
+        the metric is not there or may not be read, since an incident is
+        worth telling by its resource then."""
+        response = self._request(f"{LOGGING_API}/projects/{project}/metrics/{quote(metric, safe='')}")
+        body = json_object(response) if response.status_code == 200 else None
+        found = (body or {}).get("filter")
+        return found if isinstance(found, str) else ""

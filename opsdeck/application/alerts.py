@@ -1,6 +1,6 @@
 """Use cases of the alerts context: what is firing in each source, what its
-policies did over a window, and one incident with what its policy says to do
-about it."""
+policies did over a window, one incident with what its policy says to do
+about it, and what the logs say around it."""
 
 import threading
 from collections.abc import Callable, Mapping
@@ -15,6 +15,7 @@ from opsdeck.domain.alerts import (
     Condition,
     Incident,
     Incidents,
+    LogEvidence,
     alert_window,
 )
 from opsdeck.domain.alerts_rules import (
@@ -22,12 +23,14 @@ from opsdeck.domain.alerts_rules import (
     PolicyBrief,
     PolicyCount,
     activity,
+    evidence_span,
     open_now,
     policy_count,
     roster,
 )
 from opsdeck.domain.common import utc_now
 from opsdeck.domain.errors import DomainError, ExternalServiceError, NotFoundError, ValidationError
+from opsdeck.domain.logs import LogEntry, LogProvider, LogQuery, TimeRange
 from opsdeck.domain.sources import Feature, Source, SourceKind, SourceRepository
 
 
@@ -68,6 +71,38 @@ class IncidentReport:
 
 
 @dataclass(frozen=True)
+class IncidentLogs:
+    """What the logs say around an incident of `source`, over [start, end):
+    the newest `entries` of its `evidence`, `capped` when there were more
+    than were read, and the same query in the provider's console. `evidence`
+    is None when nothing tells which entries are about the incident, and
+    `problem` says why they could not be read. `logs_source_id` is the source
+    of the evidence's place that the Logs tab reads, "" when there is none
+    (the place is not a source, or its logs are turned off): the entries are
+    read all the same, but cannot be opened there."""
+
+    source: Source
+    incident: Incident
+    start: datetime
+    end: datetime
+    evidence: LogEvidence | None = None
+    expression: str = ""  # the evidence's, with its severity bands spelled out
+    entries: tuple[LogEntry, ...] = ()
+    capped: bool = False
+    console_url: str = ""
+    logs_source_id: str = ""
+    problem: str = ""
+
+    @property
+    def place(self) -> Mapping[str, str]:
+        """Where the entries were read when that is not the incident's own
+        source, as a source's configuration; empty when it is."""
+        if self.evidence is None or self.evidence.source.config == self.source.config:
+            return {}
+        return self.evidence.source.config
+
+
+@dataclass(frozen=True)
 class AlertsStanding:
     """What is open in a source right now, the most urgent first, or why it
     could not be read."""
@@ -90,7 +125,9 @@ class AlertService:
     A reading of the incidents is kept for `min_interval`, so the tab, its
     auto refresh and the badge share one read of a source; the policies
     change rarely and are kept for `policies_interval`. Readings are kept per
-    source as it is configured (`_place`).
+    source as it is configured (`_place`). The logs around an incident are
+    read through `log_providers`, the LogProvider of each kind, and never
+    kept: they are asked for one incident at a time, by whoever opens it.
     """
 
     def __init__(
@@ -102,8 +139,12 @@ class AlertService:
         policies_interval: timedelta = timedelta(minutes=10),
         incidents_limit: int = 1000,
         workers: int = 4,
+        log_providers: Mapping[SourceKind, LogProvider] | None = None,
+        logs_limit: int = 30,
     ):
         self._providers = providers
+        self._log_providers = log_providers or {}
+        self._logs_limit = logs_limit
         self._sources = sources
         self._clock = clock
         self._min_interval = min_interval
@@ -139,11 +180,7 @@ class AlertService:
         """One incident of the window's reading (or open now), with its
         policy's guide. An incident closed before the window is a 404."""
         source, provider = self._source(source_id)
-        chosen = alert_window(window)
-        _, found = self._incidents(source, provider, chosen)
-        incident = next((item for item in found.incidents if item.id == incident_id), None)
-        if incident is None:
-            raise NotFoundError(f"Incident '{incident_id}' is not among the ones of this window")
+        incident, found = self._incident(source, provider, incident_id, window)
         fired = sum(1 for item in found.incidents if item.policy_id == incident.policy_id)
         policies, problem = self._policies(source, provider)
         policy = next((item for item in policies if item.id == incident.policy_id), None)
@@ -156,6 +193,64 @@ class AlertService:
             guide=provider.guide(policy, incident) if policy.guide else "",
             fired=fired,
         )
+
+    def logs(self, source_id: str, incident_id: str, window: AlertWindow | str) -> IncidentLogs:
+        """What the logs say around one incident of the window's reading: the
+        newest entries of its evidence, over the stretch `evidence_span`
+        gives. Logs that cannot be read are a `problem` in the answer, which
+        still says what was asked and where to look for it; so is a policy
+        that could not be read, whose incident is told by its resource alone."""
+        source, provider = self._source(source_id)
+        incident, _ = self._incident(source, provider, incident_id, window)
+        policies, _ = self._policies(source, provider)
+        policy = next((item for item in policies if item.id == incident.policy_id), None)
+        start, end = evidence_span(incident, policy.fired(incident) if policy else None, self._clock())
+        evidence = provider.evidence(source, policy, incident)
+        logs = self._log_providers.get(evidence.source.kind) if evidence else None
+        if evidence is None or logs is None:
+            return IncidentLogs(source, incident, start, end)
+        query = LogQuery(
+            expression=evidence.expression,
+            limit=self._logs_limit,
+            time_range=TimeRange(start, end),
+            bands=evidence.bands,
+        )
+        entries: list[LogEntry] = []
+        problem = ""
+        try:
+            entries = logs.query(evidence.source, query)
+        except ExternalServiceError as error:
+            problem = str(error)
+        return IncidentLogs(
+            source=source,
+            incident=incident,
+            start=start,
+            end=end,
+            evidence=evidence,
+            expression=logs.expression(query),
+            entries=tuple(entries),
+            capped=len(entries) >= self._logs_limit,
+            console_url=logs.console_url(evidence.source, query),
+            logs_source_id=self._logs_source(evidence.source),
+            problem=problem,
+        )
+
+    def _logs_source(self, place: Source) -> str:
+        """The id of the source at `place` that feeds the logs, "" for none."""
+        for source in self._sources.list_all():
+            if source.same_place(place.kind, place.config) and source.feeds(Feature.LOGS):
+                return source.id
+        return ""
+
+    def _incident(
+        self, source: Source, provider: AlertProvider, incident_id: str, window: AlertWindow | str
+    ) -> tuple[Incident, Incidents]:
+        """One incident of the window's reading, and that reading."""
+        _, found = self._incidents(source, provider, alert_window(window))
+        incident = next((item for item in found.incidents if item.id == incident_id), None)
+        if incident is None:
+            raise NotFoundError(f"Incident '{incident_id}' is not among the ones of this window")
+        return incident, found
 
     def standing(self) -> list[AlertsStanding]:
         """What is open in every source, for the badge and the notifications.
