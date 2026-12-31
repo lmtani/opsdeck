@@ -66,7 +66,8 @@ export const api = {
   shieldAccept: (id, keys) =>
     request(`/api/shield/sources/${id}/exposure/accept`, json("POST", { keys })),
   shieldDirect: (id, window) => request(`/api/shield/sources/${id}/direct?window=${window}`),
-  shieldBehind: (id, surface, measure, window) =>
+  // stretch: {since, until} to read only that part of the window
+  shieldBehind: (id, surface, measure, window, stretch = {}) =>
     request(
       `/api/shield/sources/${id}/behind?${new URLSearchParams({
         role: surface.role,
@@ -75,6 +76,7 @@ export const api = {
         scope: surface.scope || "",
         measure,
         window,
+        ...stretch,
       })}`
     ),
   shieldAddress: (address, window) =>

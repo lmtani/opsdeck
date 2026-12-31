@@ -26,7 +26,6 @@ export function createIncidents(view) {
     surfaceKey,
     surfaceWords,
     sinceText,
-    bucketTime,
     safeUrl,
     behindVerdict,
     LEVEL_MARK,
@@ -94,6 +93,18 @@ export function createIncidents(view) {
     );
   }
 
+  // The verdict of a reading, saying so when it does not reach the whole
+  // stretch: older requests of it may tell another story.
+  function verdictHtml(report, entry, name = "") {
+    const found = report.breakdown;
+    const of = name ? `<span class="sh-inc-of">${escapeHtml(name)}</span> ` : "";
+    const reach =
+      found.capped && found.since
+        ? `<p class="sh-inc-say is-quiet">Told from the newest ${count(found.total)} only, back to ${escapeHtml(stamp(new Date(found.since)))}.</p>`
+        : "";
+    return `<p class="sh-inc-say${entry.loading ? " is-stale" : ""}">${of}${behindVerdict(report)}</p>${reach}`;
+  }
+
   // A surface whose own requests cannot be read (a balancer the platform
   // runs has no name in the logs): the services that saw the same over that
   // stretch are where to look, and the busiest one's requests are read instead.
@@ -111,12 +122,12 @@ export function createIncidents(view) {
     if (!same.length) {
       return `<p class="sh-inc-say">${lead}No service of this project reported any in that ${when}.</p>`;
     }
-    const top = same[0].surface;
     let behind = "";
     if (entry.rival) {
+      // the service that was read, which a refresh may have put behind another
+      const { surface } = entry.rival;
       behind =
-        `<p class="sh-inc-say"><span class="sh-inc-of">${escapeHtml(top.name)}</span> ${behindVerdict(entry.rival)}</p>` +
-        deployHtml(state, top, signal, true);
+        verdictHtml(entry.rival, entry, surface.name) + deployHtml(state, surface, signal, true);
     } else if (entry.loading) {
       behind = '<div class="skeleton sh-skel-line"></div>';
     }
@@ -134,10 +145,7 @@ export function createIncidents(view) {
     if (!entry) return "";
     if (entry.untold) return untoldHtml(state, signal, entry);
     if (entry.report) {
-      return (
-        `<p class="sh-inc-say${entry.loading ? " is-stale" : ""}">${behindVerdict(entry.report)}</p>` +
-        deployHtml(state, surface, signal, false)
-      );
+      return verdictHtml(entry.report, entry) + deployHtml(state, surface, signal, false);
     }
     if (entry.loading) return '<div class="skeleton sh-skel-line"></div>';
     if (entry.problem) {
@@ -152,12 +160,12 @@ export function createIncidents(view) {
     const since = sinceText(signal, overview);
     const url = safeUrl(signal.logs_url);
     const logs = url
-      ? `<a class="sh-inc-logs" href="${escapeHtml(url)}" target="_blank" rel="noopener" ` +
+      ? `<a class="sh-inc-logs" data-act="logs" href="${escapeHtml(url)}" target="_blank" rel="noopener" ` +
         'data-hint="Open the evidence in the Logs Explorer" ' +
         `data-hint-sub="${escapeHtml(`What it logged, ${since || view.window().words}`)}">logs ↗</a>`
       : "";
     return (
-      `<li class="sh-inc is-${signal.level}" data-source="${escapeHtml(source.id)}">` +
+      `<li class="sh-inc is-${signal.level}" data-source="${escapeHtml(source.id)}" data-item="${escapeHtml(view.verdictKey(signal))}">` +
       `<button type="button" class="sh-inc-head" data-act="open" data-key="${escapeHtml(surfaceKey(signal.surface))}" ` +
       'data-hint="Open its row" data-hint-sub="The charts, how it was judged, who gets in and everything that was asked for.">' +
       `<span class="sh-level" aria-label="${signal.level}">${LEVEL_MARK[signal.level]}</span>` +
@@ -173,22 +181,14 @@ export function createIncidents(view) {
     );
   }
 
-  // Alerts first, then what is still going, then what began last.
+  // In the order `loadVerdicts` picks what to read, so the first cards are the explained ones.
   function incidents() {
     const found = view.sources().flatMap((source) => {
       const state = view.project(source.id);
-      return (state.overview?.signals || []).map((signal) => ({ signal, source, state }));
+      const { overview } = state;
+      return (overview?.signals || []).map((signal) => ({ signal, overview, source, state }));
     });
-    const began = ({ signal, state }) =>
-      signal.since === null || signal.since === undefined
-        ? 0
-        : bucketTime(state.overview, signal.since).getTime();
-    return found.sort(
-      (a, b) =>
-        RANK[a.signal.level] - RANK[b.signal.level] ||
-        Number(b.signal.ongoing) - Number(a.signal.ongoing) ||
-        began(b) - began(a)
-    );
+    return found.sort(view.byUrgency);
   }
 
   // ----- waiting for a decision ----------------------------------------------------------
@@ -231,9 +231,12 @@ export function createIncidents(view) {
     const words =
       change.entrance.kind === "reader"
         ? readerWords(state, source, change)
-        : view.changeWords(change);
+        : [...view.changeWords(change)];
+    // two places may name a route alike; a surface's own words already say its place
+    const { scope, surface } = change.entrance;
+    if (scope && !surface) words.push(`in ${scope}`);
     return (
-      `<li class="sh-ask is-${change.level}" data-source="${escapeHtml(source.id)}">` +
+      `<li class="sh-ask is-${change.level}" data-source="${escapeHtml(source.id)}" data-item="${escapeHtml(change.key)}">` +
       `<span class="sh-level" aria-label="${change.level}">${LEVEL_MARK[change.level]}</span>` +
       `<span class="sh-ask-who">${who}</span>` +
       `<span class="sh-ask-what">${words.map((item) => `<span>${escapeHtml(item)}</span>`).join("")}</span>` +
@@ -292,25 +295,38 @@ export function createIncidents(view) {
 
   let drawn = null; // what is on screen: the same answer is not drawn again
 
+  // What a control is, whatever drawing it belongs to: the card or line it is
+  // in and what it does there.
+  const controlKey = (item) => {
+    const { act, key, change, group, address } = item.dataset;
+    const at = item.closest("[data-item]")?.dataset.item;
+    const source = item.closest("[data-source]")?.dataset.source;
+    return JSON.stringify([source, at, act, key, change, group, address]);
+  };
+
   // Draws `html` unless it is there already, keeping the keyboard where it
-  // was: on the same button, or on the next one to accept when that one went.
+  // was: on the same control or, when an accepted line went, on the Accept
+  // that took its place (the last one left when it was the last).
   function draw(node, html) {
     if (html === drawn) return;
     drawn = html;
     const held = node.contains(document.activeElement) ? document.activeElement : null;
-    const source = held?.closest("[data-source]")?.dataset.source;
-    const { act, key, change, group } = held?.dataset || {};
+    const act = held?.dataset.act;
+    const wanted = act && controlKey(held);
+    // never onto "Accept all": a second Enter must not accept the rest
+    const accepts = () => [...node.querySelectorAll('[data-act="accept"]')];
+    const before = act === "accept" ? accepts().map(controlKey) : [];
     node.innerHTML = html;
     if (!act) return;
-    const same = [...node.querySelectorAll(`[data-act="${act}"]`)].find(
-      (item) =>
-        item.dataset.key === key &&
-        item.dataset.change === change &&
-        item.dataset.group === group &&
-        item.closest("[data-source]")?.dataset.source === source
+    const drawnNow = new Map(
+      [...node.querySelectorAll("[data-act]")].map((item) => [controlKey(item), item])
     );
-    // never onto "Accept all": a second Enter must not accept the rest
-    const next = same || (act === "accept" ? node.querySelector('[data-act="accept"]') : null);
+    let next = drawnNow.get(wanted);
+    if (!next && act === "accept") {
+      const at = before.indexOf(wanted);
+      const nearest = [...before.slice(at + 1), ...before.slice(0, at).reverse()];
+      next = drawnNow.get(nearest.find((key) => drawnNow.has(key)));
+    }
     next?.focus({ preventScroll: true });
   }
 

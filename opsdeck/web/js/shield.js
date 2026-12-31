@@ -104,8 +104,8 @@ const DEPLOYED = new Set(["cloud_run", "app_engine"]); // the platforms whose de
 const NEAR_MS = 30 * 60_000; // a deploy this long before something started is the first suspect
 const CHANGES_NEAR = 3;
 // The signals of a project whose requests are read unasked, so that the top of
-// the view says what is behind each: one read of the logs apiece, and the
-// backend keeps it for the row that opens next.
+// the view says what is behind each: one read of the logs apiece, over the
+// stretch that stands out.
 const VERDICTS_MAX = 4;
 const TAGS = {
   secrets: "Asked for files that hold secrets: .env, .git, keys, backups",
@@ -1390,17 +1390,23 @@ function nearBefore(deploy, started, overview) {
   return before <= NEAR_MS && before > -overview.bucket_seconds * 1000 ? before : null;
 }
 
-// The deploy of a service closest before a signal began, among the ones read
-// (state.deploys); null when none is near or the stretch began before the window.
+// The deploy to suspect when a signal began, among the ones read
+// (state.deploys): the closest before it, else the closest within the bucket it
+// began in, since a bucket does not say when. One without traffic changed
+// nothing for anyone. null when none is near or the stretch began before the window.
 function nearDeploy(state, surface, signal) {
   if (!signal.since) return null;
   const started = bucketTime(state.overview, signal.since);
   const items = state.deploys?.get(surfaceKey(surface))?.items || [];
   return (
     items
+      .filter((deploy) => deploy.live)
       .map((deploy) => ({ deploy, before: nearBefore(deploy, started, state.overview) }))
       .filter((item) => item.before !== null)
-      .sort((a, b) => a.before - b.before)[0] || null
+      .sort(
+        (a, b) =>
+          Number(a.before < 0) - Number(b.before < 0) || Math.abs(a.before) - Math.abs(b.before)
+      )[0] || null
   );
 }
 
@@ -2787,16 +2793,7 @@ async function loadBehind(source, traffic, measure) {
     loading: true,
     problem: "",
     untold: "",
-    // what the top of the view already read about this measure, until its own answer
-    report:
-      before?.measure === measure
-        ? before.report
-        : [...(state.verdicts?.values() || [])].find(
-            (verdict) =>
-              verdict.report &&
-              surfaceKey(verdict.report.surface) === key &&
-              (verdict.report.measure || "") === measure
-          )?.report || null,
+    report: before?.measure === measure ? before.report : null,
   };
   state.behind.set(key, entry);
   renderProject(source);
@@ -2818,21 +2815,47 @@ async function loadBehind(source, traffic, measure) {
 
 const verdictKey = (signal) => `${surfaceKey(signal.surface)}|${signal.kind}`;
 
+// The order of the top of the view, for {signal, overview}: alerts first, then
+// what is still going, then what began last.
+function byUrgency(a, b) {
+  const rank = { alert: 0, watch: 1 };
+  const began = ({ signal, overview }) =>
+    signal.since === null || signal.since === undefined
+      ? 0
+      : bucketTime(overview, signal.since).getTime();
+  return (
+    rank[a.signal.level] - rank[b.signal.level] ||
+    Number(b.signal.ongoing) - Number(a.signal.ongoing) ||
+    began(b) - began(a)
+  );
+}
+
+// The stretch a signal stands out in, as `/behind` takes it: the newest
+// requests of the whole window may all have come after it. {} when unknown.
+function stretchOf(signal, overview) {
+  if (signal.since === null || signal.since === undefined) return {};
+  return {
+    since: bucketTime(overview, signal.since).toISOString(),
+    until: signal.ongoing ? overview.end : bucketTime(overview, signal.until + 1).toISOString(),
+  };
+}
+
 // What is behind the signals of a project, read unasked for the top of the
-// view: the most urgent `VERDICTS_MAX` whose requests can be read. A reading
+// view: the first `VERDICTS_MAX` it shows whose requests can be read. A reading
 // already there stays on screen while the next one is on its way.
 function loadVerdicts(source) {
   const state = project(source.id);
   const kept = state.verdicts || new Map();
   state.verdicts = new Map();
-  const rank = { alert: 0, watch: 1 };
   const wanted = state.overview.signals
     .filter(
       (signal) =>
         signal.kind in SIGNAL_MEASURE && signal.surface.role !== "database" && !signal.surface.scope
     )
-    .sort((a, b) => rank[a.level] - rank[b.level])
-    .slice(0, VERDICTS_MAX);
+    .map((signal) => ({ signal, overview: state.overview }))
+    .sort(byUrgency)
+    .slice(0, VERDICTS_MAX)
+    .map((item) => item.signal);
   for (const signal of wanted) loadVerdict(source, signal, kept.get(verdictKey(signal)));
   if (wanted.length) renderSignals();
 }
@@ -2842,6 +2865,7 @@ async function loadVerdict(source, signal, before) {
   const key = verdictKey(signal);
   const asked = windowKey;
   const measure = SIGNAL_MEASURE[signal.kind];
+  const stretch = stretchOf(signal, state.overview);
   const entry = { ...before, loading: true, problem: "" };
   state.verdicts.set(key, entry);
   const current = () => state.verdicts?.get(key) === entry && asked === windowKey;
@@ -2852,7 +2876,7 @@ async function loadVerdict(source, signal, before) {
     if (traffic) loadDeploys(source, traffic);
   };
   try {
-    entry.report = await api.shieldBehind(source.id, signal.surface, measure, asked);
+    entry.report = await api.shieldBehind(source.id, signal.surface, measure, asked, stretch);
     entry.untold = "";
     entry.rival = null;
     if (current()) deploysOf(signal.surface);
@@ -2864,7 +2888,9 @@ async function loadVerdict(source, signal, before) {
       const rival = sameStretch(state, signal)[0]?.surface;
       if (current()) renderSignals();
       try {
-        entry.rival = rival ? await api.shieldBehind(source.id, rival, measure, asked) : null;
+        entry.rival = rival
+          ? await api.shieldBehind(source.id, rival, measure, asked, stretch)
+          : null;
         if (rival && current()) deploysOf(rival);
       } catch {
         entry.rival = null; // the services are still named: their rows say why
@@ -3522,6 +3548,7 @@ export async function initShield() {
     safeUrl,
     behindVerdict,
     verdictKey,
+    byUrgency,
     sameStretch,
     nearDeploy,
     readersOf,
