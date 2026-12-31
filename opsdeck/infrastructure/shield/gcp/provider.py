@@ -264,7 +264,8 @@ class GcpShieldProvider(ShieldProvider):
             probe.platform == surface.platform and probe.unnamed == surface.name for probe in self._probes
         ):
             raise ValidationError(
-                f"'{surface.name}' stands for a {surface.platform} without a name: "
+                f"'{surface.name}' stands for a {surface.platform.replace('_', ' ')} without a name "
+                "(the platform runs it, in front of a domain mapped straight to a service): "
                 "its requests cannot be told apart in the logs"
             )
         return surface

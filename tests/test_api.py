@@ -1003,6 +1003,10 @@ def test_shield_refuses_to_look_behind_what_logs_no_requests(world):
     assert world.client.get(url, params={**api, "role": "castle"}).status_code == 422
     assert world.client.get(url, params={"role": "service", "platform": "cloud_run"}).status_code == 422
     assert world.client.get("/api/shield/sources/nope/behind", params=api).status_code == 404
+    since, until = "2026-10-31T07:00:00Z", "2026-10-31T07:20:00Z"
+    told = world.client.get(url, params={**api, "since": since, "until": until}).json()["breakdown"]
+    assert (told["start"], told["end"]) == (since, until)
+    assert world.client.get(url, params={**api, "since": since}).status_code == 422
 
 
 def test_shield_follows_an_address_across_the_sources(world):

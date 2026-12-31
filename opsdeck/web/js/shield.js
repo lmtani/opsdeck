@@ -2,7 +2,8 @@
 // outside-in (protection, gateways, services, databases), with what stands
 // out against the usual, the changes to access and defenses, who is being
 // refused and who reads the files of its buckets. The backend decides what a
-// signal is; this module draws.
+// signal is; this module draws, and shield-incidents.js draws the top of the
+// view: what is happening now and what waits for a decision.
 
 import { api } from "./api.js";
 import { setBadgeCount } from "./badge.js";
@@ -10,6 +11,7 @@ import { bellIcon, gateIcon, globeIcon, keyIcon, personIcon, serviceIcon } from 
 import { createNotifier, notificationsBlocked, notificationsSupported } from "./notifications.js";
 import { createPoller } from "./poller.js";
 import { createAddressPanel } from "./shield-address.js";
+import { createIncidents } from "./shield-incidents.js";
 import { createShieldMap } from "./shield-map.js";
 import {
   getSources,
@@ -101,6 +103,10 @@ const BEHIND_LABEL = {
 const DEPLOYED = new Set(["cloud_run", "app_engine"]); // the platforms whose deploys can be read
 const NEAR_MS = 30 * 60_000; // a deploy this long before something started is the first suspect
 const CHANGES_NEAR = 3;
+// The signals of a project whose requests are read unasked, so that the top of
+// the view says what is behind each: one read of the logs apiece, over the
+// stretch that stands out.
+const VERDICTS_MAX = 4;
 const TAGS = {
   secrets: "Asked for files that hold secrets: .env, .git, keys, backups",
   wordpress: "Asked for WordPress paths",
@@ -124,9 +130,11 @@ let rounds = 0;
 let lastRefresh = 0;
 let standing = [];
 let addressPanel = null;
+let incidents = null;
 // per source id: {overview, problem, loading, changes, changesProblem,
 // changesAll, refused, refusedProblem, refusedLoading, open: Set of surface keys,
-// behind: Map of surface key -> {measure, loading, problem, report},
+// behind: Map of surface key -> {measure, loading, problem, untold, report},
+// verdicts: Map of signal key -> {loading, problem, untold, report, rival},
 // deploys: Map of surface key -> {window, items, problem}}
 const projects = new Map();
 
@@ -947,23 +955,22 @@ function shiftLine(state, change, { named = true } = {}) {
   );
 }
 
-// At the top of a project: every door and route that differs from what was
-// accepted, whichever window found it.
+// The changes that let nothing more in than before.
+const settling = (state) => (state.exposure || []).filter((change) => change.level === "info");
+
+// At the top of a project: what moved without letting more in, whichever
+// window found it. What lets more in waits at the top of the view, where it
+// is decided (shield-incidents.js), and on its own row.
 function exposureHtml(state) {
-  const changes = state.exposure || [];
+  const changes = settling(state);
   if (!changes.length) return "";
-  const worst = changes[0].level;
-  const open = openings(state).length;
-  const title = open ? "Lets more in than you accepted" : "Changed since you accepted it";
-  const note = open
-    ? "Each one was compared with what it let in when you last accepted it. If you meant it, accept it; if not, close it."
-    : "Nothing here lets more in than before: these only tell you what moved, and settle by themselves in a week.";
   return (
-    `<section class="sh-expo${worst === "info" ? "" : ` is-${worst}`}">` +
-    `<h3 class="sh-expo-title">${title}<span>${changes.length}</span>` +
+    '<section class="sh-expo">' +
+    `<h3 class="sh-expo-title">Changed since you accepted it<span>${changes.length}</span>` +
     `${changes.length > 1 ? `<button type="button" class="sh-accept" data-act="accept-all" ${ACCEPT_HINT}${state.accepting ? " disabled" : ""}>Accept all</button>` : ""}</h3>` +
-    `<p class="sh-note">${note}</p>` +
-    `${state.acceptProblem ? `<p class="sh-problem">${messageHtml(state.acceptProblem)}</p>` : ""}` +
+    '<p class="sh-note">Nothing here lets more in than before: these only tell you what moved, and settle by themselves in a week.</p>' +
+    // with openings waiting, the top of the view says why an accept failed
+    `${state.acceptProblem && !openings(state).length ? `<p class="sh-problem">${messageHtml(state.acceptProblem)}</p>` : ""}` +
     `<ul class="sh-shift-list">${changes.map((change) => shiftLine(state, change)).join("")}</ul>` +
     "</section>"
   );
@@ -1138,22 +1145,6 @@ function sinceText(signal, overview) {
 
 // A link the backend built into the provider's console; anything but https is left out.
 const safeUrl = (url) => (/^https:\/\//.test(url || "") ? url : "");
-
-// What a signal's surface logged over the stretch that stands out, in the provider's console: the
-// evidence. A placeholder keeps the list's column when there is none.
-function evidenceLink(signal, overview) {
-  const url = safeUrl(signal.logs_url);
-  if (!url) return '<span class="sh-evidence" aria-hidden="true"></span>';
-  const what =
-    signal.surface.role === "database"
-      ? "What the instance logged"
-      : `The ${SIGNALS[signal.kind] || "requests"}`;
-  const when = sinceText(signal, overview) || currentWindow().words;
-  return (
-    `<a class="sh-evidence" href="${escapeHtml(url)}" target="_blank" rel="noopener" ` +
-    `data-hint="Open the evidence in the Logs Explorer" data-hint-sub="${escapeHtml(`${what}, ${when}`)}">logs ↗</a>`
-  );
-}
 
 const signalsOf = (state, surface) =>
   state.overview.signals.filter((signal) => surfaceKey(signal.surface) === surfaceKey(surface));
@@ -1391,10 +1382,38 @@ function sendersHtml(found, source) {
   );
 }
 
+// How long before `started` a deploy finished, when that makes it the first
+// suspect; null otherwise.
+function nearBefore(deploy, started, overview) {
+  if (!started) return null;
+  const before = started.getTime() - new Date(deploy.at).getTime();
+  return before <= NEAR_MS && before > -overview.bucket_seconds * 1000 ? before : null;
+}
+
+// The deploy to suspect when a signal began, among the ones read
+// (state.deploys): the closest before it, else the closest within the bucket it
+// began in, since a bucket does not say when. One without traffic changed
+// nothing for anyone. null when none is near or the stretch began before the window.
+function nearDeploy(state, surface, signal) {
+  if (!signal.since) return null;
+  const started = bucketTime(state.overview, signal.since);
+  const items = state.deploys?.get(surfaceKey(surface))?.items || [];
+  return (
+    items
+      .filter((deploy) => deploy.live)
+      .map((deploy) => ({ deploy, before: nearBefore(deploy, started, state.overview) }))
+      .filter((item) => item.before !== null)
+      .sort(
+        (a, b) =>
+          Number(a.before < 0) - Number(b.before < 0) || Math.abs(a.before) - Math.abs(b.before)
+      )[0] || null
+  );
+}
+
 function deployLine(deploy, started, overview) {
   const at = new Date(deploy.at);
-  const before = started ? started.getTime() - at.getTime() : null;
-  const near = before !== null && before <= NEAR_MS && before > -overview.bucket_seconds * 1000;
+  const before = nearBefore(deploy, started, overview);
+  const near = before !== null;
   const minutes = Math.round((before || 0) / 60_000);
   let what = `Deployed ${escapeHtml(deploy.revision || "a new revision")}`;
   if (deploy.kind === "traffic") {
@@ -1467,6 +1486,52 @@ function changedHtml(state, traffic, signal, measure) {
   );
 }
 
+// The services that reported the same measure over the stretch a signal
+// stands out in (the whole window when it could not be told), the most first:
+// where to look when the surface's own requests cannot be read.
+function sameStretch(state, signal, measure = SIGNAL_MEASURE[signal.kind]) {
+  const measures = measure ? [measure] : REQUEST_STACK;
+  const told = signal.since !== null && signal.since !== undefined;
+  const from = told ? signal.since : 0;
+  const to = told && !signal.ongoing ? signal.until + 1 : undefined;
+  return state.overview.surfaces
+    .filter((traffic) => traffic.surface.role === "service" && !traffic.surface.scope)
+    .map((traffic) => ({
+      surface: traffic.surface,
+      count: measures.reduce(
+        (sum, name) =>
+          sum + (traffic.series[name] || []).slice(from, to).reduce((a, b) => a + b, 0),
+        0
+      ),
+    }))
+    .filter((item) => item.count > 0)
+    .sort((a, b) => b.count - a.count);
+}
+
+// A surface the logs cannot tell apart (the balancer the platform runs has no
+// name there): not a failure, so it is told as it is, with where to look.
+function untoldHtml(state, traffic, signal, measure, why) {
+  const { surface } = traffic;
+  const whole = { surface, kind: "", since: null };
+  const same = sameStretch(state, signal || whole, measure).slice(0, 5);
+  const unit = measure ? BEHIND_LABEL[measure] : "requests";
+  const when =
+    signal && sinceText(signal, state.overview) ? "the same stretch" : currentWindow().words;
+  const list = same.length
+    ? `<p class="sh-behind-say">The services behind it log them. In ${escapeHtml(when)}:</p>` +
+      `<ul class="sh-same">${same
+        .map(
+          (item) =>
+            `<li><button type="button" class="sh-jump" data-act="jump" data-key="${escapeHtml(surfaceKey(item.surface))}">${escapeHtml(item.surface.name)}</button>` +
+            `<span class="sh-dim">${escapeHtml(platformLabel(item.surface.platform))}</span>` +
+            `<b>${count(item.count)}</b> ${escapeHtml(unit)}</li>`
+        )
+        .join("")}</ul>` +
+      '<p class="sh-note">Open one to see what was asked for and by whom.</p>'
+    : `<p class="sh-behind-say">No service of this project reported any in ${escapeHtml(when)}.</p>`;
+  return `<p class="sh-note sh-untold">${messageHtml(why)}</p>${list}`;
+}
+
 function behindHtml(traffic, state) {
   const { surface } = traffic;
   if (surface.role === "database") return "";
@@ -1524,7 +1589,9 @@ function behindHtml(traffic, state) {
     `${usual === null || usual === undefined ? "" : `, usually ${usual < 1 ? "none" : count(usual)}`}` +
     `${since ? ` · ${stretch}` : ""}</p>`;
   let body;
-  if (entry.problem) {
+  if (entry.untold) {
+    body = untoldHtml(state, traffic, signal, chosen, entry.untold);
+  } else if (entry.problem) {
     body = `<p class="sh-problem">${messageHtml(entry.problem)}</p>`;
   } else if (!entry.report) {
     body = '<div class="skeleton sh-skel-line"></div><div class="skeleton sh-skel-line"></div>';
@@ -2537,9 +2604,11 @@ function projectHtml(source) {
   const state = project(source.id);
   const folded = stored(FOLDED_KEY, []).includes(source.id);
   const place = source.config?.project || "";
+  // the two lanes of the top of the view, counted apart here too
   const signals = state.overview?.signals || [];
-  const out = [...signals, ...openings(state)];
-  const worst = out.some((item) => item.level === "alert") ? "alert" : out[0]?.level || "";
+  const waiting = openings(state);
+  const worst = (items) =>
+    items.some((item) => item.level === "alert") ? "alert" : items[0]?.level || "";
   const summary = state.overview ? projectSummary(state.overview) : "";
   let body;
   if (state.overview) {
@@ -2567,7 +2636,8 @@ function projectHtml(source) {
     `<button type="button" class="sh-fold" data-act="fold" aria-expanded="${!folded}" aria-label="${folded ? "Show" : "Hide"} ${escapeHtml(source.name)}"></button>` +
     `<h2 class="sh-project-name">${escapeHtml(source.name)}</h2>` +
     `${place && place !== source.name ? `<span class="sh-project-id">${escapeHtml(place)}</span>` : ""}` +
-    `${worst ? `<span class="sh-flag is-${worst}">${LEVEL_MARK[worst]} ${out.length} standing out</span>` : ""}` +
+    `${signals.length ? `<span class="sh-flag is-${worst(signals)}">${LEVEL_MARK[worst(signals)]} ${signals.length} standing out</span>` : ""}` +
+    `${waiting.length ? `<span class="sh-flag is-${worst(waiting)}">${LEVEL_MARK[worst(waiting)]} ${waiting.length} to decide</span>` : ""}` +
     `<span class="sh-project-sum">${escapeHtml(summary)}</span>` +
     "</header>" +
     `<div class="sh-project-body">${body}</div>` +
@@ -2589,47 +2659,9 @@ function renderProject(source) {
 
 // ----- the top of the view ---------------------------------------------------------
 
+// What stands out and what waits for a decision (shield-incidents.js).
 function renderSignals() {
-  const node = document.getElementById("shield-signals");
-  const read = sources.map((source) => project(source.id)).filter((state) => state.overview);
-  if (!read.length) {
-    node.innerHTML = "";
-    return;
-  }
-  const found = sources.flatMap((source) => [
-    ...openings(project(source.id)).map((change) => ({ signal: change, change, source })),
-    ...(project(source.id).overview?.signals || []).map((signal) => ({ signal, source })),
-  ]);
-  const rank = { alert: 0, watch: 1 };
-  found.sort((a, b) => rank[a.signal.level] - rank[b.signal.level]);
-  if (!found.length) {
-    node.innerHTML =
-      `<p class="sh-calm"><span class="sh-calm-mark">✓</span>Nothing stands out in ${escapeHtml(currentWindow().words)}: ` +
-      "every surface is within what it usually sees, and nothing lets more in than you accepted.</p>";
-    return;
-  }
-  node.innerHTML =
-    `<h2 class="sh-signals-title">Standing out<span>${found.length}</span></h2><ul class="sh-signal-list">` +
-    found
-      .map(({ signal, change, source }) =>
-        change
-          ? `<li><button type="button" class="sh-signal is-${change.level}" data-source="${escapeHtml(source.id)}" data-key="${escapeHtml(changeRow(project(source.id), change))}">` +
-            `<span class="sh-level" aria-label="${change.level}">${LEVEL_MARK[change.level]}</span>` +
-            `<span class="sh-signal-times is-word">${shiftWord(change)}</span>` +
-            `<span class="sh-signal-what">${escapeHtml(changeWords(change).join("; "))}` +
-            `<span class="sh-signal-peak">noticed ${escapeHtml(stamp(new Date(change.noticed_at)))}</span></span>` +
-            `<span class="sh-signal-where">${escapeHtml(source.name)} › ${escapeHtml(entranceWords(change.entrance))}</span>` +
-            '</button><span class="sh-evidence" aria-hidden="true"></span></li>'
-          : `<li><button type="button" class="sh-signal is-${signal.level}" data-source="${escapeHtml(source.id)}" data-key="${escapeHtml(surfaceKey(signal.surface))}">` +
-            `<span class="sh-level" aria-label="${signal.level}">${LEVEL_MARK[signal.level]}</span>` +
-            `<span class="sh-signal-times">${escapeHtml(times(signal.observed, signal.usual))}</span>` +
-            `<span class="sh-signal-what">${escapeHtml(signalText(signal))}` +
-            `<span class="sh-signal-peak">${escapeHtml(sinceText(signal, project(source.id).overview) || `usually ${count(signal.usual)}`)}</span></span>` +
-            `<span class="sh-signal-where">${escapeHtml(source.name)} › ${escapeHtml(surfaceWords(signal.surface))}</span>` +
-            `</button>${evidenceLink(signal, project(source.id).overview)}</li>`
-      )
-      .join("") +
-    "</ul>";
+  incidents?.render(document.getElementById("shield-signals"));
 }
 
 function renderHead() {
@@ -2742,7 +2774,10 @@ async function loadOverview(source, round) {
   renderProject(source);
   renderHead();
   renderSignals();
-  if (round === rounds && !state.problem) refreshBehind(source);
+  if (round === rounds && !state.problem) {
+    refreshBehind(source);
+    loadVerdicts(source);
+  }
 }
 
 // What one surface was asked for and by whom, for the measure picked. A
@@ -2757,6 +2792,7 @@ async function loadBehind(source, traffic, measure) {
     measure,
     loading: true,
     problem: "",
+    untold: "",
     report: before?.measure === measure ? before.report : null,
   };
   state.behind.set(key, entry);
@@ -2769,10 +2805,102 @@ async function loadBehind(source, traffic, measure) {
   } catch (error) {
     if (state.behind.get(key) !== entry) return;
     entry.report = null;
-    entry.problem = error.message;
+    // a 422 is the backend saying the logs cannot tell this surface apart
+    if (error.status === 422) entry.untold = error.message;
+    else entry.problem = error.message;
   }
   entry.loading = false;
   renderProject(source);
+}
+
+const verdictKey = (signal) => `${surfaceKey(signal.surface)}|${signal.kind}`;
+
+// The order of the top of the view, for {signal, overview}: alerts first, then
+// what is still going, then what began last.
+function byUrgency(a, b) {
+  const rank = { alert: 0, watch: 1 };
+  const began = ({ signal, overview }) =>
+    signal.since === null || signal.since === undefined
+      ? 0
+      : bucketTime(overview, signal.since).getTime();
+  return (
+    rank[a.signal.level] - rank[b.signal.level] ||
+    Number(b.signal.ongoing) - Number(a.signal.ongoing) ||
+    began(b) - began(a)
+  );
+}
+
+// The stretch a signal stands out in, as `/behind` takes it: the newest
+// requests of the whole window may all have come after it. {} when unknown.
+function stretchOf(signal, overview) {
+  if (signal.since === null || signal.since === undefined) return {};
+  return {
+    since: bucketTime(overview, signal.since).toISOString(),
+    until: signal.ongoing ? overview.end : bucketTime(overview, signal.until + 1).toISOString(),
+  };
+}
+
+// What is behind the signals of a project, read unasked for the top of the
+// view: the first `VERDICTS_MAX` it shows whose requests can be read. A reading
+// already there stays on screen while the next one is on its way.
+function loadVerdicts(source) {
+  const state = project(source.id);
+  const kept = state.verdicts || new Map();
+  state.verdicts = new Map();
+  const wanted = state.overview.signals
+    .filter(
+      (signal) =>
+        signal.kind in SIGNAL_MEASURE && signal.surface.role !== "database" && !signal.surface.scope
+    )
+    .map((signal) => ({ signal, overview: state.overview }))
+    .sort(byUrgency)
+    .slice(0, VERDICTS_MAX)
+    .map((item) => item.signal);
+  for (const signal of wanted) loadVerdict(source, signal, kept.get(verdictKey(signal)));
+  if (wanted.length) renderSignals();
+}
+
+async function loadVerdict(source, signal, before) {
+  const state = project(source.id);
+  const key = verdictKey(signal);
+  const asked = windowKey;
+  const measure = SIGNAL_MEASURE[signal.kind];
+  const stretch = stretchOf(signal, state.overview);
+  const entry = { ...before, loading: true, problem: "" };
+  state.verdicts.set(key, entry);
+  const current = () => state.verdicts?.get(key) === entry && asked === windowKey;
+  const deploysOf = (surface) => {
+    const traffic = state.overview.surfaces.find(
+      (item) => surfaceKey(item.surface) === surfaceKey(surface)
+    );
+    if (traffic) loadDeploys(source, traffic);
+  };
+  try {
+    entry.report = await api.shieldBehind(source.id, signal.surface, measure, asked, stretch);
+    entry.untold = "";
+    entry.rival = null;
+    if (current()) deploysOf(signal.surface);
+  } catch (error) {
+    entry.report = null;
+    if (error.status === 422) {
+      // its own requests cannot be read: the busiest service of the stretch is read instead
+      entry.untold = error.message;
+      const rival = sameStretch(state, signal)[0]?.surface;
+      if (current()) renderSignals();
+      try {
+        entry.rival = rival
+          ? await api.shieldBehind(source.id, rival, measure, asked, stretch)
+          : null;
+        if (rival && current()) deploysOf(rival);
+      } catch {
+        entry.rival = null; // the services are still named: their rows say why
+      }
+    } else {
+      entry.problem = error.message;
+    }
+  }
+  entry.loading = false;
+  if (current()) renderSignals();
 }
 
 // The deploys of one service over the window, read once per window: the
@@ -2803,7 +2931,9 @@ async function loadDeploys(source, traffic) {
     entry.items = null;
     entry.problem = error.message;
   }
-  if (state.deploys.get(key) === entry) renderProject(source);
+  if (state.deploys.get(key) !== entry) return;
+  renderProject(source);
+  renderSignals(); // an incident names the deploy that came just before it
 }
 
 // After a refresh: the open rows that are being looked into are read again,
@@ -2888,6 +3018,7 @@ async function acceptChanges(source, keys) {
   state.accepting = true;
   state.acceptProblem = "";
   renderProject(source);
+  renderSignals();
   try {
     state.exposure = (await api.shieldAccept(source.id, keys)).changes;
   } catch (error) {
@@ -3132,24 +3263,6 @@ function focusReader(source, key) {
   line.querySelector(".sh-store-main").focus({ preventScroll: true });
 }
 
-// A change whose row this window does not show: its line at the top of the project.
-function showExposure(sourceId) {
-  const source = sources.find((item) => item.id === sourceId);
-  if (!source) return;
-  store(
-    FOLDED_KEY,
-    stored(FOLDED_KEY, []).filter((id) => id !== sourceId)
-  );
-  renderProject(source);
-  const block = document.querySelector(
-    `.sh-project[data-source="${CSS.escape(sourceId)}"] .sh-expo`
-  );
-  if (!block) return;
-  const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  block.scrollIntoView({ block: "center", behavior: calm ? "auto" : "smooth" });
-  block.querySelector("button")?.focus({ preventScroll: true });
-}
-
 function toggleRow(row) {
   const section = row.closest(".sh-project");
   const source = sources.find((item) => item.id === section.dataset.source);
@@ -3246,7 +3359,7 @@ function onProjectsClick(event) {
   if (act === "accept-all") {
     acceptChanges(
       source,
-      (project(source.id).exposure || []).map((change) => change.key)
+      settling(project(source.id)).map((change) => change.key)
     );
     return;
   }
@@ -3316,6 +3429,7 @@ function chooseWindow(key) {
     state.readers = null;
     state.refused = null;
     state.refusedProblem = "";
+    state.verdicts = null;
     // the measures picked stay picked; their readings are of the other window
     for (const entry of state.behind?.values() || []) entry.report = null;
     if (again) loadRefused(source);
@@ -3419,6 +3533,46 @@ export async function initShield() {
     explorerUrl,
   });
   document.getElementById("shield-trace-btn").addEventListener("click", () => addressPanel.open());
+  incidents = createIncidents({
+    sources: () => sources,
+    project,
+    window: currentWindow,
+    count,
+    plural,
+    stamp,
+    times,
+    surfaceKey,
+    surfaceWords,
+    sinceText,
+    bucketTime,
+    safeUrl,
+    behindVerdict,
+    verdictKey,
+    byUrgency,
+    sameStretch,
+    nearDeploy,
+    readersOf,
+    storesWords,
+    openings,
+    shiftWord,
+    changeRow,
+    changeWords,
+    entranceWords,
+    focusSurface,
+    accept: (sourceId, keys) => {
+      const source = sources.find((item) => item.id === sourceId);
+      if (source) acceptChanges(source, keys);
+    },
+    follow: (address) => addressPanel.open(address),
+    LEVEL_MARK,
+    SIGNALS,
+    SIGNAL_MEASURE,
+    BEHIND_LABEL,
+    KIND_MEASURE,
+    REQUEST_STACK,
+    READER_KINDS,
+    ACCEPT_HINT,
+  });
   document.getElementById("shield-empty-btn").addEventListener("click", () => {
     if (getSources().length) openProjects();
     else openSourceModal();
@@ -3433,12 +3587,7 @@ export async function initShield() {
     toggleRow(main.closest(".sh-row"));
   });
   list.addEventListener("animationend", (event) => event.target.classList.remove("is-flash"));
-  document.getElementById("shield-signals").addEventListener("click", (event) => {
-    const button = event.target.closest(".sh-signal");
-    if (!button) return;
-    if (button.dataset.key) focusSurface(button.dataset.source, button.dataset.key);
-    else showExposure(button.dataset.source);
-  });
+  incidents.wire(document.getElementById("shield-signals"));
 
   document.addEventListener("view:change", (event) => {
     visible = event.detail === "shield";

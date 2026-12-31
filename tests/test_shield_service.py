@@ -277,6 +277,29 @@ def test_what_is_behind_a_surface_is_read_from_its_own_requests_of_one_kind(worl
     assert everything.logs_url.endswith("/api/all")
 
 
+def test_what_is_behind_a_surface_can_be_read_over_one_stretch(world):
+    provider, _, service = world
+    api = Surface(SurfaceRole.SERVICE, "cloud_run", "api")
+    since, until = ts("2026-10-31T07:00:00Z"), ts("2026-10-31T07:20:00Z")
+    report = service.behind("s1", api, "client_error", "6h", since, until)
+    assert provider.intervals == [("surface", api, Measure.CLIENT_ERROR, since, until, 500)]
+    assert (report.breakdown.start, report.breakdown.end) == (since, until)
+    assert provider.asked_urls[-1] == ("api", Measure.CLIENT_ERROR, since, until)
+    service.behind("s1", api, "client_error", "6h", since, until)
+    assert len(provider.intervals) == 1  # kept
+    service.behind("s1", api, "client_error", "6h")
+    assert len(provider.intervals) == 2  # the whole window is another reading
+    for start, end, why in (
+        (since, None, "both its start and its end"),
+        (None, until, "both its start and its end"),
+        (since.replace(tzinfo=None), until.replace(tzinfo=None), "time zone"),
+        (until, since, "end after it starts"),
+        (since, since + timedelta(hours=7), "no longer than the window"),
+    ):
+        with pytest.raises(ValidationError, match=why):
+            service.behind("s1", api, None, "6h", start, end)
+
+
 def test_only_surfaces_that_log_requests_here_can_be_looked_into(world):
     provider, _, service = world
     database = Surface(SurfaceRole.DATABASE, "cloud_sql", "main")

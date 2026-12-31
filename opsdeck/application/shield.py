@@ -183,6 +183,21 @@ def _request_measure(value: Measure | str | None) -> Measure | None:
     return measure
 
 
+def _stretch(
+    since: datetime | None, until: datetime | None, window: ShieldWindow
+) -> tuple[datetime, datetime] | None:
+    """The stretch of the window asked for; None = the whole of it."""
+    if since is None and until is None:
+        return None
+    if since is None or until is None:
+        raise ValidationError("A stretch needs both its start and its end")
+    if since.tzinfo is None or until.tzinfo is None:
+        raise ValidationError("A stretch needs times with a time zone")
+    if not timedelta(0) < until - since <= window.span:
+        raise ValidationError("A stretch must end after it starts and be no longer than the window")
+    return since, until
+
+
 def _with_evidence(
     provider: ShieldProvider, source: Source, frame: ShieldFrame, now: datetime, signal: Signal
 ) -> Signal:
@@ -427,16 +442,25 @@ class ShieldService:
         return self._kept_or_read(("direct", source.id, chosen), read)
 
     def behind(
-        self, source_id: str, surface: Surface, measure: Measure | str | None, window: ShieldWindow | str
+        self,
+        source_id: str,
+        surface: Surface,
+        measure: Measure | str | None,
+        window: ShieldWindow | str,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ) -> SurfaceReport:
         """What one surface was asked for over the window and by whom, from
         its newest `behind_limit` requests that ended as `measure` (None =
         all of them): what a defender reads next when a measure stands out.
+        With `since` and `until`, only that stretch of the window is read:
+        the newest requests of the whole window may all have come after it.
         A database logs no requests, and a surface living in another place
         writes its logs there, where this source does not read."""
         source, provider = self._source(source_id)
         chosen = shield_window(window)
         ended = _request_measure(measure)
+        stretch = _stretch(since, until, chosen)
         if surface.role is SurfaceRole.DATABASE:
             raise ValidationError("A database logs no requests to look into")
         if surface.scope:
@@ -451,12 +475,12 @@ class ShieldService:
             )
 
         def read(now: datetime) -> SurfaceReport:
-            start = now - chosen.span
-            sample = provider.requests_of(source, surface, ended, start, now, self._behind_limit)
-            url = provider.requests_url(source, surface, ended, start, now)
-            return SurfaceReport(surface, ended, breakdown(sample, start, now), url)
+            start, end = stretch or (now - chosen.span, now)
+            sample = provider.requests_of(source, surface, ended, start, end, self._behind_limit)
+            url = provider.requests_url(source, surface, ended, start, end)
+            return SurfaceReport(surface, ended, breakdown(sample, start, end), url)
 
-        return self._kept_or_read(("behind", source.id, surface, ended, chosen), read)
+        return self._kept_or_read(("behind", source.id, surface, ended, chosen, stretch), read)
 
     def address(self, address: str, window: ShieldWindow | str) -> AddressReport:
         """What one address did over the window in every source, from its

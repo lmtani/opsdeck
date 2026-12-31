@@ -1,6 +1,7 @@
 """FastAPI app: HTTP routes plus static file serving for the frontend."""
 
 import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -328,11 +329,14 @@ def create_app(services: Services, web_dir: Path, images_dir: Path) -> FastAPI:
         scope: str = "",
         measure: str = "",
         window: ShieldWindow = ShieldWindow.H6,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ):
         """What one surface was asked for and by whom: its requests that ended
-        as `measure` (ok, client_error, server_error, blocked; empty = all)."""
+        as `measure` (ok, client_error, server_error, blocked; empty = all),
+        over the window or only its stretch from `since` to `until`."""
         surface = Surface(role, platform, name, scope)
-        report = services.shield.behind(source_id, surface, measure, window)
+        report = services.shield.behind(source_id, surface, measure, window, since, until)
         return schemas.SurfaceReportOut.model_validate(report)
 
     @app.get("/api/shield/addresses/{address}", response_model=schemas.AddressReportOut)
